@@ -1137,7 +1137,7 @@ impl MessagesStore {
             TransportEvent::Chat(chat) => self.upsert_chat(chat),
             TransportEvent::ChatRemoved { chat_guid } => self.inner.update(|state, events| {
                 let next: Vec<Arc<Chat>> = state.chats.iter().filter(|chat| chat.guid != chat_guid).cloned().collect();
-                self.inner.set_chats(state, events, next);
+                self.inner.replace_chats(state, events, next);
             }),
             TransportEvent::Typing { chat_guid, typing } => self.inner.update(|state, events| {
                 let guid = resolve_chat_guid(state, &chat_guid);
@@ -1566,7 +1566,7 @@ impl MessagesStore {
                     next.push(chat.clone());
                 }
             }
-            self.inner.set_chats(state, events, next);
+            self.inner.replace_chats(state, events, next);
         });
         Ok(())
     }
@@ -2848,6 +2848,25 @@ impl Inner {
         if fresh == **chat { chat.clone() } else { Arc::new(fresh) }
     }
 
+    /// `set_chats` with the server's own list: a chat that is gone takes its
+    /// thread along. When it was open, the rest of its conversation takes over,
+    /// or else the top of the list.
+    fn replace_chats(&self, state: &mut AppState, events: &mut Vec<StoreEvent>, next: Vec<Arc<Chat>>) {
+        let kept: HashSet<&str> = next.iter().map(|chat| chat.guid.as_str()).collect();
+        let gone: Vec<String> = state.chats.iter().filter(|chat| !kept.contains(chat.guid.as_str())).map(|chat| chat.guid.clone()).collect();
+        let siblings = state.selected_chat.as_deref().map(|selected| conversation_members(&state.grouping, selected)).unwrap_or_default();
+        self.set_chats(state, events, next);
+        for chat_guid in gone {
+            state.messages.remove(&chat_guid);
+            state.has_older.remove(&chat_guid);
+            if state.selected_chat.as_ref() == Some(&chat_guid) {
+                let heir = state.chats.iter().find(|chat| siblings.contains(&chat.guid)).or(state.chats.first());
+                state.selected_chat = heir.map(|chat| conversation_guid(&state.grouping, &chat.guid).to_owned());
+                push_event(events, StoreEvent::Selection);
+            }
+        }
+    }
+
     /// Replaces the whole list: sorts it, reports rows whose Arc changed and
     /// whether membership or order did, then regroups.
     fn set_chats(&self, state: &mut AppState, events: &mut Vec<StoreEvent>, mut next: Vec<Arc<Chat>>) {
@@ -3929,6 +3948,19 @@ mod tests {
             store.reconcile().await;
             assert_eq!(texts(&store, "b"), ["still here"]);
             assert_eq!(store.state().error, None);
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn moves_on_when_the_open_chat_is_gone_from_the_mac() {
+            let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
+            let store = paged(&transport).await;
+            let mut events = store.events();
+            transport.lock().chats.retain(|chat| chat.guid != "a");
+            store.reconcile().await;
+            assert_eq!(store.state().selected_chat.as_deref(), Some("b"));
+            assert!(drain(&mut events).contains(&StoreEvent::Selection));
+            assert!(!store.state().messages.contains_key("a"));
             store.stop().await;
         }
 
