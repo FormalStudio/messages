@@ -180,7 +180,16 @@ fn the_switcher_jumps_to_a_conversation() {
     let app = open_alex();
     app.keyboard().press(if cfg!(target_os = "macos") { "cmd-k" } else { "ctrl-k" }).unwrap();
     let search = app.get_by_test_id("switcher.search");
-    expect(&search).to_be_visible().unwrap();
+    if cfg!(target_os = "linux") {
+        // GPUI draws the palette over the window. Its zero-sized anchor stays hidden while it is open.
+        let started = Instant::now();
+        while find(&app.tree(None).unwrap().windows[0].root, "switcher").and_then(|n| n.expanded) != Some(true) {
+            assert!(started.elapsed() < Duration::from_secs(5), "the switcher never opened");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    } else {
+        expect(&search).to_be_visible().unwrap();
+    }
     app.keyboard().type_text("family").unwrap();
     expect(&search).to_have_value("family").unwrap();
     // The palette's rows are native table cells outside the semantic tree; give the query's
