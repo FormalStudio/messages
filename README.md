@@ -230,11 +230,6 @@ agent is told to use one only when it is the only one that came in the wait (`co
 `timing` is plausible and its sender or service is the right one, and to have a new code sent
 in any other case.
 
-`sender` picks the codes of one service. The sender of the message and the site on its autofill
-line say who it is from, and a code is left out when either of them is someone else. The text
-counts only when neither names anyone, as with a plain phone number. `other_senders` says how
-many codes were left out.
-
 What is new goes by the order in which the Mac got its messages, the row number in chat.db, and
 by no clock. A cursor holds the last row there was. A wait returns the codes in later rows, each
 once, and a cursor past every row it looked at. The times on a message only mark it: `timing` is

@@ -9,7 +9,6 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::codes::{self, Code};
 use crate::reader::{Cursor, Reader};
-use crate::service::is_from;
 
 const POLL: Duration = Duration::from_secs(1);
 /// How far outside the wait a time can be and still fit it: networks round, and are slow.
@@ -58,8 +57,6 @@ fn timing(message: &Message, start: Option<Millis>, end: Option<Millis>) -> Timi
 pub struct Waited {
     /// The last to arrive first.
     pub found: Vec<(Found, Timing)>,
-    /// How many codes are not from `from`, or say that they are from someone else.
-    pub from_others: usize,
     /// How many messages had no code that was recognised.
     pub without: usize,
     /// Past every row that was looked at.
@@ -77,34 +74,28 @@ async fn named(reader: &Reader, found: Vec<Found>, deadline: Instant) -> Vec<Fou
 
 /// The codes in the rows after `cursor`, as soon as there is one. None when `deadline` passes
 /// without any. All it does ends there: the requests, and reading the answers.
-pub async fn wait_for_code(reader: &Reader, from: Option<&str>, cursor: Cursor, deadline: Instant) -> Result<Waited, String> {
+pub async fn wait_for_code(reader: &Reader, cursor: Cursor, deadline: Instant) -> Result<Waited, String> {
     // A server that does not answer at all is worth knowing at once. Later it is waited out.
     let first = timeout_at(deadline, reader.beyond(cursor.row)).await;
     let mut answer = Ok(first.map_err(|_| NO_ANSWER)??);
     // Keeps the time of `cursor`: when nothing came, the next call is still the same wait.
     let mut next = cursor;
-    let (mut from_others, mut without) = (0, 0);
+    let mut without = 0;
     loop {
         let missed = match answer {
             Ok(arrived) => {
                 let received = arrived.messages.iter().filter(|message| !message.from_me).count();
-                let Ok(mut found) = timeout_at(deadline, codes_in(arrived.messages)).await else {
+                let Ok(found) = timeout_at(deadline, codes_in(arrived.messages)).await else {
                     return Err("The timeout passed before all the messages were read. Call again with a longer one.".into());
                 };
                 next.row = arrived.end.row;
-                let codes = found.len();
-                without = received - codes;
+                without = received - found.len();
                 if !found.is_empty() {
-                    found = named(reader, found, deadline).await;
-                    found.retain(|found| from.is_none_or(|from| is_from(&found.message, found.code.domain.as_deref(), from)));
-                }
-                from_others = codes - found.len();
-                if !found.is_empty() {
-                    let found = found.into_iter().map(|found| {
+                    let found = named(reader, found, deadline).await.into_iter().map(|found| {
                         let timing = timing(&found.message, cursor.time, arrived.end.time);
                         (found, timing)
                     });
-                    return Ok(Waited { found: found.collect(), from_others, without, next: arrived.end });
+                    return Ok(Waited { found: found.collect(), without, next: arrived.end });
                 }
                 None
             }
@@ -117,7 +108,7 @@ pub async fn wait_for_code(reader: &Reader, from: Option<&str>, cursor: Cursor, 
         };
         answer = match timeout_at(deadline, look).await {
             Ok(answer) => answer,
-            Err(_) => return missed.map_or(Ok(Waited { found: Vec::new(), from_others, without, next }), Err),
+            Err(_) => return missed.map_or(Ok(Waited { found: Vec::new(), without, next }), Err),
         };
     }
 }

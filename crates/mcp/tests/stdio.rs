@@ -259,9 +259,9 @@ fn codes(answer: &Value) -> Vec<&str> {
     answer["candidates"].as_array().unwrap().iter().map(|entry| entry["code"].as_str().unwrap()).collect()
 }
 
-/// How many candidates, how many of other senders, and how many messages without a code.
-fn counts(answer: &Value) -> [u64; 3] {
-    ["count", "other_senders", "without_code"].map(|name| answer[name].as_u64().unwrap())
+/// How many candidates, and how many messages without a code.
+fn counts(answer: &Value) -> [u64; 2] {
+    ["count", "without_code"].map(|name| answer[name].as_u64().unwrap())
 }
 
 fn timings(answer: &Value) -> Vec<&str> {
@@ -610,7 +610,7 @@ async fn of_several_codes_the_last_to_arrive_is_first_and_none_comes_twice() {
     table.lock().extend([message("1", APPLE, "Apple", &code("111111"), 100), message("2", APPLE, "Apple", &code("222222"), 300)]);
     let found = agent.ask("wait_for_code", after(cursor, 5)).await;
     assert_eq!(codes(&found), ["222222", "111111"]);
-    assert_eq!(counts(&found), [2, 0, 0]);
+    assert_eq!(counts(&found), [2, 0]);
     let next = agent.ask("wait_for_code", after(found["cursor"].clone(), 1)).await;
     assert!(codes(&next).is_empty(), "{next}");
 }
@@ -642,8 +642,9 @@ async fn only_a_message_as_it_was_sent_has_a_code() {
     assert_eq!(codes(&agent.ask("latest_codes", json!({})).await), ["111111"]);
 }
 
+/// Whose code it is, is not for the server to say.
 #[tokio::test]
-async fn a_code_of_another_service_is_passed_over() {
+async fn every_code_in_the_window_is_returned_whoever_sent_it() {
     let (_server, _, mut agent) = fixture(vec![
         message("1", APPLE, "+34600000009", &code("111111"), 3000),
         message("2", ANA, "+34600000001", "Your Uber code is 2222", 1000),
@@ -651,34 +652,13 @@ async fn a_code_of_another_service_is_passed_over() {
         message("4", ANA, "me", "yes", 100),
     ])
     .await;
-    let from = |sender: &str| json!({ "sender": sender, "cursor": START, "timeout_seconds": 1 });
-    let found = agent.ask("wait_for_code", from("apple")).await;
-    assert_eq!(codes(&found), ["111111"]);
-    assert_eq!(counts(&found), [1, 1, 1]);
-    assert_eq!(codes(&agent.ask("wait_for_code", from("ana ruiz")).await), ["2222"]);
-    let found = agent.ask("wait_for_code", from("google")).await;
-    assert!(codes(&found).is_empty());
-    assert_eq!(counts(&found), [0, 2, 1]);
-}
-
-/// Anyone can write the name of a service in a message.
-#[tokio::test]
-async fn a_code_whose_sender_or_site_is_another_service_is_not_a_match() {
-    let site = |digits: &str, domain: &str| format!("{}\n@{domain} #{digits}", code(digits));
-    let (_server, _, mut agent) = fixture(vec![
-        message("1", GROUP, "Uber", &code("111111"), 1000),
-        message("2", GROUP, "+34600000009", &site("222222", "example.com"), 1000),
-        message("3", GROUP, "Apple", &site("333333", "example.com"), 1000),
-        message("4", GROUP, "+34600000001", &code("444444"), 1000),
-        message("5", GROUP, "+34600000009", &site("555555", "apple.com"), 1000),
-        message("6", GROUP, "+34600000009", &code("666666"), 1000),
-        message("7", GROUP, "Apple", "Your code is 777777", 1000),
-    ])
-    .await;
-    let found = agent.ask("wait_for_code", json!({ "sender": "apple", "cursor": START, "timeout_seconds": 1 })).await;
-    assert_eq!(codes(&found), ["777777", "666666", "555555"]);
-    assert_eq!(counts(&found), [3, 4, 0]);
-    assert_eq!(codes(&agent.ask("wait_for_code", after(START, 1)).await).len(), 7);
+    let found = agent.ask("wait_for_code", after(START, 1)).await;
+    assert_eq!(codes(&found), ["2222", "111111"]);
+    assert_eq!(counts(&found), [2, 1]);
+    assert!(found.get("other_senders").is_none());
+    let picky = json!({ "name": "wait_for_code", "arguments": { "sender": "apple", "cursor": START } });
+    let picky = agent.request("tools/call", picky).await;
+    assert!(picky.to_string().contains("unknown field `sender`"), "{picky}");
 }
 
 #[tokio::test]
