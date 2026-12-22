@@ -3467,6 +3467,11 @@ impl MessagesStore {
         }
     }
 
+    /// Shows an error of the frontend's own the way the store's are.
+    pub fn report(&self, error: String) {
+        self.inner.set_error(error);
+    }
+
     /// Port of `clearError`.
     pub fn clear_error(&self) {
         self.inner.update(|state, events| {
