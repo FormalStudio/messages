@@ -23,10 +23,11 @@ Cargo workspace for the client, Bun for the Mac agent.
   tokio and hands results back through `nd::system::spawn`.
 - `crates/mcp` (binary `messages-mcp`): an MCP server over stdio that lets agents read
   messages and wait for a verification code. It may never change anything: `reader.rs` is its
-  only HTTP client and takes a closed list of queries (`Read`), it uses the core's types and
+  only HTTP client and takes a closed list of routes (`Route`), it uses the core's types and
   mapping but not its `Transport` or store, and it opens no file of the app's cache, since the
   core's client writes photos there. `tests/stdio.rs` holds it to all of that, down to which
-  routes are in the binary. What counts as a code is `codes.rs`: add the message that was read
+  routes are in the binary; its scripted server fails any test that asks for another route.
+  What counts as a code is `codes.rs`: add the message that was read
   wrong to its table.
 - `apps/mac-agent` (`@messages/mac-agent`): TypeScript, runs on the Mac.
 

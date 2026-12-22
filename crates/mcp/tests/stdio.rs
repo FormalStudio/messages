@@ -291,6 +291,21 @@ async fn a_code_from_before_the_call_is_not_waited_for() {
     assert!((Duration::from_secs(3)..Duration::from_secs(5)).contains(&started.elapsed()));
 }
 
+/// The README says what a wait costs.
+#[tokio::test]
+async fn a_wait_asks_one_thing_a_second() {
+    let (server, _, mut agent) = fixture(Vec::new()).await;
+    let started = now();
+    agent.ask("wait_for_code", json!({ "timeout_seconds": 4 })).await;
+    let requests = server.requests.lock();
+    assert!((3..=4).contains(&requests.len()), "{}", requests.len());
+    for (look, request) in requests.iter().enumerate() {
+        assert_eq!(request.path(), "/api/v1/message/query");
+        let minutes = (started - request.json()["after"].as_i64().unwrap()) as f64 / 60_000.0;
+        assert!((minutes - if look == 0 { 15.0 } else { 5.0 }).abs() < 0.1, "{minutes}");
+    }
+}
+
 #[tokio::test]
 async fn a_code_that_arrives_during_the_call_ends_it() {
     let (_server, table, mut agent) = fixture(vec![message("1", APPLE, "Apple", &code("111111"), 1500)]).await;
