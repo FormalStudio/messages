@@ -303,10 +303,19 @@ async fn a_code_of_another_service_is_passed_over() {
 }
 
 #[tokio::test]
-async fn a_cancelled_wait_leaves_the_server_answering() {
-    let (_server, _, mut agent) = fixture(Vec::new()).await;
+async fn a_cancelled_wait_stops_asking_the_server() {
+    let (server, _, mut agent) = fixture(Vec::new()).await;
+    let asked = || server.requests.lock().len();
     let id = agent.send("tools/call", json!({ "name": "wait_for_code", "arguments": { "timeout_seconds": 60 } })).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(asked() >= 2, "it was polling");
     agent.write(json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": id } })).await;
+    // Answered after the cancellation was read, and without a request of its own.
+    agent.request("tools/list", json!({})).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let before = asked();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(asked(), before);
     assert!(codes(&agent.ask("latest_codes", json!({})).await).is_empty());
 }
 
