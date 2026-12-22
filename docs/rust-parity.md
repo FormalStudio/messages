@@ -34,7 +34,7 @@ for core items and `apps/desktop/src/ui/` for UI items at that commit
 - [x] Sends go one at a time, in order (store.ts:1169-1205)
 - [x] Queue waits while offline and flushes on reconnect (store.ts:1177, 587)
 - [x] A server refusal (`TransportError::Server`) fails the message at once (store.ts:1194-1196; transport.ts:272-284)
-- [x] A network failure retries up to 4 attempts, waiting 2 s x attempt (store.ts:129-130, 1197-1199)
+- [x] A connection that was never made retries up to 4 attempts, waiting 2 s x attempt; any other network failure may have arrived and is never repeated (store.ts:129-130, 1197-1199)
 - [x] A send whose socket echo already replaced the optimistic row counts as done even if the HTTP reply was lost (store.ts:1179-1183, 1189-1192, 1207-1210)
 - [x] Optimistic row with temp guid `temp-<ms>-<n>` appears immediately (store.ts:135-139, 1083-1098)
 - [x] Attachment send: optimistic row carries the local path, mime and size; the sent row keeps the local path (store.ts:1130-1157)

@@ -38,6 +38,8 @@ pub struct BlueBubblesOptions {
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// A Mac that went to sleep takes no connection. Giving up on that is an answer: nothing left.
+const SEND_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const ICON_TIMEOUT: Duration = Duration::from_secs(3);
 const ICON_SLOTS: usize = 6;
 const ICONS_DOUBTED: &str = "chat-icons-doubted";
@@ -70,7 +72,6 @@ pub(crate) fn server_base(url: &str) -> Result<Url, String> {
         .ok_or_else(|| format!("Invalid server URL \"{trimmed}\""))
 }
 
-/// reqwest puts the URL, password included, in its message; the cause chain says what went wrong.
 fn avatars_beside(attachments: &Path) -> PathBuf {
     match attachments.parent() {
         Some(parent) => parent.join("avatars"),
@@ -78,7 +79,25 @@ fn avatars_beside(attachments: &Path) -> PathBuf {
     }
 }
 
+/// One connection per request, used for nothing else and never made again: only then does a
+/// connection that failed mean that nothing was sent. A redirect would be a second one,
+/// after a server that has the whole message.
+fn sending_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .pool_max_idle_per_host(0)
+        .connect_timeout(SEND_CONNECT_TIMEOUT)
+        .build()
+        .expect("a TLS backend")
+}
+
 fn network(err: reqwest::Error) -> TransportError {
+    TransportError::Network(describe(err))
+}
+
+/// reqwest puts the URL, password included, in its message; the cause chain says what went wrong.
+fn describe(err: reqwest::Error) -> String {
     let err = err.without_url();
     let mut message = err.to_string();
     let mut source = std::error::Error::source(&err);
@@ -87,7 +106,7 @@ fn network(err: reqwest::Error) -> TransportError {
         message.push_str(&cause.to_string());
         source = cause.source();
     }
-    if err.is_connect() { TransportError::Unsent(message) } else { TransportError::Network(message) }
+    message
 }
 
 fn io_error(err: std::io::Error) -> TransportError {
@@ -163,6 +182,23 @@ impl<T> Envelope<T> {
     }
 }
 
+fn read_envelope<T: DeserializeOwned>(http: reqwest::StatusCode, bytes: &[u8]) -> TransportResult<Envelope<T>> {
+    let body = repair_lone_surrogates(bytes);
+    match serde_json::from_slice::<Envelope<T>>(&body) {
+        Ok(envelope) => match envelope.failure(http) {
+            Some(err) => Err(err),
+            None => Ok(envelope),
+        },
+        Err(shape) => match serde_json::from_slice::<Envelope<IgnoredAny>>(&body) {
+            Ok(envelope) => Err(envelope.failure(http).unwrap_or_else(|| TransportError::Server {
+                status: http.as_u16(),
+                message: format!("Unexpected response from the server: {shape}"),
+            })),
+            Err(_) => Err(TransportError::Network(format!("Request failed (status {})", http.as_u16()))),
+        },
+    }
+}
+
 enum Body {
     None,
     Json(Value),
@@ -229,6 +265,7 @@ struct Inner {
     password: String,
     attachments_dir: PathBuf,
     http: reqwest::Client,
+    sending: reqwest::Client,
     connection: Mutex<Option<Connection>>,
     contacts: RwLock<Arc<ContactIndex>>,
     contacts_seeded: AtomicBool,
@@ -277,6 +314,7 @@ impl BlueBubblesTransport {
                 password: options.password,
                 attachments_dir: options.attachments_dir,
                 http,
+                sending: sending_client(),
                 connection: Mutex::new(None),
                 contacts: RwLock::new(Arc::new(ContactIndex::default())),
                 contacts_seeded: AtomicBool::new(false),
@@ -336,28 +374,28 @@ impl Inner {
         let response = builder.send().await.map_err(network)?;
         let http = response.status();
         let bytes = response.bytes().await.map_err(network)?;
-        let body = repair_lone_surrogates(&bytes);
-        match serde_json::from_slice::<Envelope<T>>(&body) {
-            Ok(envelope) => match envelope.failure(http) {
-                Some(err) => Err(err),
-                None => Ok(envelope),
-            },
-            Err(shape) => match serde_json::from_slice::<Envelope<IgnoredAny>>(&body) {
-                Ok(envelope) => Err(envelope.failure(http).unwrap_or_else(|| TransportError::Server {
-                    status: http.as_u16(),
-                    message: format!("Unexpected response from the server: {shape}"),
-                })),
-                Err(_) => Err(TransportError::Network(format!("Request failed (status {})", http.as_u16()))),
-            },
-        }
+        read_envelope(http, &bytes)
     }
 
     async fn data<T: DeserializeOwned>(&self, method: reqwest::Method, path: &str, query: &[(&str, String)], body: Body) -> TransportResult<T> {
         self.request(method, path, query, body).await?.ok_or_else(|| TransportError::Server { status: 200, message: "The server sent no data".into() })
     }
 
-    async fn send(&self, path: &str, body: Body, timeout: Duration) -> TransportResult<RawMessage> {
-        match self.request_within(reqwest::Method::POST, path, &[], body, timeout).await {
+    /// A POST that makes the Mac send something, now or later.
+    async fn send<T: DeserializeOwned>(&self, path: &str, body: Body, timeout: Duration) -> TransportResult<T> {
+        let request = self.sending.post(self.url(path, &[])).timeout(timeout);
+        let request = match body {
+            Body::None => request,
+            Body::Json(json) => request.json(&json),
+            Body::Form(form) => request.multipart(form),
+        };
+        let response = request.send().await.map_err(|err| if err.is_connect() { TransportError::Unsent(describe(err)) } else { network(err) })?;
+        let http = response.status();
+        if http.is_redirection() {
+            return Err(TransportError::Network(format!("The server pointed to another address (status {})", http.as_u16())));
+        }
+        let bytes = response.bytes().await.map_err(network)?;
+        match read_envelope(http, &bytes).map(|envelope| envelope.data) {
             Err(TransportError::Server { message, .. }) if message.contains("already queued") => Err(TransportError::Queued(message)),
             // A success that cannot be read is a send that went out with its answer lost.
             Err(TransportError::Server { status, message }) if status < 400 => Err(TransportError::Network(message)),
@@ -1208,7 +1246,7 @@ impl Transport for BlueBubblesTransport {
             ("selectedMessageGuid", options.reply_to.map(Value::from)),
             ("partIndex", replying.then(|| Value::from(0))),
         ]);
-        let raw = self.inner.send("/message/text", Body::Json(body), SEND_TEXT_TIMEOUT).await?;
+        let raw: RawMessage = self.inner.send("/message/text", Body::Json(body), SEND_TEXT_TIMEOUT).await?;
         Ok(self.inner.map_message(&raw, Some(chat_guid)).await)
     }
 
@@ -1226,7 +1264,7 @@ impl Transport for BlueBubblesTransport {
         if options.is_audio {
             form = form.text("isAudioMessage", "true");
         }
-        let raw = self.inner.send("/message/attachment", Body::Form(form), SEND_ATTACHMENT_TIMEOUT).await?;
+        let raw: RawMessage = self.inner.send("/message/attachment", Body::Form(form), SEND_ATTACHMENT_TIMEOUT).await?;
         Ok(self.inner.map_message(&raw, Some(chat_guid)).await)
     }
 
@@ -1262,7 +1300,7 @@ impl Transport for BlueBubblesTransport {
             ("message", Some(Value::from(first_message))),
             ("service", service.map(|service| Value::from(service_name(service)))),
         ]);
-        let raw: RawChat = self.inner.data(reqwest::Method::POST, "/chat/new", &[], Body::Json(body)).await?;
+        let raw: RawChat = self.inner.send("/chat/new", Body::Json(body), SEND_TEXT_TIMEOUT).await?;
         Ok(self.inner.map_chats(std::slice::from_ref(&raw)).await.remove(0))
     }
 
@@ -1281,7 +1319,7 @@ impl Transport for BlueBubblesTransport {
             "scheduledFor": send_at,
             "schedule": { "type": "once" },
         });
-        let raw: RawScheduledMessage = self.inner.data(reqwest::Method::POST, "/message/schedule", &[], Body::Json(body)).await?;
+        let raw: RawScheduledMessage = self.inner.send("/message/schedule", Body::Json(body), REQUEST_TIMEOUT).await?;
         Ok(to_scheduled_message(&raw).unwrap_or_else(|| ScheduledMessage {
             id: raw.id_string(),
             chat_guid: chat_guid.to_owned(),
@@ -1557,7 +1595,7 @@ mod tests {
         let current = answer.clone();
         let server = serve(move |request| {
             let (status, body) = current.lock().clone();
-            if request.path().ends_with("/icon") { Response { status, content_type: "image/jpeg", body } } else { Response::json(404, json!({ "status": 404 })) }
+            if request.path().ends_with("/icon") { Response { content_type: "image/jpeg", ..Response::bytes(status, &body) } } else { Response::json(404, json!({ "status": 404 })) }
         })
         .await;
         let dir = crate::dedupe::tests::TestDir::new("icon-doubt");
@@ -1710,6 +1748,36 @@ mod tests {
         assert!(matches!(send(400, json!({ "status": 400, "message": "No such chat" })).await, TransportError::Server { status: 400, .. }));
         assert!(matches!(send(200, json!({ "status": 200, "message": "Success" })).await, TransportError::Network(_)));
         assert!(matches!(send(200, json!({ "status": 200, "message": "Success", "data": { "guid": 5 } })).await, TransportError::Network(_)));
+    }
+
+    #[tokio::test]
+    async fn only_a_connection_that_was_never_made_says_a_send_did_not_leave() {
+        // Bound and never accepting is a port nobody else gets; dropped, it refuses.
+        let closed = format!("http://{}", tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap());
+        let dir = crate::dedupe::tests::TestDir::new("unsent");
+        let nobody = transport_at(&closed, &dir.join("cache"));
+        assert!(matches!(nobody.send_text("chat", "hi", SendTextOptions::default()).await, Err(TransportError::Unsent(_))));
+
+        type Answer = fn(&str) -> Response;
+        let answers: [Answer; 5] = [
+            |to| Response::redirect(303, to),
+            |to| Response::redirect(307, to),
+            |_| Response { status: 302, ..Response::json(302, json!({ "status": 400, "message": "No" })) },
+            |_| Response::lost(),
+            |_| Response::json(200, json!({ "status": 200, "message": "Success", "data": { "guid": "g" } })).cut_short(),
+        ];
+        for (index, answer) in answers.into_iter().enumerate() {
+            let to = closed.clone();
+            let server = serve(move |_| answer(&to)).await;
+            let transport = transport_at(&server.url, &dir.join("cache"));
+            let sent = [
+                transport.send_text("chat", "hi", SendTextOptions::default()).await.map(|_| ()),
+                transport.create_chat(&["+15555550100".into()], "hi", None).await.map(|_| ()),
+                transport.schedule_text("chat", "hi", 0).await.map(|_| ()),
+            ];
+            assert!(sent.iter().all(|sent| matches!(sent, Err(TransportError::Network(_)))), "{index}: {sent:?}");
+            assert_eq!(server.requests.lock().len(), 3, "{index}");
+        }
     }
 
     #[test]

@@ -23,9 +23,10 @@ pub const SEND_ATTACHMENT_TIMEOUT: Duration = Duration::from_secs(21 * 60);
 
 /// `Server` is a definite answer (a 4xx or 5xx envelope) and is never retried.
 /// `Queued` is the answer to a repeat of a send the server is still working on.
-/// `Unsent` is a request that never left: nothing took the connection, or there was nothing to send.
-/// `Network` is anything else a request throws, a dropped socket or a timeout: it says
-/// nothing about whether the request got through.
+/// `Unsent` is a send of which no byte can have arrived: its one connection was never
+/// made, or there was nothing to send.
+/// `Network` is anything else a request throws, a dropped socket, a timeout or a redirect:
+/// it says nothing about whether the request got through.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum TransportError {
     #[error("{message}")]

@@ -32,20 +32,32 @@ pub struct Response {
     pub status: u16,
     pub content_type: &'static str,
     pub body: Vec<u8>,
+    pub location: Option<String>,
+    /// How much of the body is announced and never comes.
+    pub missing: usize,
 }
 
 impl Response {
     pub fn json(status: u16, value: serde_json::Value) -> Self {
-        Response { status, content_type: "application/json", body: value.to_string().into_bytes() }
+        Response { content_type: "application/json", ..Self::bytes(status, value.to_string().as_bytes()) }
     }
 
     pub fn bytes(status: u16, body: &[u8]) -> Self {
-        Response { status, content_type: "application/octet-stream", body: body.to_vec() }
+        Response { status, content_type: "application/octet-stream", body: body.to_vec(), location: None, missing: 0 }
     }
 
     /// Hangs up without answering.
     pub fn lost() -> Self {
-        Response { status: 0, content_type: "", body: Vec::new() }
+        Self::bytes(0, b"")
+    }
+
+    pub fn redirect(status: u16, to: &str) -> Self {
+        Response { location: Some(to.to_owned()), ..Self::bytes(status, b"") }
+    }
+
+    /// Hangs up halfway through the body.
+    pub fn cut_short(self) -> Self {
+        Response { missing: 100, ..self }
     }
 }
 
@@ -99,10 +111,11 @@ pub async fn serve(answer: impl Fn(&Request) -> Response + Send + Sync + 'static
                     return;
                 }
                 let head = format!(
-                    "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
                     response.status,
                     response.content_type,
-                    response.body.len()
+                    response.body.len() + response.missing,
+                    response.location.map(|to| format!("Location: {to}\r\n")).unwrap_or_default()
                 );
                 let _ = socket.write_all(head.as_bytes()).await;
                 let _ = socket.write_all(&response.body).await;
