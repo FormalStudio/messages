@@ -25,6 +25,7 @@ use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use tokio::task::AbortHandle;
+use tokio::time::MissedTickBehavior;
 
 use crate::agent::{AgentConfig, AgentError, ChatPrefs, MacAgentClient, SharedPrefs, is_pinned};
 use crate::cache::{CachedState, Snapshot, StateCache, snapshot_for_cache};
@@ -1662,16 +1663,21 @@ impl MessagesStore {
         if every > 0 {
             let store = self.clone();
             let reconcile = self.spawn_task(async move {
-                let mut since_pass = 0;
+                let timer = |every| {
+                    let every = Duration::from_millis(every);
+                    let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+                    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                    timer
+                };
+                let (mut pass, mut look) = (timer(every), timer(CATCH_UP_EVERY_MS));
                 loop {
-                    let wait = CATCH_UP_EVERY_MS.min(every - since_pass);
-                    tokio::time::sleep(Duration::from_millis(wait)).await;
-                    since_pass += wait;
-                    if since_pass < every {
-                        store.catch_up().await;
-                    } else {
-                        since_pass = 0;
-                        store.reconcile().await;
+                    tokio::select! {
+                        biased;
+                        _ = pass.tick() => {
+                            store.reconcile().await;
+                            look.reset();
+                        }
+                        _ = look.tick() => store.catch_up().await,
                     }
                 }
             });
@@ -4431,6 +4437,8 @@ mod tests {
         chat_page: usize,
         /// Holds an answer that lists messages back, once it was made up.
         page_delay_ms: u64,
+        /// Holds the count of new rows back.
+        rows_delay_ms: u64,
         focus_calls: Vec<String>,
         focus: FocusStatus,
         notify_calls: Vec<String>,
@@ -4515,6 +4523,7 @@ mod tests {
                 chat_page_delay_ms: 0,
                 chat_page: usize::MAX,
                 page_delay_ms: 0,
+                rows_delay_ms: 0,
                 focus_calls: Vec::new(),
                 focus: FocusStatus::None,
                 notify_calls: Vec::new(),
@@ -4662,6 +4671,10 @@ mod tests {
         }
 
         async fn rows_since(&self, cursor: &RowCursor) -> TransportResult<Option<u64>> {
+            let delay = self.lock().rows_delay_ms;
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
             let fake = self.lock();
             let same_table = cursor.guid.is_none() || fake.guid_at(cursor.row) == cursor.guid;
             Ok(same_table.then(|| fake.messages.len().saturating_sub(cursor.row as usize) as u64))
@@ -8081,6 +8094,19 @@ mod tests {
             transport.emit(TransportEvent::Chat(chat("new", 0)));
             settle(&store).await;
             assert_eq!(announced(&mut events), [""; 0]);
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn slow_looks_do_not_put_off_the_pass() {
+            let transport = FakeTransport::new(vec![chat("a", 2000)]);
+            let store = started(&transport, StoreOptions { warm_chats: Some(0), reconcile_every_ms: None, ..options() }).await;
+            let passes = transport.lock().change_calls;
+            transport.lock().rows_delay_ms = 2_000;
+            tokio::time::sleep(Duration::from_secs(35)).await;
+            assert_eq!(transport.lock().change_calls, passes + 1);
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            assert_eq!(transport.lock().change_calls, passes + 2);
             store.stop().await;
         }
 
