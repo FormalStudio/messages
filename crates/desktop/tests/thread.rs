@@ -178,7 +178,7 @@ fn the_switcher_jumps_to_a_conversation() {
         return;
     }
     let app = open_alex();
-    app.keyboard().press("cmd-k").unwrap();
+    app.keyboard().press(if cfg!(target_os = "macos") { "cmd-k" } else { "ctrl-k" }).unwrap();
     let search = app.get_by_test_id("switcher.search");
     expect(&search).to_be_visible().unwrap();
     app.keyboard().type_text("family").unwrap();
@@ -190,6 +190,16 @@ fn the_switcher_jumps_to_a_conversation() {
     expect(&app.get_by_test_id("chat-title")).to_contain_text("Family").unwrap();
 }
 
+fn click_title(app: &nd_test::AppHandle) {
+    if cfg!(target_os = "macos") {
+        app.get_by_test_id("chat-title").click().unwrap();
+    } else {
+        // The drawn header makes the whole identity a tap target. Its title is plain text.
+        let title = app.get_by_test_id("thread-identity").bounding_box().unwrap().expect("the title is laid out");
+        app.mouse().click(title.x + title.width / 2., title.y + title.height / 2.).unwrap();
+    }
+}
+
 #[test]
 fn details_open_and_close_from_the_toolbar() {
     if !real_allowed() {
@@ -198,7 +208,7 @@ fn details_open_and_close_from_the_toolbar() {
     let app = open_alex();
     let width = || app.get_by_test_id("thread-view").bounding_box().unwrap().map_or(0., |b| b.width);
     let wide = width();
-    app.get_by_test_id("chat-title").click().unwrap();
+    click_title(&app);
     expect(&app.get_by_text("Photos and Files").first()).to_be_visible().unwrap();
     let started = Instant::now();
     while width() > wide - 200. {
@@ -207,7 +217,7 @@ fn details_open_and_close_from_the_toolbar() {
     }
     // A collapsed inspector keeps its nodes, still reported visible (docs/nd-parity.md), so the
     // thread getting its width back is what says the panel closed.
-    app.get_by_test_id("chat-title").click().unwrap();
+    click_title(&app);
     let started = Instant::now();
     while width() < wide - 1. {
         assert!(started.elapsed() < Duration::from_secs(5), "the inspector never gave its room back");
@@ -219,7 +229,7 @@ fn details_open_and_close_from_the_toolbar() {
 /// between the two ends means the inspector slid rather than jumped.
 fn opening_widths(app: &nd_test::AppHandle, wide: f32) -> Vec<f32> {
     let width = || app.get_by_test_id("thread-view").bounding_box().unwrap().map_or(0., |b| b.width);
-    app.get_by_test_id("chat-title").click().unwrap();
+    click_title(app);
     let started = Instant::now();
     let mut widths = vec![width()];
     while started.elapsed() < Duration::from_secs(2) {
@@ -245,7 +255,7 @@ fn details_slide_open_the_first_time_too() {
         let between = widths.iter().filter(|w| **w < wide - 1. && **w > narrow + 1.).count();
         println!("{open} open: {between} widths mid-slide: {widths:?}");
         assert!(between > 0, "the {open} open jumped instead of sliding: {widths:?}");
-        app.get_by_test_id("chat-title").click().unwrap();
+        click_title(&app);
         let started = Instant::now();
         while width() < wide - 1. {
             assert!(started.elapsed() < Duration::from_secs(5), "the inspector never gave its room back");

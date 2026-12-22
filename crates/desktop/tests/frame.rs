@@ -19,6 +19,7 @@ const ALEX: &str = "iMessage;-;+14155550134";
 enum Scene {
     /// Alex's conversation open.
     Chat,
+    Family,
     /// Nothing selected.
     Empty,
     /// The new message screen.
@@ -30,6 +31,14 @@ enum Scene {
     /// Five pinned conversations, Alex's open among them and an unread one.
     Pins,
 }
+
+const ADWAITA_SCENES: [(&str, Scene, (f32, f32)); 5] = [
+    ("family", Scene::Family, (1120., 1000.)),
+    ("paged-family", Scene::Family, (360., 700.)),
+    ("paged-new", Scene::NewMessage, (360., 480.)),
+    ("paged-details", Scene::Details, (400., 700.)),
+    ("narrow-details", Scene::Details, (760., 620.)),
+];
 
 const SCENES: [(&str, Scene, (f32, f32)); 10] = [
     ("wide", Scene::Chat, messages::DEFAULT_SIZE),
@@ -49,15 +58,19 @@ const SCENES: [(&str, Scene, (f32, f32)); 10] = [
 const PINS: [&str; 4] =
     [ALEX, "iMessage;+;chat881204957120", "iMessage;-;+14155550199", "iMessage;-;priya.natarajan@icloud.com"];
 
+fn draw(cx: &mut HeadlessAppContext, host: &GpuiHost) {
+    cx.run_until_parked();
+    cx.update(|cx| {
+        // No runtime connects `nd::system` here, so what `rt::spawn` hands back waits for this.
+        host.update(cx, nd::system::run_pending);
+        host.pump(cx);
+        host.draw(cx);
+    });
+}
+
 fn settle(cx: &mut HeadlessAppContext, host: &GpuiHost) {
     for _ in 0..6 {
-        cx.run_until_parked();
-        cx.update(|cx| {
-            // No runtime connects `nd::system` here, so what `rt::spawn` hands back waits for this.
-            host.update(cx, nd::system::run_pending);
-            host.pump(cx);
-            host.draw(cx);
-        });
+        draw(cx, host);
     }
     cx.run_until_parked();
 }
@@ -107,14 +120,20 @@ fn main() {
         return;
     };
     for scheme in [Scheme::Light, Scheme::Dark] {
-        for (label, scene, size) in SCENES {
+        for (label, scene, size) in
+            SCENES.into_iter().chain(ADWAITA_SCENES.into_iter().filter(|_| preset == Preset::Adwaita))
+        {
             let text = nd_gpui::gpui_platform::current_platform(true).text_system();
             let mut cx = HeadlessAppContext::with_platform(
                 text,
                 Arc::new(()),
                 nd_gpui::gpui_platform::current_headless_renderer,
             );
-            let chat = (!matches!(scene, Scene::Empty)).then_some(ALEX);
+            let chat = match scene {
+                Scene::Empty => None,
+                Scene::Family => Some("iMessage;+;chat240119384759"),
+                _ => Some(ALEX),
+            };
             let mut window = None;
             let host = cx.update(|cx| {
                 GpuiHost::builder().quit_when_empty(false).start(cx, |app| {
@@ -136,7 +155,7 @@ fn main() {
             settle(&mut cx, &host);
             let window = window.expect("the window opened");
             match scene {
-                Scene::Chat | Scene::Empty => {}
+                Scene::Chat | Scene::Family | Scene::Empty => {}
                 Scene::Pins => {
                     cx.update(|gcx| {
                         host.update(gcx, |app| {
@@ -169,17 +188,25 @@ fn main() {
                     assert!(centre(&host, window, "details-panel").is_some(), "the title opened the details");
                 }
             }
+            if preset == Preset::Adwaita && label == "paged-list" {
+                assert!(centre(&host, window, "chat-+14155550134").is_some(), "the list fills the window");
+            }
             // Reduced motion still fades a page in: wait it out so the capture shows where it lands.
             // The video poster comes from ffmpeg on tokio, then decodes on the image workers.
             for _ in 0..10 {
                 std::thread::sleep(std::time::Duration::from_millis(100));
-                settle(&mut cx, &host);
+                draw(&mut cx, &host);
             }
             let capture = host.job(|app| app.capture(window)).expect("capture");
             let name = format!("{}-{}-{label}.png", format!("{preset:?}").to_lowercase(), scheme_name(scheme));
             let out = dir.join(name);
             std::fs::write(&out, &capture.png).unwrap();
             println!("screenshot {}", out.display());
+            if label == "paged-details" {
+                let back = centre(&host, window, "back").expect("details has a back button");
+                click(&mut cx, &host, window, back);
+                assert!(centre(&host, window, "thread-identity").is_some(), "back returns to the conversation");
+            }
         }
     }
 }
