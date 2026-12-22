@@ -83,7 +83,7 @@ pub fn preview_text(message: Option<&Message>, chat: &Chat) -> String {
     let who = if message.from_me {
         "You".to_owned()
     } else if let Some(sender) = &message.sender {
-        given_name(sender).to_owned()
+        given_name(sender)
     } else {
         String::new()
     };
@@ -380,7 +380,7 @@ impl Sidebar {
             let selected = self.selected.as_deref() == Some(chat.guid.as_str());
             let name = match chat.participants.first() {
                 Some(person) if !single && !chat.is_group && chat.display_name.is_none() => {
-                    given_name(person).to_owned()
+                    given_name(person)
                 }
                 _ => chat_title(chat),
             };

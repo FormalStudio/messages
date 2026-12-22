@@ -428,20 +428,25 @@ pub fn chat_title(chat: &Chat) -> String {
         return chat.participants.first().map_or_else(|| chat.identifier.clone(), |h| handle_name(h).to_owned());
     }
     // Messages names an unnamed group by its people's first names: "Ana & Ben", "Ana, Ben & Cleo".
-    let names: Vec<&str> = chat.participants.iter().map(given_name).collect();
+    let names: Vec<String> = chat.participants.iter().map(given_name).collect();
     match names.as_slice() {
         [] => chat.identifier.clone(),
-        [one] => (*one).to_owned(),
+        [one] => one.clone(),
         [rest @ .., last] if names.len() <= 4 => format!("{} & {last}", rest.join(", ")),
         _ => format!("{} & {} more", names[..3].join(", "), names.len() - 3),
     }
 }
 
-/// A contact's first name, or the whole address when the handle has no name.
-pub fn given_name(handle: &Handle) -> &str {
+/// Between the names of people who share an address.
+pub(crate) const EITHER: &str = " or ";
+
+/// A contact's first name, or the whole address when the handle has no name. An
+/// address several people share has the first name of each.
+pub fn given_name(handle: &Handle) -> String {
+    let first = |name: &str| name.split_whitespace().next().unwrap_or(name).to_owned();
     match handle.name.as_deref().map(str::trim) {
-        Some(name) if !name.is_empty() => name.split_whitespace().next().unwrap_or(name),
-        _ => &handle.address,
+        Some(name) if !name.is_empty() => name.split(EITHER).map(first).collect::<Vec<_>>().join(EITHER),
+        _ => handle.address.clone(),
     }
 }
 
@@ -505,7 +510,9 @@ mod tests {
         assert_eq!(chat_title(&group(vec![ana.clone(), ben.clone(), cleo, dan, ana.clone()])), "Ana, Ben, Cleo & 2 more");
         let named = Chat { display_name: Some("Family".into()), ..group(vec![ana.clone(), ben]) };
         assert_eq!(chat_title(&named), "Family");
-        assert_eq!(chat_title(&Chat { participants: vec![ana], ..Chat::default() }), "Ana Ruiz");
+        assert_eq!(chat_title(&Chat { participants: vec![ana.clone()], ..Chat::default() }), "Ana Ruiz");
+        let home = person(Some("Ana Ruiz or Ben Okafor"), "home@x");
+        assert_eq!(chat_title(&group(vec![home, ana])), "Ana or Ben & Ana");
     }
 
     #[test]

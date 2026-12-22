@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::model::{Chat, Contact, GroupEvent, Handle, Message};
+use crate::model::{Chat, Contact, EITHER, GroupEvent, Handle, Message};
 
 /// Shorter numbers (a local number, a short code) only match digit for digit.
 const NATIONAL_DIGITS: usize = 8;
@@ -82,6 +82,10 @@ pub(crate) fn canonical(address: &str) -> Option<String> {
     })
 }
 
+fn same_name(a: &str, b: &str) -> bool {
+    a.split_whitespace().map(str::to_lowercase).eq(b.split_whitespace().map(str::to_lowercase))
+}
+
 fn tail(digits: &str) -> Option<&str> {
     digits.len().checked_sub(NATIONAL_DIGITS).map(|start| &digits[start..])
 }
@@ -136,7 +140,8 @@ impl<T: PartialEq> AddressMap<T> {
 
 #[derive(Clone, Debug)]
 struct Entry {
-    id: String,
+    /// None for an address on the cards of several people.
+    id: Option<String>,
     name: String,
     avatar: Option<String>,
 }
@@ -152,13 +157,36 @@ pub struct ContactIndex {
 }
 
 impl ContactIndex {
+    /// An address on cards with different names could be any of those people, a
+    /// landline at home say. It gets all their names and is owned by none of them,
+    /// so no photo is a guess and no two conversations are taken for one person's.
     pub fn new(contacts: &[Contact]) -> Self {
         let mut index = ContactIndex::default();
+        let mut cards_of: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut shared: HashMap<Vec<usize>, usize> = HashMap::new();
         // A card with no name says nothing about who a number belongs to.
         for contact in contacts.iter().filter(|contact| !contact.name.trim().is_empty()) {
-            let entry = index.entries.len();
-            index.entries.push(Entry { id: contact.id.clone(), name: contact.name.clone(), avatar: contact.avatar.clone() });
+            let card = index.entries.len();
+            index.entries.push(Entry { id: Some(contact.id.clone()), name: contact.name.clone(), avatar: contact.avatar.clone() });
             for address in &contact.addresses {
+                let Some(key) = canonical(address) else { continue };
+                let cards = cards_of.entry(key).or_default();
+                // Two cards of one person: the one with a photo says more.
+                match cards.iter_mut().find(|other| same_name(&index.entries[**other].name, &contact.name)) {
+                    Some(other) if index.entries[*other].avatar.is_none() => *other = card,
+                    Some(_) => {}
+                    None => cards.push(card),
+                }
+                let entry = match cards.as_slice() {
+                    [one] => *one,
+                    several => *shared.entry(several.to_vec()).or_insert_with(|| {
+                        let mut names: Vec<&str> = several.iter().map(|card| index.entries[*card].name.trim()).collect();
+                        names.sort_unstable();
+                        let name = names.join(EITHER);
+                        index.entries.push(Entry { id: None, name, avatar: None });
+                        index.entries.len() - 1
+                    }),
+                };
                 index.by_address.insert(address, entry);
             }
         }
@@ -194,9 +222,9 @@ impl ContactIndex {
         (!doubtful).then(|| &self.entries[entry])
     }
 
-    /// The id of the contact that owns `address`.
+    /// The id of the contact that owns `address`, when that is one person.
     pub fn owner(&self, address: &str) -> Option<&str> {
-        self.lookup(address).map(|entry| entry.id.as_str())
+        self.lookup(address).and_then(|entry| entry.id.as_deref())
     }
 
     pub fn resolve(&self, address: &str) -> Option<&str> {
@@ -334,6 +362,24 @@ mod tests {
         let contacts = ContactIndex::new(&[contact("1", "Casey", &["+15555550100"], None), contact("2", "", &["+15555550100"], None)]);
         assert_eq!(contacts.resolve("+15555550100"), Some("Casey"));
         assert_eq!(contacts.owner("+15555550100"), Some("1"));
+    }
+
+    #[test]
+    fn an_address_on_the_cards_of_two_people_names_both_and_belongs_to_neither() {
+        let ana = contact("1", "Ana Ruiz", &["+34 922 123 456", "home@example.com", "+34600000001"], Some("/ana.jpg"));
+        let ben = contact("2", "Ben Ruiz", &["0034922123456", "Home@example.com"], Some("/ben.jpg"));
+        for cards in [[ana.clone(), ben.clone()], [ben, ana.clone()]] {
+            let contacts = ContactIndex::new(&cards);
+            for address in ["+34922123456", "922123456", "home@example.com"] {
+                assert_eq!(contacts.resolve(address), Some("Ana Ruiz or Ben Ruiz"), "{address}");
+                assert_eq!((contacts.owner(address), contacts.avatar(address)), (None, None));
+            }
+            assert_eq!((contacts.resolve("+34600000001"), contacts.owner("+34600000001")), (Some("Ana Ruiz"), Some("1")));
+        }
+        // A second card of the same person is no doubt.
+        let again = contact("3", " ana  ruiz", &["+34922123456"], None);
+        let contacts = ContactIndex::new(&[again, ana]);
+        assert_eq!((contacts.owner("+34922123456"), contacts.avatar("+34922123456")), (Some("1"), Some("/ana.jpg")));
     }
 
     #[test]

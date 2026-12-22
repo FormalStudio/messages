@@ -961,12 +961,9 @@ pub fn to_contact(raw: &RawContact, avatar_path: Option<String>) -> Contact {
         .filter_map(|entry| entry.address.clone())
         .filter(|address| !address.is_empty())
         .collect();
-    let present = |value: &Option<String>| value.clone().filter(|value| !value.is_empty());
-    let name = present(&raw.display_name).or_else(|| match (present(&raw.first_name), present(&raw.last_name)) {
-        (Some(first), Some(last)) => Some(format!("{first} {last}")),
-        (Some(first), None) => Some(first),
-        _ => present(&raw.nickname),
-    });
+    let present = |value: &Option<String>| value.clone().filter(|value| !value.trim().is_empty());
+    let full = [&raw.first_name, &raw.last_name].into_iter().filter_map(present).collect::<Vec<_>>().join(" ");
+    let name = present(&raw.display_name).or((!full.is_empty()).then_some(full)).or_else(|| present(&raw.nickname));
     Contact {
         id: raw.id_string(),
         name: name.unwrap_or_default(),
@@ -1298,6 +1295,15 @@ mod tests {
     fn a_contact_without_a_name_stays_nameless_instead_of_taking_its_number() {
         let raw = raw_contact(json!({ "id": "1", "phoneNumbers": [{ "address": "+15555550100" }], "emails": [] }));
         assert_eq!(to_contact(&raw, None).name, "");
+    }
+
+    #[test]
+    fn a_card_with_only_a_surname_goes_by_that() {
+        let name = |fields: Value| to_contact(&raw_contact(merge(json!({ "id": "1", "phoneNumbers": [], "emails": [] }), fields)), None).name;
+        assert_eq!(name(json!({ "lastName": "Blake" })), "Blake");
+        assert_eq!(name(json!({ "firstName": " ", "lastName": "Blake", "nickname": "JB" })), "Blake");
+        assert_eq!(name(json!({ "firstName": "Jordan", "nickname": "JB" })), "Jordan");
+        assert_eq!(name(json!({ "nickname": "JB" })), "JB");
     }
 
     #[test]
