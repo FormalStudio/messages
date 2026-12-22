@@ -25,6 +25,7 @@ use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use tokio::task::AbortHandle;
+use tokio::time::MissedTickBehavior;
 
 use crate::agent::{AgentConfig, AgentError, ChatPrefs, MacAgentClient, SharedPrefs, is_pinned};
 use crate::cache::{CachedState, Snapshot, StateCache, snapshot_for_cache};
@@ -42,7 +43,8 @@ use crate::model::{
 };
 use crate::transport::{
     AttachmentPathOptions, Cleared, ConnectionStatus, EditOptions, FaceTimeStatus, ListChatsOptions, LoadMessagesOptions, Page, ReactOptions, RowCursor,
-    SEND_ATTACHMENT_TIMEOUT, SEND_TEXT_TIMEOUT, SendAttachmentOptions, SendTextOptions, Transport, TransportError, TransportEvent, TransportKind, TransportResult, Upload,
+    SEND_ATTACHMENT_TIMEOUT, SEND_TEXT_TIMEOUT, SendAttachmentOptions, SendTextOptions, StoredMessage, Transport, TransportError, TransportEvent, TransportKind,
+    TransportResult, Upload,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -336,6 +338,9 @@ const PENDING_WAIT_MAX: Duration = Duration::from_secs(6 * 3600);
 const KEEP_MESSAGES: usize = 100;
 /// The server is slow per message once attributedBody is requested, and one big request can hang it for minutes.
 const SWEEP_PAGE: u32 = 10;
+/// BlueBubbles announces no row that reached chat.db more than 30 s after its date,
+/// and messages come in that late whenever the Mac's push connection was down.
+const CATCH_UP_EVERY_MS: u64 = 5_000;
 /// Further behind than this, paging the threads again is cheaper than walking the rows.
 const REPAGE_ROWS: u64 = 500;
 /// Receipts and edits are looked up by the Mac's clock, which this one can run ahead of.
@@ -817,6 +822,13 @@ pub enum Arrival {
     History,
 }
 
+/// News from a chat that is not here yet.
+struct Unplaced {
+    message: Arc<Message>,
+    target: Option<Arc<Message>>,
+    arrival: Arrival,
+}
+
 /// The messages last announced, by this run or one before it. A thread can let go of a
 /// row and read it again, and the server sends some twice, so the rows cannot say what
 /// was news before.
@@ -891,7 +903,7 @@ struct Private {
     focus_checked_at: HashMap<String, Millis>,
     announced: Announced,
     /// News from chats that are not here yet.
-    unplaced: VecDeque<(Arc<Message>, Option<Arc<Message>>)>,
+    unplaced: VecDeque<Unplaced>,
     /// Every change up to here, by the Mac's clock, was left to paging the threads
     /// again, and so was every change dated later than that moment. From then on a date
     /// that is still to come is not asked for until it has: what a clock that runs ahead
@@ -1159,27 +1171,7 @@ impl MessagesStore {
         if self.inner.state.read().capabilities.scheduled_messages {
             self.refresh_scheduled().await;
         }
-        let every = self.inner.options.reconcile_every_ms.unwrap_or(30_000);
-        if every > 0 {
-            let store = self.clone();
-            let reconcile = self.spawn_task(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_millis(every)).await;
-                    store.reconcile().await;
-                }
-            });
-            let store = self.clone();
-            let focus = self.spawn_task(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_millis(FOCUS_POLL_MS)).await;
-                    let selected = store.inner.state.read().selected_chat.clone();
-                    store.refresh_focus(selected.as_deref(), None).await;
-                }
-            });
-            let mut private = self.inner.private.lock();
-            private.reconcile_timer = Some(reconcile);
-            private.focus_timer = Some(focus);
-        }
+        self.start_timers();
         let store = self.clone();
         self.spawn(async move { store.sync_prefs().await });
         let store = self.clone();
@@ -1671,6 +1663,43 @@ impl MessagesStore {
         });
     }
 
+    fn start_timers(&self) {
+        let every = self.inner.options.reconcile_every_ms.unwrap_or(30_000);
+        if every > 0 {
+            let store = self.clone();
+            let reconcile = self.spawn_task(async move {
+                let timer = |every| {
+                    let every = Duration::from_millis(every);
+                    let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+                    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                    timer
+                };
+                let (mut pass, mut look) = (timer(every), timer(CATCH_UP_EVERY_MS));
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = pass.tick() => {
+                            store.reconcile().await;
+                            look.reset();
+                        }
+                        _ = look.tick() => store.look_for_rows().await,
+                    }
+                }
+            });
+            let store = self.clone();
+            let focus = self.spawn_task(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(FOCUS_POLL_MS)).await;
+                    let selected = store.inner.state.read().selected_chat.clone();
+                    store.refresh_focus(selected.as_deref(), None).await;
+                }
+            });
+            let mut private = self.inner.private.lock();
+            private.reconcile_timer = Some(reconcile);
+            private.focus_timer = Some(focus);
+        }
+    }
+
     /// Port of `reconcile`: chat list, open thread, then the rows stored since `cursor` in pages of ten.
     pub async fn reconcile(&self) {
         if self.claim_reconcile() {
@@ -1691,6 +1720,35 @@ impl MessagesStore {
         private.reconciling = true;
         private.reconcile_passes += 1;
         true
+    }
+
+    /// The rows the socket said nothing about, without the rest of a pass.
+    async fn look_for_rows(&self) {
+        {
+            let state = self.inner.state.read();
+            let mut private = self.inner.private.lock();
+            if state.status != ConnectionStatus::Online || private.reconciling || !private.caught_up {
+                return;
+            }
+            private.reconciling = true;
+        }
+        if let Err(error) = self.new_rows().await {
+            tracing::debug!("catch up: {error}");
+        }
+        let reconnected = {
+            let mut private = self.inner.private.lock();
+            private.reconciling = false;
+            !private.caught_up
+        };
+        // The pass a reconnect asks for found the slot taken.
+        if reconnected {
+            self.reconcile().await;
+        }
+    }
+
+    async fn new_rows(&self) -> Result<bool, TransportError> {
+        let behind = self.rows_behind().await?;
+        self.sweep_rows(behind).await
     }
 
     async fn reconcile_claimed(&self) {
@@ -1869,6 +1927,7 @@ impl MessagesStore {
     async fn sweep_rows(&self, mut left: u64) -> Result<bool, TransportError> {
         let Some(start) = self.inner.state.read().cursor.as_ref().map(|cursor| cursor.row) else { return Ok(true) };
         let mut from = start;
+        let mut asked = HashSet::new();
         while left > 0 {
             if self.stopped() || !self.online() {
                 return Ok(false);
@@ -1884,11 +1943,42 @@ impl MessagesStore {
             left = left.saturating_sub(page.len() as u64);
             from = through;
             let Some(last) = page.last().map(|last| RowCursor { row: last.row, guid: Some(last.message.guid.clone()) }) else { continue };
+            self.fetch_unknown_chats(&page, &mut asked).await;
             self.apply_swept(page.into_iter().map(|stored| stored.message).collect(), Arrival::CatchUp);
             self.inner.state.write().cursor = Some(last);
             self.inner.schedule_cache();
         }
         Ok(true)
+    }
+
+    /// The chats of `page` that are not here yet, each asked for once per `asked`.
+    async fn fetch_unknown_chats(&self, page: &[StoredMessage], asked: &mut HashSet<String>) {
+        for StoredMessage { message, .. } in page {
+            let unknown = |chat_guid: &str| self.inner.state.read().chat(chat_guid).is_none();
+            if message.reaction.is_some() || !unknown(&message.chat_guid) || !asked.insert(message.chat_guid.clone()) {
+                continue;
+            }
+            let chat = match self.inner.transport.get_chat(&message.chat_guid).await {
+                Ok(chat) => chat,
+                Err(error) => {
+                    tracing::debug!("{}: {error}", message.chat_guid);
+                    continue;
+                }
+            };
+            // Placing the chat announces what waited for it, and that can have been read since.
+            let queued = self.inner.waiting_for(&message.chat_guid);
+            for guids in queued.chunks(PENDING_BATCH) {
+                match self.inner.transport.messages_by_guid(guids).await {
+                    Ok(found) => self.inner.drop_read(found.iter()),
+                    Err(error) => tracing::debug!("{}: {error}", message.chat_guid),
+                }
+            }
+            self.inner.drop_read(page.iter().map(|stored| &stored.message));
+            // What the socket brought in the meantime knows more.
+            if unknown(&message.chat_guid) {
+                self.upsert_chat(chat);
+            }
+        }
     }
 
     /// Receipts, edits and unsends the socket did not deliver. False when the pass was cut short.
@@ -3635,7 +3725,7 @@ impl Inner {
         Some(Box::new(move || {
             let state = me.state.read();
             let private = me.private.lock();
-            let unplaced: HashSet<&str> = private.unplaced.iter().map(|(message, _)| message.guid.as_str()).collect();
+            let unplaced: HashSet<&str> = private.unplaced.iter().map(|waiting| waiting.message.guid.as_str()).collect();
             let announced = private.announced.order.iter().filter(|guid| !unplaced.contains(guid.as_str())).cloned().collect();
             let kept = snapshot_for_cache(&state, private.outbox.iter().filter(|item| !item.discarded).cloned().collect(), private.read_locally.clone());
             CachedState { server_account: private.account.clone(), announced, ..kept }
@@ -3809,9 +3899,15 @@ impl Inner {
                 followups.push(self.apply_message(state, events, message, arrival));
                 continue;
             }
+            // The thread waits for a page; the list does not.
+            let newest = |last: &Message| last.guid != message.guid && last.date <= message.date;
+            if arrival == Arrival::CatchUp && state.chat(&message.chat_guid).is_some_and(|chat| chat.last_message.as_ref().is_none_or(newest)) {
+                let read_receipt = self.show_newest(state, events, &self.named_message(message.clone()), true, arrival);
+                followups.push(Followup { read_receipt, ..Followup::default() });
+            }
             // Its row comes with a page, which is not where news comes from.
             if is_news(&self.private.lock(), &message, arrival, true, false) {
-                self.announce(state, events, Arc::new(self.named_message(message.clone())), None);
+                self.announce(state, events, Arc::new(self.named_message(message.clone())), None, arrival);
             }
             if let Some((_, held)) = self.private.lock().paging.get_mut(&message.chat_guid) {
                 held.push(message);
@@ -3974,7 +4070,7 @@ impl Inner {
         let target = state.find_message(&message.chat_guid, &reaction.target_guid).cloned();
         let sender = self.reaction_sender(state, message);
         if arrival == Arrival::Socket && !message.from_me && !reaction.removed {
-            self.announce(state, events, Arc::new(Message { sender: sender.clone(), ..message.clone() }), target.clone());
+            self.announce(state, events, Arc::new(Message { sender: sender.clone(), ..message.clone() }), target.clone(), arrival);
         }
         match target {
             Some(target) => {
@@ -4000,7 +4096,7 @@ impl Inner {
     }
 
     /// Every message is news once, also when nobody was to be told because its chat is muted.
-    fn announce(&self, state: &AppState, events: &mut Vec<StoreEvent>, message: Arc<Message>, target: Option<Arc<Message>>) {
+    fn announce(&self, state: &AppState, events: &mut Vec<StoreEvent>, message: Arc<Message>, target: Option<Arc<Message>>, arrival: Arrival) {
         let mut private = self.private.lock();
         if !private.announced.insert(&message.guid) {
             return;
@@ -4009,12 +4105,24 @@ impl Inner {
             Some(chat) if !chat.muted => events.push(StoreEvent::Incoming(Incoming { chat: chat.clone(), message, target })),
             Some(_) => {}
             None => {
-                private.unplaced.push_back((message, target));
+                private.unplaced.push_back(Unplaced { message, target, arrival });
                 if private.unplaced.len() > ANNOUNCED {
                     private.unplaced.pop_front();
                 }
             }
         }
+    }
+
+    fn waiting_for(&self, chat_guid: &str) -> Vec<String> {
+        self.private.lock().unplaced.iter().filter(|waiting| waiting.message.chat_guid == chat_guid).map(|waiting| waiting.message.guid.clone()).collect()
+    }
+
+    /// Lets go of waiting news that `rows` show was read: itself, or by a later one that was read or that I wrote.
+    fn drop_read<'a>(&self, rows: impl Iterator<Item = &'a Message> + Clone) {
+        let read = |waiting: &Message| {
+            rows.clone().any(|row| row.chat_guid == waiting.chat_guid && row.date >= waiting.date && (row.from_me || row.date_read.is_some()))
+        };
+        self.private.lock().unplaced.retain(|waiting| !read(&waiting.message));
     }
 
     /// Announces what came in for a chat before the chat itself did, unless it is
@@ -4025,10 +4133,14 @@ impl Inner {
         if private.unplaced.is_empty() {
             return;
         }
-        let (placed, unplaced) = std::mem::take(&mut private.unplaced).into_iter().partition(|(message, _)| state.chat(&message.chat_guid).is_some());
+        let (placed, unplaced) = std::mem::take(&mut private.unplaced).into_iter().partition(|waiting| state.chat(&waiting.message.chat_guid).is_some());
         private.unplaced = unplaced;
         let placed: VecDeque<_> = placed;
-        for (message, target) in placed {
+        for Unplaced { message, target, arrival } in placed {
+            // It was young when it was found, which can be a while ago.
+            if arrival == Arrival::CatchUp && !is_young(&message) {
+                continue;
+            }
             let last = state.chat(&message.chat_guid).and_then(|chat| chat.last_message.as_ref());
             let read = state.find_message(&message.chat_guid, &message.guid).is_some_and(|row| row.date_read.is_some())
                 || last.is_some_and(|last| last.date >= message.date && (last.from_me || last.date_read.is_some()))
@@ -4073,6 +4185,32 @@ impl Inner {
             state.typing.remove(chat_guid);
         }
         push_event(events, StoreEvent::Typing(chat_guid.to_owned()));
+    }
+
+    /// Puts the newest message of a chat on its row in the list. Returns the chat when it is
+    /// in view, so the server has to hear that this was read.
+    fn show_newest(&self, state: &mut AppState, events: &mut Vec<StoreEvent>, message: &Message, is_new: bool, arrival: Arrival) -> Option<String> {
+        let chat_guid = &message.chat_guid;
+        let primary = conversation_guid(&state.grouping, chat_guid);
+        let (read, marked_unread, selected_and_visible) = {
+            let private = self.private.lock();
+            // One the socket brings now was not here to be read, however late it is.
+            let read_here = (arrival != Arrival::Socket || !is_new) && read_here(&private, message);
+            let engaged = private.engaged.as_ref().is_some_and(|(engaged, at)| engaged == primary && at.elapsed() < ENGAGED_FOR);
+            (message.date_read.is_some() || read_here, private.forced_unread.contains(chat_guid), state.selected_chat.as_deref() == Some(primary) && engaged)
+        };
+        self.patch_chat(state, events, chat_guid, |row| {
+            row.last_message = Some(message.clone());
+            row.last_activity = row.last_activity.max(message.date);
+            if selected_and_visible {
+                row.unread = false;
+            } else if !message.from_me && (is_new || read) {
+                // Read on another device, it takes the dot away without waiting for the sweep.
+                row.unread = !read || marked_unread;
+            }
+        });
+        // The chat is already flagged read by now, so `mark_read` would skip it; tell the server directly.
+        (is_new && !message.from_me && selected_and_visible && arrival != Arrival::Local).then(|| chat_guid.clone())
     }
 
     fn apply_message(&self, state: &mut AppState, events: &mut Vec<StoreEvent>, incoming: Message, arrival: Arrival) -> Followup {
@@ -4145,7 +4283,7 @@ impl Inner {
                 // A re-read that brings back what is already here must not touch state at all.
                 if *existing == merged {
                     if is_news(&self.private.lock(), &existing, arrival, false, false) {
-                        self.announce(state, events, existing, None);
+                        self.announce(state, events, existing, None, arrival);
                     }
                     return followup;
                 }
@@ -4172,44 +4310,20 @@ impl Inner {
                 message
             }
         };
-        let (read, marked_unread) = {
-            let mut private = self.private.lock();
-            // A page of old rows says nothing about a chat marked unread here.
-            if is_new && matches!(arrival, Arrival::Local | Arrival::Socket) {
-                private.forced_unread.remove(&chat_guid);
-            }
-            // One the socket brings now was not here to be read, however late it is.
-            let read_here = (arrival != Arrival::Socket || !is_new) && read_here(&private, &message);
-            (message.date_read.is_some() || read_here, private.forced_unread.contains(&chat_guid))
-        };
+        // A page of old rows says nothing about a chat marked unread here.
+        if is_new && matches!(arrival, Arrival::Local | Arrival::Socket) {
+            self.private.lock().forced_unread.remove(&chat_guid);
+        }
         let newest_is_this = state.messages.get(&chat_guid).and_then(|list| list.last()).is_some_and(|newest| newest.guid == message.guid)
             && state.chat(&chat_guid).and_then(|chat| chat.last_message.as_ref()).is_none_or(|last| last.date <= message.date);
         let news = is_news(&self.private.lock(), &message, arrival, is_new, newest_is_this);
         match state.chat(&chat_guid).cloned() {
-            Some(_) if newest_is_this => {
-                let primary = conversation_guid(&state.grouping, &chat_guid);
-                let selected_and_visible = state.selected_chat.as_deref() == Some(primary)
-                    && self.private.lock().engaged.as_ref().is_some_and(|(engaged, at)| engaged == primary && at.elapsed() < ENGAGED_FOR);
-                self.patch_chat(state, events, &chat_guid, |row| {
-                    row.last_message = Some((*message).clone());
-                    row.last_activity = row.last_activity.max(message.date);
-                    if selected_and_visible {
-                        row.unread = false;
-                    } else if !message.from_me && (is_new || read) {
-                        // Read on another device, it takes the dot away without waiting for the sweep.
-                        row.unread = !read || marked_unread;
-                    }
-                });
-                // The chat is already flagged read by now, so `mark_read` would skip it; tell the server directly.
-                if is_new && !message.from_me && selected_and_visible && arrival != Arrival::Local {
-                    followup.read_receipt = Some(chat_guid.clone());
-                }
-            }
+            Some(_) if newest_is_this => followup.read_receipt = self.show_newest(state, events, &message, is_new, arrival),
             None if arrival != Arrival::Local => followup.fetch_chat = Some(chat_guid.clone()),
             _ => {}
         }
         if news {
-            self.announce(state, events, message.clone(), None);
+            self.announce(state, events, message.clone(), None, arrival);
         }
         if is_new && !message.from_me {
             for member in conversation_members(&state.grouping, &chat_guid) {
@@ -4340,6 +4454,8 @@ mod tests {
         chat_page: usize,
         /// Holds an answer that lists messages back, once it was made up.
         page_delay_ms: u64,
+        /// Holds the count of new rows back.
+        rows_delay_ms: u64,
         focus_calls: Vec<String>,
         focus: FocusStatus,
         notify_calls: Vec<String>,
@@ -4424,6 +4540,7 @@ mod tests {
                 chat_page_delay_ms: 0,
                 chat_page: usize::MAX,
                 page_delay_ms: 0,
+                rows_delay_ms: 0,
                 focus_calls: Vec::new(),
                 focus: FocusStatus::None,
                 notify_calls: Vec::new(),
@@ -4571,6 +4688,10 @@ mod tests {
         }
 
         async fn rows_since(&self, cursor: &RowCursor) -> TransportResult<Option<u64>> {
+            let delay = self.lock().rows_delay_ms;
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
             let fake = self.lock();
             let same_table = cursor.guid.is_none() || fake.guid_at(cursor.row) == cursor.guid;
             Ok(same_table.then(|| fake.messages.len().saturating_sub(cursor.row as usize) as u64))
@@ -6428,6 +6549,55 @@ mod tests {
             }
         }
 
+        /// A row that is in the table and that no socket event names.
+        #[tokio::test(start_paused = true)]
+        async fn a_late_row_is_read_from_the_server_before_the_next_pass() {
+            let (still, held) = std::sync::mpsc::channel::<()>();
+            tokio::task::spawn_blocking(move || held.recv());
+            let rows: Arc<Mutex<Vec<Value>>> = Arc::default();
+            let table = rows.clone();
+            let server = crate::testing::serve(move |request| {
+                if request.path() != "/api/v1/message/query" {
+                    return Response::json(404, json!({ "status": 404, "message": "Not Found" }));
+                }
+                let query = request.json();
+                let args = &query["where"][0]["args"];
+                let row = |row: &Value| row["originalROWID"].as_i64().unwrap();
+                let wanted = |found: &Value| match (args["row"].as_i64(), args["after"].as_i64()) {
+                    (Some(at), _) if query["where"][0]["statement"].as_str().unwrap().contains('=') => row(found) == at,
+                    (Some(at), _) => row(found) > at,
+                    (_, Some(after)) => row(found) > after && row(found) <= args["through"].as_i64().unwrap(),
+                    _ => false,
+                };
+                let found: Vec<Value> = table.lock().iter().filter(|row| wanted(row)).cloned().collect();
+                Response::json(200, json!({ "status": 200, "metadata": { "total": found.len() }, "data": found }))
+            })
+            .await;
+            let transport = BlueBubblesTransport::new(
+                BlueBubblesOptions { url: server.url.clone(), password: "p".into(), attachments_dir: std::env::temp_dir() },
+                reqwest::Client::new(),
+            );
+            let store = MessagesStore::new(Arc::new(transport), StoreOptions { warm_chats: Some(0), ..StoreOptions::default() }, tokio::runtime::Handle::current());
+            store.handle(TransportEvent::Connection { status: ConnectionStatus::Online, error: None });
+            store.handle(TransportEvent::Chat(chat("a", 1000)));
+            {
+                let mut state = store.inner.state.write();
+                state.cursor = Some(RowCursor { row: 0, guid: None });
+                state.reach.insert("a".into(), Reach::Whole);
+            }
+            store.inner.private.lock().caught_up = true;
+            store.start_timers();
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            let late = json!({ "originalROWID": 1, "guid": "late", "text": "late", "dateCreated": now_ms() - 240_000, "isFromMe": false, "chats": [{ "guid": "a" }] });
+            rows.lock().push(late);
+            tokio::time::advance(Duration::from_secs(6)).await;
+            until("the late row", || texts(&store, "a") == ["late"]).await;
+            store.stop().await;
+            drop(still);
+        }
+
         /// Everything that has ever made the app ask again.
         async fn stir(store: &MessagesStore) {
             let connection = |status| TransportEvent::Connection { status, error: None };
@@ -7911,6 +8081,101 @@ mod tests {
             assert!(announced(&mut events).is_empty());
             store.stop().await;
             std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_row_the_socket_never_named_is_announced_within_seconds() {
+            let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
+            let store = started(&transport, StoreOptions { warm_chats: Some(0), reconcile_every_ms: None, ..options() }).await;
+            let mut events = store.events();
+            let passes = transport.lock().change_calls;
+            transport.lock().messages.push(message("b", "a minute late", now_ms() - 60_000, false));
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            settle(&store).await;
+            assert_eq!(announced(&mut events), ["a minute late"]);
+            assert_eq!(transport.lock().change_calls, passes);
+            tokio::time::sleep(Duration::from_secs(26)).await;
+            settle(&store).await;
+            assert_eq!(transport.lock().change_calls, passes + 1);
+            assert!(announced(&mut events).is_empty());
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_late_row_shows_in_the_list_without_its_thread() {
+            let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
+            let store = started(&transport, StoreOptions { warm_chats: Some(0), ..options() }).await;
+            assert!(!store.state().reach.contains_key("b"));
+            let mut events = store.events();
+            transport.lock().chats.push(chat("c", 0));
+            let (known, unknown) = (now_ms() - 60_000, now_ms() - 50_000);
+            transport.lock().messages.extend([message("b", "late", known, false), message("c", "first ever", unknown, false)]);
+            store.look_for_rows().await;
+            settle(&store).await;
+            assert_eq!(announced(&mut events), ["late", "first ever"]);
+            {
+                let state = store.state();
+                for (guid, text, date) in [("b", "late", known), ("c", "first ever", unknown)] {
+                    let row = state.chat(guid).unwrap();
+                    assert_eq!((row.last_message.as_ref().unwrap().text.as_str(), row.last_activity, row.unread), (text, date, true));
+                    assert!(!state.reach.contains_key(guid) && !state.messages.contains_key(guid));
+                }
+                assert_eq!(state.chats[0].guid, "c");
+            }
+            transport.lock().messages.push(message("b", "written on the phone", now_ms() - 40_000, true));
+            store.look_for_rows().await;
+            assert_eq!(store.state().chat("b").unwrap().last_message.as_ref().unwrap().text, "written on the phone");
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn what_waited_for_its_chat_too_long_is_no_news() {
+            let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
+            let store = started(&transport, StoreOptions { warm_chats: Some(0), ..options() }).await;
+            let mut events = store.events();
+            transport.lock().messages.push(message("new", "nearly old", now_ms() - 105_000, false));
+            store.look_for_rows().await;
+            tokio::time::sleep(Duration::from_secs(16)).await;
+            transport.emit(TransportEvent::Chat(chat("new", 0)));
+            settle(&store).await;
+            assert_eq!(announced(&mut events), [""; 0]);
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn slow_looks_do_not_put_off_the_pass() {
+            let transport = FakeTransport::new(vec![chat("a", 2000)]);
+            let store = started(&transport, StoreOptions { warm_chats: Some(0), reconcile_every_ms: None, ..options() }).await;
+            let passes = transport.lock().change_calls;
+            transport.lock().rows_delay_ms = 2_000;
+            tokio::time::sleep(Duration::from_secs(35)).await;
+            assert_eq!(transport.lock().change_calls, passes + 1);
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            assert_eq!(transport.lock().change_calls, passes + 2);
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn what_was_read_while_it_waited_for_its_chat_is_no_news() {
+            let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
+            let store = started(&transport, StoreOptions { warm_chats: Some(0), ..options() }).await;
+            let mut events = store.events();
+            let late = now_ms() - 60_000;
+            let waiting = [message("new", "read on the phone", late, false), message("new", "unread", late + 1, false), message("other", "answered on the phone", late, false)];
+            transport.lock().messages.extend(waiting);
+            store.look_for_rows().await;
+            assert_eq!(announced(&mut events), [""; 0]);
+
+            {
+                let mut fake = transport.lock();
+                fake.chats.extend([chat("new", 0), chat("other", 0)]);
+                fake.messages.iter_mut().find(|item| item.text == "read on the phone").unwrap().date_read = Some(late + 5_000);
+                fake.messages.extend([message("new", "next", late + 10_000, false), message("other", "the answer", late + 10_000, true)]);
+            }
+            store.look_for_rows().await;
+            settle(&store).await;
+            assert_eq!(announced(&mut events), ["unread", "next"]);
+            store.stop().await;
         }
 
         #[tokio::test(start_paused = true)]
