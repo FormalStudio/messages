@@ -99,6 +99,7 @@ fn answer(request: &Request, table: &Table) -> Response {
             rows.retain(|row| {
                 row["dateCreated"].as_i64() >= body["after"].as_i64()
                     && args(&body, "row").is_none_or(|after| row["originalROWID"].as_i64() > after.as_i64())
+                    && args(&body, "through").is_none_or(|through| row["originalROWID"].as_i64() <= through.as_i64())
                     && (!chats || row["chats"] != json!([]))
                     && args(&body, "chatGuids").is_none_or(|guids| guids.as_array().unwrap().contains(&row["chats"][0]["guid"]))
                     && text.as_ref().is_none_or(|text| row["text"].as_str().unwrap_or_default().to_lowercase().contains(text))
@@ -555,6 +556,33 @@ async fn a_code_under_a_full_page_is_found() {
         let found = agent.ask("wait_for_code", after(START, 3)).await;
         assert_eq!(codes(&found), ["111111"], "under {newer}");
         assert_eq!(codes(&agent.ask("latest_codes", json!({})).await), ["111111"], "under {newer}");
+    }
+}
+
+/// The server sorts by date. A code that comes in after an answer goes on a page that was already
+/// read, and an old message synced after the code on one that was not.
+#[tokio::test]
+async fn a_code_that_comes_in_between_two_requests_is_not_lost() {
+    // The first look takes five: two to find the last row and three for the rows up to it.
+    for between in 1..=5 {
+        let rows = (0..2500).map(|n| message(&format!("talk{n}"), GROUP, "+34600000002", "hello", 60_000)).collect();
+        let late: Arc<Mutex<Option<Table>>> = Arc::default();
+        let (target, asked) = (late.clone(), Mutex::new(0));
+        let (_server, table, mut agent) = fixture_with(rows, move |_, response| {
+            *asked.lock() += 1;
+            if *asked.lock() == between {
+                let table = target.lock();
+                table.as_ref().unwrap().lock().extend([message("code", APPLE, "Apple", &code("111111"), 0), message("synced", GROUP, "+34600000002", "hello", 60 * 60_000)]);
+            }
+            response
+        })
+        .await;
+        *late.lock() = Some(table.clone());
+        let first = agent.ask("wait_for_code", after(START, 1)).await;
+        let second = agent.ask("wait_for_code", after(first["cursor"].clone(), 1)).await;
+        let found: Vec<&str> = codes(&first).into_iter().chain(codes(&second)).collect();
+        assert_eq!(found, ["111111"], "after request {between}");
+        assert_eq!(second["cursor"].as_str().unwrap().split('.').next(), Some("c2502"), "after request {between}");
     }
 }
 

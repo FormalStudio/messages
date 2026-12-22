@@ -243,34 +243,58 @@ impl Reader {
         self.ask_at(Route::Messages, Some(filters)).await
     }
 
-    /// Every row that `filters` lets through, and what time the server had at the start.
-    async fn all(&self, filters: Value) -> Result<(Vec<RawMessage>, Option<Millis>), String> {
-        let (mut rows, time) = self.page(filters.clone(), MESSAGE_LIMIT, 0).await?;
-        let mut last = rows.len();
-        while last == MESSAGE_LIMIT as usize {
-            let (page, _) = self.page(filters.clone(), MESSAGE_LIMIT, rows.len()).await?;
-            last = page.len();
+    /// Every message as it was first sent, dated from `after` on, newest first.
+    pub async fn since(&self, after: Millis) -> Result<Vec<Message>, String> {
+        let mut rows: Vec<RawMessage> = Vec::new();
+        loop {
+            let (page, _) = self.page(json!({ "after": after }), MESSAGE_LIMIT, rows.len()).await?;
+            let last = page.len() < MESSAGE_LIMIT as usize;
             rows.extend(page);
+            if last {
+                break;
+            }
         }
         // One that arrives between two pages moves the rest down, so the next page repeats a row.
         let mut seen = HashSet::new();
         rows.retain(|row| seen.insert(row.guid.clone()));
-        Ok((rows, time))
-    }
-
-    /// Every message as it was first sent, dated from `after` on, newest first.
-    pub async fn since(&self, after: Millis) -> Result<Vec<Message>, String> {
-        let (rows, _) = self.all(json!({ "after": after })).await?;
         Ok(rows.iter().filter(|row| original(row)).map(plain).collect())
     }
 
-    /// What the Mac got after `row`. Asks for no chats: a row that is not in one yet would be
-    /// left out, and turn up later before a cursor that is already past it.
+    /// The rows after `row`, at most a full answer of them, and what time the server had. Asks for
+    /// no chats: a row that is not in one yet would be left out, and turn up later before a cursor
+    /// that is already past it.
+    async fn after(&self, row: i64) -> Result<(Vec<RawMessage>, Option<Millis>), String> {
+        self.page(json!({ "where": [{ "statement": "message.ROWID > :row", "args": { "row": row } }] }), MESSAGE_LIMIT, 0).await
+    }
+
+    /// What the Mac got after `row`, up to the last row there was at the start. What comes in
+    /// later is after `end`. An answer that is not full is all there is at one moment. The server
+    /// only sorts by date, and rows that come in between two pages of that can push one across the
+    /// edge unseen. So more than one answer is read by row number, in ranges that fit in one.
     pub async fn beyond(&self, row: i64) -> Result<Arrived, String> {
-        let (mut rows, time) = self.all(json!({ "where": [{ "statement": "message.ROWID > :row", "args": { "row": row } }] })).await?;
+        let last = |rows: &[RawMessage], row: i64| rows.iter().map(|row| row.original_rowid).max().unwrap_or(row).max(row);
+        let full = |rows: &[RawMessage]| rows.len() >= MESSAGE_LIMIT as usize;
+        let (mut rows, time) = self.after(row).await?;
+        let mut end = last(&rows, row);
+        if full(&rows) {
+            loop {
+                let (newer, _) = self.after(end).await?;
+                end = last(&newer, end);
+                if !full(&newer) {
+                    break;
+                }
+            }
+            rows.clear();
+            let mut from = row;
+            while from < end {
+                let through = end.min(from + i64::from(MESSAGE_LIMIT));
+                let range = json!({ "statement": "message.ROWID > :row AND message.ROWID <= :through", "args": { "row": from, "through": through } });
+                rows.extend(self.page(json!({ "where": [range] }), MESSAGE_LIMIT, 0).await?.0);
+                from = through;
+            }
+        }
         rows.sort_by_key(|row| std::cmp::Reverse(row.original_rowid));
-        let last = rows.first().map_or(row, |last| last.original_rowid.max(row));
-        Ok(Arrived { messages: rows.iter().filter(|row| original(row)).map(plain).collect(), end: Cursor { row: last, time } })
+        Ok(Arrived { messages: rows.iter().filter(|row| original(row)).map(plain).collect(), end: Cursor { row: end, time } })
     }
 
     /// The last row there is. The server cannot be asked for it, so this takes the last of the
