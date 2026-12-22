@@ -40,8 +40,8 @@ use crate::model::{
     capabilities_for, handle_name,
 };
 use crate::transport::{
-    AttachmentPathOptions, ConnectionStatus, EditOptions, FaceTimeStatus, ListChatsOptions, LoadMessagesOptions, ReactOptions, RowCursor,
-    SendAttachmentOptions, SendTextOptions, Transport, TransportError, TransportEvent, TransportKind,
+    AttachmentPathOptions, ConnectionStatus, EditOptions, FaceTimeStatus, ListChatsOptions, LoadMessagesOptions, Page, ReactOptions, RowCursor,
+    SEND_ATTACHMENT_TIMEOUT, SEND_TEXT_TIMEOUT, SendAttachmentOptions, SendTextOptions, Transport, TransportError, TransportEvent, TransportKind,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,6 +276,8 @@ struct Inner {
     stopped: AtomicBool,
     /// Cuts every `pause` short: `stop` and a reconnect.
     wake: Notify,
+    /// A send was queued or settled while `flush_outbox` waits for one that is due later.
+    outbox_changed: Notify,
     me: Weak<Inner>,
 }
 
@@ -323,6 +325,9 @@ const CONNECT_RETRY_MS: u64 = 2000;
 const CONNECT_RETRY_MAX_MS: u64 = 30_000;
 const SEND_ATTEMPTS: u32 = 4;
 const SEND_RETRY_MS: u64 = 2000;
+/// How often the thread is asked again about a send whose fate is not known.
+const SEND_POLL: Duration = Duration::from_secs(10);
+const SEND_UNCONFIRMED: &str = "The Mac did not confirm this message. Check the conversation before sending it again.";
 const DRAFT_SYNC_DEBOUNCE_MS: u64 = 2000;
 const EXPORT_MAX_MESSAGES: usize = 2000;
 const CHAT_PAGE: u32 = 200;
@@ -464,11 +469,8 @@ fn merge_attachments(existing: &[Attachment], incoming: &[Attachment]) -> Vec<At
         .collect()
 }
 
-/// An optimistic row and a server row describe the same send when text and
-/// attachment names agree, unless the server's is from before it: an old "ok" is not this one.
-fn same_send(mine: &Message, theirs: &Message) -> bool {
-    theirs.date + CLOCK_SLACK_MS >= mine.date
-        && mine.text == theirs.text
+fn same_content(mine: &Message, theirs: &Message) -> bool {
+    mine.text == theirs.text
         && mine.attachments.len() == theirs.attachments.len()
         && mine.attachments.iter().zip(&theirs.attachments).all(|(a, b)| a.name == b.name)
 }
@@ -519,18 +521,80 @@ pub(crate) enum Outgoing {
     Attachment { path: PathBuf, name: String },
 }
 
-/// A send waiting its turn. Sends go out one at a time, in order, and wait for
-/// the connection to come back. The queue is written to the state cache with
-/// everything else, so a relaunch while offline picks the sends up again.
+impl Outgoing {
+    /// How long the server can be at it before it gives up.
+    fn patience(&self) -> Duration {
+        match self {
+            Outgoing::Text { .. } => SEND_TEXT_TIMEOUT,
+            Outgoing::Attachment { .. } => SEND_ATTACHMENT_TIMEOUT,
+        }
+    }
+}
+
+/// When a send was handed to the server, and what tells it from messages that
+/// say the same. On disk before the request leaves, so a relaunch knows too.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Attempt {
+    first: Millis,
+    last: Millis,
+    /// Messages like this one that were here before the first attempt.
+    seen: Vec<String>,
+    /// Whether the thread was up to date then. If not, one from before the
+    /// first attempt can be another device's that had not arrived yet.
+    caught_up: bool,
+}
+
+/// A send waiting its turn. Sends go out one at a time, in order within their
+/// chat, and wait for the connection to come back. The queue is written to the
+/// state cache with everything else, so a relaunch while offline picks the
+/// sends up again.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct OutboxItem {
     chat_guid: String,
     temp_guid: String,
     optimistic: Message,
-    #[serde(skip)]
-    attempts: u32,
+    /// The message that started the thread this replies in, which is what chat.db records.
+    reply_root: Option<String>,
     send: Outgoing,
+    /// None while it certainly never left.
+    attempted: Option<Attempt>,
+    /// Requests that failed since launch without saying whether they got through.
+    #[serde(skip)]
+    failures: u32,
+    #[serde(skip)]
+    last_error: Option<String>,
+    /// Not looked at again before this.
+    #[serde(skip)]
+    due: Option<tokio::time::Instant>,
+    /// The server holds it, or it cannot be told from another message: it is not
+    /// sent again, and fails when nothing has settled it by then.
+    #[serde(skip)]
+    settles_by: Option<tokio::time::Instant>,
+}
+
+impl OutboxItem {
+    /// Whether `theirs`, a message the server lists without our temp guid, can be this send.
+    fn could_be(&self, theirs: &Message) -> bool {
+        let Some(attempt) = &self.attempted else { return false };
+        let latest = attempt.last + self.send.patience().as_millis() as Millis + CLOCK_SLACK_MS;
+        let same_target = match (&self.optimistic.reply_to, &theirs.reply_to) {
+            (None, None) => true,
+            (Some(mine), Some(target)) => mine == target || self.reply_root.as_ref() == Some(target),
+            _ => false,
+        };
+        theirs.from_me
+            && (attempt.first - CLOCK_SLACK_MS..=latest).contains(&theirs.date)
+            && !attempt.seen.contains(&theirs.guid)
+            && same_target
+            && same_content(&self.optimistic, theirs)
+    }
+
+    /// Whether `theirs`, the only message that can be this send, has to be.
+    fn must_be(&self, theirs: &Message) -> bool {
+        self.attempted.as_ref().is_some_and(|attempt| attempt.caught_up || theirs.date >= attempt.first)
+    }
 }
 
 /// What `apply_message` leaves to do once the write lock is released.
@@ -580,6 +644,8 @@ struct Private {
     focus_checked_at: HashMap<String, Millis>,
     outbox: VecDeque<OutboxItem>,
     flushing: bool,
+    /// Whether a pass has completed since the connection last came up.
+    caught_up: bool,
     event_loop: Option<AbortHandle>,
     /// Asks the event loop to apply everything the transport has already queued.
     barrier: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
@@ -605,6 +671,7 @@ impl MessagesStore {
             directory: RwLock::new(Arc::new(ContactIndex::default())),
             stopped: AtomicBool::new(false),
             wake: Notify::new(),
+            outbox_changed: Notify::new(),
             me: me.clone(),
         });
         Self { inner }
@@ -734,6 +801,7 @@ impl MessagesStore {
             if let Some(first) = first {
                 self.select_chat(Some(&first)).await;
             }
+            self.inner.private.lock().caught_up = true;
         }
         if self.inner.state.read().capabilities.scheduled_messages {
             self.refresh_scheduled().await;
@@ -799,10 +867,9 @@ impl MessagesStore {
         self.inner.transport.seed_contacts(&contacts);
         // Sends that never left: back on their rows and back in the queue, to go
         // out once the connection is up.
-        for item in outbox {
+        for item in outbox.into_iter().filter(|item| !self.settled(item)).collect::<Vec<_>>() {
             self.apply_message(item.optimistic.clone(), false, false);
-            // The app may have closed with this one on its way out.
-            self.inner.private.lock().outbox.push_back(OutboxItem { attempts: 1, ..item });
+            self.inner.private.lock().outbox.push_back(item);
         }
     }
 
@@ -1114,9 +1181,16 @@ impl MessagesStore {
                     }
                     was_offline
                 });
+                if status != ConnectionStatus::Online {
+                    self.inner.private.lock().caught_up = false;
+                }
                 if status == ConnectionStatus::Online && was_offline {
                     self.inner.wake.notify_waiters();
-                    self.inner.private.lock().warm_failed.clear();
+                    {
+                        let mut private = self.inner.private.lock();
+                        private.warm_failed.clear();
+                        private.outbox.iter_mut().for_each(|item| item.due = None);
+                    }
                     let has_chats = !self.inner.state.read().chats.is_empty();
                     // The slot is claimed here, before the task runs, so a `reconcile`
                     // that `start` calls next finds it taken rather than running a second pass.
@@ -1280,6 +1354,7 @@ impl MessagesStore {
             return Ok(());
         }
         self.inner.state.write().last_sync_at = started_at;
+        self.inner.private.lock().caught_up = true;
         if self.inner.state.read().capabilities.scheduled_messages {
             self.refresh_scheduled().await;
         }
@@ -1647,8 +1722,12 @@ impl MessagesStore {
         });
     }
 
+    async fn page_before(&self, chat_guid: &str, oldest: Millis) -> Result<Page<Message>, TransportError> {
+        self.inner.transport.load_messages(chat_guid, LoadMessagesOptions { limit: self.page_size(), before: Some(oldest) }).await
+    }
+
     async fn load_before(&self, chat_guid: &str, oldest: Millis) -> Result<(), TransportError> {
-        let page = self.inner.transport.load_messages(chat_guid, LoadMessagesOptions { limit: self.page_size(), before: Some(oldest) }).await?;
+        let page = self.page_before(chat_guid, oldest).await?;
         self.inner.batch(|| {
             for message in page.items {
                 self.apply_message(message, true, true);
@@ -1847,13 +1926,7 @@ impl MessagesStore {
             ..Message::default()
         };
         self.apply_message(optimistic.clone(), false, false);
-        self.enqueue(OutboxItem {
-            chat_guid: chat_guid.to_owned(),
-            temp_guid,
-            optimistic,
-            attempts: 0,
-            send: Outgoing::Text { text: body.to_owned(), reply_to, effect: effect.map(str::to_owned) },
-        });
+        self.enqueue(optimistic, Outgoing::Text { text: body.to_owned(), reply_to, effect: effect.map(str::to_owned) });
     }
 
     /// Port of `scheduleSend`.
@@ -1928,13 +2001,7 @@ impl MessagesStore {
             ..Message::default()
         };
         self.apply_message(optimistic.clone(), false, false);
-        self.enqueue(OutboxItem {
-            chat_guid: chat_guid.to_owned(),
-            temp_guid: temp_guid.clone(),
-            optimistic,
-            attempts: 0,
-            send: Outgoing::Attachment { path: path.to_owned(), name },
-        });
+        self.enqueue(optimistic, Outgoing::Attachment { path: path.to_owned(), name });
         let store = self.clone();
         let (chat_guid, file) = (chat_guid.to_owned(), path.to_owned());
         let is_image = mime_for_path(path).starts_with("image/");
@@ -1972,8 +2039,20 @@ impl MessagesStore {
         });
     }
 
-    fn enqueue(&self, item: OutboxItem) {
-        self.inner.private.lock().outbox.push_back(item);
+    fn enqueue(&self, optimistic: Message, send: Outgoing) {
+        let reply_root = optimistic.reply_to.as_deref().and_then(|target| self.find_message(&optimistic.chat_guid, target)?.reply_to.clone());
+        self.inner.private.lock().outbox.push_back(OutboxItem {
+            chat_guid: optimistic.chat_guid.clone(),
+            temp_guid: optimistic.guid.clone(),
+            optimistic,
+            reply_root,
+            send,
+            attempted: None,
+            failures: 0,
+            last_error: None,
+            due: None,
+            settles_by: None,
+        });
         let store = self.clone();
         self.spawn(async move { store.flush_outbox().await });
     }
@@ -1983,75 +2062,179 @@ impl MessagesStore {
         self.inner.private.lock().outbox.len()
     }
 
-    // One send at a time, in order. A send the server refused fails right away;
-    // one the network lost is retried, and the whole queue waits out a dropped
-    // connection instead of failing every message behind it.
+    /// One send at a time, in order. A send that has to wait holds back only its
+    /// own chat, and the whole queue waits out a dropped connection.
     async fn flush_outbox(&self) {
         {
             let mut private = self.inner.private.lock();
             if private.flushing {
+                self.inner.outbox_changed.notify_one();
                 return;
             }
             private.flushing = true;
         }
         loop {
-            let next = if self.stopped() || !self.online() { None } else { self.inner.private.lock().outbox.front().cloned() };
-            let Some(item) = next else {
-                // Re-checked under the lock: a reconnect that saw `flushing` set
-                // while this loop was leaving would otherwise strand the queue.
-                let mut private = self.inner.private.lock();
-                private.flushing = false;
-                if private.outbox.is_empty() || self.stopped() || !self.online() {
-                    return;
-                }
-                private.flushing = true;
-                continue;
-            };
-            // A reply lost on the way back is not a lost send: once the socket echo has replaced the optimistic row, the send is done.
-            if self.settled(&item) {
-                self.inner.private.lock().outbox.pop_front();
-                continue;
-            }
-            // The attempt before may have gone out with only its answer lost, and
-            // sending it again would reach a person twice: the thread knows.
-            let looked = if item.attempts > 0 { self.load_newest(&item.chat_guid).await } else { Ok(()) };
-            if self.settled(&item) {
-                self.inner.private.lock().outbox.pop_front();
-                continue;
-            }
-            let outcome = match looked {
-                Err(error) if error.is_retryable() => Err(error),
-                _ => self.run_send(&item).await,
-            };
-            match outcome {
-                Ok(sent) => {
-                    self.inner.private.lock().outbox.pop_front();
-                    self.apply_message(Message { temp_guid: Some(item.temp_guid.clone()), ..sent }, false, false);
-                }
-                Err(error) => {
-                    if self.settled(&item) {
-                        self.inner.private.lock().outbox.pop_front();
-                        continue;
+            let next = if self.stopped() || !self.online() { None } else { self.next_send() };
+            match next {
+                Some(Ok(item)) => self.take_turn(item).await,
+                Some(Err(due)) => tokio::select! {
+                    () = tokio::time::sleep_until(due) => {}
+                    () = self.inner.outbox_changed.notified() => {}
+                    () = self.inner.wake.notified() => {}
+                },
+                None => {
+                    // Re-checked under the lock: a reconnect that saw `flushing` set
+                    // while this loop was leaving would otherwise strand the queue.
+                    let mut private = self.inner.private.lock();
+                    private.flushing = false;
+                    if private.outbox.is_empty() || self.stopped() || !self.online() {
+                        return;
                     }
-                    let attempts = {
-                        let mut private = self.inner.private.lock();
-                        match private.outbox.front_mut() {
-                            Some(front) => {
-                                front.attempts += 1;
-                                front.attempts
-                            }
-                            None => SEND_ATTEMPTS,
-                        }
-                    };
-                    if !error.is_retryable() || attempts >= SEND_ATTEMPTS {
-                        self.inner.private.lock().outbox.pop_front();
-                        self.apply_message(Message { error: Some(error.to_string()), ..item.optimistic.clone() }, false, false);
-                    } else {
-                        self.pause(SEND_RETRY_MS * u64::from(attempts)).await;
-                    }
+                    private.flushing = true;
                 }
             }
         }
+    }
+
+    /// The first send whose turn it is, or when the next one is due. Only the oldest of a chat can go.
+    fn next_send(&self) -> Option<Result<OutboxItem, tokio::time::Instant>> {
+        let now = tokio::time::Instant::now();
+        let private = self.inner.private.lock();
+        let mut chats = HashSet::new();
+        let mut soonest: Option<tokio::time::Instant> = None;
+        for item in &private.outbox {
+            if !chats.insert(item.chat_guid.as_str()) {
+                continue;
+            }
+            match item.due.filter(|due| *due > now) {
+                None => return Some(Ok(item.clone())),
+                Some(due) => soonest = Some(soonest.map_or(due, |soonest| soonest.min(due))),
+            }
+        }
+        soonest.map(Err)
+    }
+
+    /// Sends `item`, unless it may have gone out before: then the thread is asked
+    /// first, and only a thread that certainly lacks it lets it go again.
+    async fn take_turn(&self, item: OutboxItem) {
+        if !self.settled(&item) && item.attempted.is_some() {
+            let found = self.find_sent(&item).await;
+            if !self.settled(&item) {
+                match found {
+                    Err(error @ TransportError::Server { status: 404, .. }) => return self.fail_send(&item, error.to_string()),
+                    // No answer is not a no.
+                    Err(error) => {
+                        tracing::warn!("outbox: {error}");
+                        return self.postpone(&item, SEND_POLL, |_| {});
+                    }
+                    Ok(found) => match found.as_slice() {
+                        [sent] if item.must_be(sent) => return self.settle_send(&item, sent.clone()),
+                        [] if item.settles_by.is_none() && item.failures < SEND_ATTEMPTS => {}
+                        [] if item.settles_by.is_none() => return self.fail_send(&item, item.last_error.clone().unwrap_or_else(|| SEND_UNCONFIRMED.into())),
+                        _ => return self.await_settlement(&item),
+                    },
+                }
+            }
+        }
+        if self.settled(&item) {
+            self.forget_send(&item);
+            return;
+        }
+        let Some(item) = self.begin_attempt(&item).await else { return };
+        match self.run_send(&item).await {
+            Ok(sent) => self.settle_send(&item, sent),
+            Err(_) if self.settled(&item) => drop(self.forget_send(&item)),
+            Err(TransportError::Queued(_)) => self.await_settlement(&item),
+            Err(error @ TransportError::Network(_)) => {
+                let wait = Duration::from_millis(SEND_RETRY_MS * u64::from(item.failures + 1));
+                self.postpone(&item, wait, |item| {
+                    item.failures += 1;
+                    item.last_error = Some(error.to_string());
+                });
+            }
+            Err(error) => self.fail_send(&item, error.to_string()),
+        }
+    }
+
+    /// Notes on disk that `item` is about to leave.
+    async fn begin_attempt(&self, item: &OutboxItem) -> Option<OutboxItem> {
+        let now = now_ms();
+        let begun = {
+            let state = self.inner.state.read();
+            let mut private = self.inner.private.lock();
+            let caught_up = private.caught_up && state.has_older.contains_key(&item.chat_guid);
+            let queued = private.outbox.iter_mut().find(|queued| queued.temp_guid == item.temp_guid)?;
+            match &mut queued.attempted {
+                Some(attempt) => attempt.last = now,
+                None => {
+                    let rows = state.messages.get(&item.chat_guid).into_iter().flatten();
+                    let seen = rows.filter(|row| row.guid != item.temp_guid && same_content(&item.optimistic, row)).map(|row| row.guid.clone()).collect();
+                    queued.attempted = Some(Attempt { first: now, last: now, seen, caught_up });
+                }
+            }
+            queued.clone()
+        };
+        if let Some(cache) = &self.inner.options.cache {
+            self.inner.schedule_cache();
+            cache.flush().await;
+        }
+        Some(begun)
+    }
+
+    /// Every message in the thread that can be `item`, back to before it was first tried.
+    async fn find_sent(&self, item: &OutboxItem) -> Result<Vec<Message>, TransportError> {
+        let Some(attempt) = &item.attempted else { return Ok(Vec::new()) };
+        let mut found: Vec<Message> = Vec::new();
+        let mut page = self.inner.transport.load_messages(&item.chat_guid, LoadMessagesOptions { limit: self.page_size(), before: None }).await?;
+        loop {
+            let oldest = page.items.first().map(|message| message.date);
+            for message in page.items {
+                if item.could_be(&message) && found.iter().all(|other| other.guid != message.guid) {
+                    found.push(message);
+                }
+            }
+            match oldest {
+                Some(oldest) if page.has_more && oldest >= attempt.first - CLOCK_SLACK_MS => page = self.page_before(&item.chat_guid, oldest).await?,
+                _ => return Ok(found),
+            }
+        }
+    }
+
+    fn postpone(&self, item: &OutboxItem, wait: Duration, note: impl FnOnce(&mut OutboxItem)) {
+        let mut private = self.inner.private.lock();
+        if let Some(queued) = private.outbox.iter_mut().find(|queued| queued.temp_guid == item.temp_guid) {
+            queued.due = Some(tokio::time::Instant::now() + wait);
+            note(queued);
+        }
+    }
+
+    /// Leaves `item` to the server and looks again later, until the server has given up on it too.
+    fn await_settlement(&self, item: &OutboxItem) {
+        let now = tokio::time::Instant::now();
+        let deadline = item.settles_by.unwrap_or(now + item.send.patience());
+        if now >= deadline {
+            return self.fail_send(item, SEND_UNCONFIRMED.to_owned());
+        }
+        self.postpone(item, SEND_POLL.min(deadline - now), |item| item.settles_by = Some(deadline));
+    }
+
+    fn forget_send(&self, item: &OutboxItem) -> Option<OutboxItem> {
+        let mut private = self.inner.private.lock();
+        let index = private.outbox.iter().position(|queued| queued.temp_guid == item.temp_guid)?;
+        let gone = private.outbox.remove(index);
+        drop(private);
+        self.inner.schedule_cache();
+        gone
+    }
+
+    fn settle_send(&self, item: &OutboxItem, sent: Message) {
+        self.forget_send(item);
+        self.apply_message(Message { temp_guid: Some(item.temp_guid.clone()), ..sent }, false, false);
+    }
+
+    fn fail_send(&self, item: &OutboxItem, error: String) {
+        let Some(item) = self.forget_send(item) else { return };
+        self.apply_message(Message { error: Some(error), ..item.optimistic }, false, false);
     }
 
     async fn run_send(&self, item: &OutboxItem) -> Result<Message, TransportError> {
@@ -2107,7 +2290,7 @@ impl MessagesStore {
             attachment.guid = temp_guid.clone();
         }
         self.apply_message(optimistic.clone(), false, false);
-        self.enqueue(OutboxItem { chat_guid: failed.chat_guid.clone(), temp_guid, optimistic, attempts: 0, send });
+        self.enqueue(optimistic, send);
     }
 
     fn find_message(&self, chat_guid: &str, message_guid: &str) -> Option<Arc<Message>> {
@@ -3063,17 +3246,42 @@ impl Inner {
         }
         let chat_guid = incoming.chat_guid.clone();
         let list = state.messages.entry(chat_guid.clone()).or_default();
-        let mut existing_index = list.iter().position(|item| {
-            item.guid == incoming.guid
-                || incoming.temp_guid.as_ref().is_some_and(|temp| &item.guid == temp || item.temp_guid.as_ref() == Some(temp))
-        });
-        // The socket echoes a send before its HTTP reply lands, and for an
-        // attachment the echo carries no temp guid, so match it to the optimistic
-        // row by content instead of letting it sit beside it.
-        if existing_index.is_none() && from_server && incoming.from_me && incoming.temp_guid.is_none() {
-            existing_index = list.iter().position(|item| {
-                item.temp_guid.as_deref() == Some(item.guid.as_str()) && item.error.is_none() && same_send(item, &incoming)
-            });
+        let existing_index = match &incoming.temp_guid {
+            Some(temp) => {
+                let mine = |item: &Message| &item.guid == temp || item.temp_guid.as_ref() == Some(temp);
+                // Folded by content below, and now contradicted by the server's own answer.
+                if let Some(other) = list.iter_mut().find(|item| mine(item) && item.guid != *temp && item.guid != incoming.guid && incoming.guid != *temp) {
+                    *other = Arc::new(Message { temp_guid: None, ..(**other).clone() });
+                }
+                // The echo can have taken a row of its own when nothing said the two were one.
+                if list.iter().any(|item| item.guid == incoming.guid) && incoming.guid != *temp {
+                    list.retain(|item| item.guid != *temp);
+                    push_event(events, StoreEvent::Thread(chat_guid.clone()));
+                }
+                list.iter().position(|item| item.guid == incoming.guid || mine(item))
+            }
+            None => list.iter().position(|item| item.guid == incoming.guid).or_else(|| {
+                // The socket echoes a send before its HTTP reply lands, and for an
+                // attachment the echo carries no temp guid, so match it to the optimistic
+                // row by content instead of letting it sit beside it. A page can hold more
+                // than one that fits; `find_sent` weighs those.
+                if !from_server || silent || !incoming.from_me {
+                    return None;
+                }
+                let private = self.private.lock();
+                let item = private.outbox.iter().find(|item| item.chat_guid == chat_guid && item.could_be(&incoming))?;
+                if !item.must_be(&incoming) || list.iter().any(|row| row.temp_guid.is_none() && item.could_be(row)) {
+                    return None;
+                }
+                list.iter().position(|row| row.guid == item.temp_guid && row.error.is_none())
+            }),
+        };
+        // What waits behind a send in its chat can go once that one is through.
+        if let Some(temp) = existing_index.and_then(|index| list[index].temp_guid.as_ref()).filter(|temp| **temp != incoming.guid) {
+            if let Some(item) = self.private.lock().outbox.iter_mut().find(|item| &item.temp_guid == temp) {
+                item.due = None;
+                self.outbox_changed.notify_one();
+            }
         }
         let is_new = existing_index.is_none();
         let message = match existing_index {
@@ -3628,6 +3836,16 @@ mod tests {
         }
     }
 
+    /// Waits in real time for what the blocking pool or a socket has to do, whatever the clock says.
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(1));
+            tokio::task::yield_now().await;
+        }
+    }
+
     mod connecting {
         use super::*;
 
@@ -3695,7 +3913,7 @@ mod tests {
 
             let second = FakeTransport::new(vec![chat("a", 1000)]);
             let restarted = started(&second, StoreOptions { cache: Some(Arc::new(StateCache::new(&dir))), warm_chats: Some(0), ..options() }).await;
-            settle(&restarted).await;
+            until("the send", || restarted.pending_sends() == 0).await;
             assert_eq!(second.lock().send_calls, ["while away"]);
             assert_eq!(restarted.pending_sends(), 0);
             assert!(texts(&restarted, "a").contains(&"while away".to_string()));
@@ -3765,8 +3983,43 @@ mod tests {
             settle(&store).await;
             assert_eq!(transport.lock().send_calls, ["ok"]);
             assert_eq!(store.pending_sends(), 0);
+            store.reconcile().await;
             assert_eq!(texts(&store, "a"), ["ok", "ok"]);
             assert!(store.state().messages["a"].iter().all(|item| item.error.is_none() && item.guid.starts_with("msg-")));
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn the_same_words_from_another_device_do_not_stand_in_for_a_queued_send() {
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            let store = started(&transport, options()).await;
+            transport.emit(TransportEvent::Connection { status: ConnectionStatus::Offline, error: None });
+            settle(&store).await;
+            store.send("a", "ok", None);
+            transport.lock().messages.push(message("a", "ok", now_ms() - 60_000, true));
+            transport.emit(TransportEvent::Connection { status: ConnectionStatus::Online, error: None });
+            settle(&store).await;
+            assert_eq!(transport.lock().send_calls, ["ok"]);
+            assert_eq!(texts(&store, "a"), ["ok", "ok"]);
+            assert_eq!(store.pending_sends(), 0);
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn an_echo_taken_for_a_send_makes_way_when_the_server_names_the_real_one() {
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            let store = started(&transport, options()).await;
+            transport.lock().send_failures = VecDeque::from([Failure::Network]);
+            store.send("a", "ok", None);
+            settle(&store).await;
+            let temp_guid = store.state().messages["a"][0].temp_guid.clone();
+            let (other, mine) = (message("a", "ok", now_ms(), true), message("a", "ok", now_ms() + 5, true));
+            transport.emit(TransportEvent::Message(other.clone()));
+            transport.emit(TransportEvent::Message(Message { temp_guid, ..mine.clone() }));
+            settle(&store).await;
+            let guids: Vec<String> = store.state().messages["a"].iter().map(|item| item.guid.clone()).collect();
+            assert_eq!(guids, [other.guid, mine.guid]);
+            assert_eq!(store.pending_sends(), 0);
             store.stop().await;
         }
 
@@ -3797,6 +4050,288 @@ mod tests {
             assert_eq!(store.state().replying_to.get("a").map(String::as_str), Some(earlier.guid.as_str()));
             assert!(!drain(&mut events).iter().any(|event| matches!(event, StoreEvent::Draft(_) | StoreEvent::ComposerMode(_))));
             store.stop().await;
+        }
+    }
+
+    /// The outbox against the server's own routes, over HTTP.
+    mod outbox {
+        use super::*;
+        use crate::bluebubbles::{BlueBubblesOptions, BlueBubblesTransport};
+        use crate::testing::{Request, Response, Server, serve};
+        use serde_json::{Value, json};
+
+        enum Fate {
+            /// The message goes out and the connection drops before the answer.
+            AnswerLost,
+            /// The connection drops while the server is still at it.
+            UnderWay,
+        }
+
+        #[derive(Default)]
+        struct Mac {
+            rows: Vec<Value>,
+            /// The temp guid of the send the server is still at.
+            working: Option<String>,
+            next: VecDeque<Fate>,
+            sends: Vec<String>,
+            lookups: usize,
+            lookups_fail: bool,
+        }
+
+        impl Mac {
+            fn deliver(&mut self, text: &str) {
+                self.working = None;
+                self.row(text, now_ms());
+            }
+
+            fn row(&mut self, text: &str, date: Millis) {
+                let guid = format!("row-{}", self.rows.len());
+                self.rows.push(json!({ "guid": guid, "text": text, "dateCreated": date, "isFromMe": true }));
+            }
+
+            /// `before` counts in, as chat.db is asked for `date <= before`.
+            fn history(&mut self, target: &str) -> Response {
+                self.lookups += 1;
+                if self.lookups_fail {
+                    return Response::json(500, json!({ "status": 500, "message": "Server Error" }));
+                }
+                let url = url::Url::parse(&format!("http://mac{target}")).unwrap();
+                let number = |key: &str| url.query_pairs().find(|(name, _)| name == key).and_then(|(_, value)| value.parse::<i64>().ok());
+                let mut rows: Vec<Value> =
+                    self.rows.iter().filter(|row| number("before").is_none_or(|before| row["dateCreated"].as_i64().unwrap() <= before)).cloned().collect();
+                rows.sort_by_key(|row| -row["dateCreated"].as_i64().unwrap());
+                rows.truncate(number("limit").unwrap() as usize);
+                Response::json(200, json!({ "status": 200, "message": "Success", "data": rows }))
+            }
+
+            fn send(&mut self, request: &Request) -> Response {
+                let body = String::from_utf8_lossy(&request.body).into_owned();
+                let text = request.json()["message"].as_str().unwrap_or_default().to_owned();
+                self.sends.push(text.clone());
+                if self.working.as_ref().is_some_and(|temp| body.contains(temp)) {
+                    let message = "Message is already queued to be sent!";
+                    return Response::json(400, json!({ "status": 400, "message": "Bad Request", "error": { "message": message } }));
+                }
+                match self.next.pop_front() {
+                    Some(Fate::AnswerLost) => {
+                        self.deliver(&text);
+                        Response::lost()
+                    }
+                    Some(Fate::UnderWay) => {
+                        let start = body.find("temp-").unwrap();
+                        self.working = Some(body[start..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect());
+                        Response::lost()
+                    }
+                    None => {
+                        self.deliver(&text);
+                        Response::json(200, json!({ "status": 200, "message": "Success", "data": self.rows.last() }))
+                    }
+                }
+            }
+        }
+
+        struct Fixture {
+            mac: Arc<Mutex<Mac>>,
+            server: Server,
+            dir: crate::dedupe::tests::TestDir,
+            /// Tokio moves a paused clock on by itself unless a blocking task is running.
+            _still: std::sync::mpsc::Sender<()>,
+        }
+
+        impl Fixture {
+            async fn new(fates: impl IntoIterator<Item = Fate>) -> Self {
+                let (still, held) = std::sync::mpsc::channel::<()>();
+                tokio::task::spawn_blocking(move || held.recv());
+                let mac = Arc::new(Mutex::new(Mac { next: fates.into_iter().collect(), ..Mac::default() }));
+                let shared = mac.clone();
+                let server = serve(move |request| match request.path() {
+                    "/api/v1/chat/a/message" => shared.lock().history(&request.target),
+                    "/api/v1/message/text" | "/api/v1/message/attachment" => shared.lock().send(request),
+                    _ => Response::json(404, json!({ "status": 404, "message": "Not Found" })),
+                })
+                .await;
+                Self { mac, server, dir: crate::dedupe::tests::TestDir::new("outbox"), _still: still }
+            }
+
+            /// A store on whatever the one before left on disk.
+            async fn store(&self) -> MessagesStore {
+                let transport = BlueBubblesTransport::new(
+                    BlueBubblesOptions { url: self.server.url.clone(), password: "p".into(), attachments_dir: self.dir.join("attachments") },
+                    reqwest::Client::new(),
+                );
+                let cache = Arc::new(StateCache::new(&self.dir.join("cache")));
+                let cached = cache.load().await;
+                let store = MessagesStore::new(Arc::new(transport), StoreOptions { cache: Some(cache), ..options() }, tokio::runtime::Handle::current());
+                if let Some(cached) = cached {
+                    store.paint_cached(cached);
+                }
+                store.handle(TransportEvent::Connection { status: ConnectionStatus::Online, error: None });
+                store
+            }
+
+            fn sends(&self) -> usize {
+                self.mac.lock().sends.len()
+            }
+        }
+
+        fn due(store: &MessagesStore) -> Option<tokio::time::Instant> {
+            store.inner.private.lock().outbox.front().and_then(|item| item.due).filter(|due| *due > tokio::time::Instant::now())
+        }
+
+        /// Until the send is through, failed, or put off to later.
+        async fn turn(store: &MessagesStore) {
+            until("the outbox to rest", || store.pending_sends() == 0 || due(store).is_some()).await;
+        }
+
+        async fn next_turn(store: &MessagesStore) {
+            let wait = due(store).expect("a send that waits") - tokio::time::Instant::now();
+            tokio::time::advance(wait).await;
+            turn(store).await;
+        }
+
+        fn error(store: &MessagesStore) -> Option<String> {
+            store.state().messages["a"].iter().find_map(|row| row.error.clone())
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn waits_for_an_answer_from_the_thread_before_sending_again() {
+            let fixture = Fixture::new([Fate::AnswerLost]).await;
+            fixture.mac.lock().lookups_fail = true;
+            let store = fixture.store().await;
+            store.send("a", "once", None);
+            turn(&store).await;
+            for _ in 0..8 {
+                next_turn(&store).await;
+            }
+            assert_eq!(fixture.mac.lock().lookups, 8);
+            assert_eq!((fixture.sends(), store.pending_sends(), error(&store)), (1, 1, None));
+
+            fixture.mac.lock().lookups_fail = false;
+            next_turn(&store).await;
+            assert_eq!((fixture.sends(), store.pending_sends(), error(&store)), (1, 0, None));
+            assert_eq!(store.state().messages["a"][0].guid, "row-0");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_relaunch_finds_a_send_behind_everything_said_since() {
+            let fixture = Fixture::new([Fate::AnswerLost]).await;
+            let store = fixture.store().await;
+            store.send("a", "once", None);
+            turn(&store).await;
+            store.stop().await;
+            tokio::time::advance(Duration::from_secs(1)).await;
+            for n in 0..120 {
+                fixture.mac.lock().row(&format!("later {n}"), now_ms() + n);
+            }
+
+            let relaunched = fixture.store().await;
+            turn(&relaunched).await;
+            assert_eq!((fixture.sends(), relaunched.pending_sends()), (1, 0));
+            assert_eq!(texts(&relaunched, "a"), ["once"]);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_send_cut_off_by_a_crash_is_looked_up_first() {
+            let fixture = Fixture::new([Fate::UnderWay]).await;
+            let store = fixture.store().await;
+            store.send("a", "once", None);
+            // Nothing is written after the request arrives: the note has to be there already.
+            until("the request", || fixture.sends() == 1).await;
+            let left = std::fs::read(fixture.dir.join("cache/state.json")).unwrap();
+            store.inner.stopped.store(true, Ordering::SeqCst);
+            turn(&store).await;
+            std::fs::write(fixture.dir.join("cache/state.json"), left).unwrap();
+            fixture.mac.lock().deliver("once");
+
+            let relaunched = fixture.store().await;
+            turn(&relaunched).await;
+            assert_eq!((fixture.sends(), relaunched.pending_sends()), (1, 0));
+            assert_eq!(relaunched.state().messages["a"][0].guid, "row-0");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn leaves_a_slow_upload_to_the_server_and_lets_other_chats_go_on() {
+            let fixture = Fixture::new([Fate::UnderWay]).await;
+            let file = fixture.dir.join("clip.mov");
+            std::fs::write(&file, b"frames").unwrap();
+            let store = fixture.store().await;
+            store.send_attachment("a", &file, None);
+            turn(&store).await;
+            next_turn(&store).await;
+            assert_eq!(fixture.sends(), 2);
+            store.send("b", "meanwhile", None);
+            until("the other chat", || store.pending_sends() == 1).await;
+            // Eighteen minutes.
+            for _ in 0..108 {
+                next_turn(&store).await;
+            }
+            assert_eq!((fixture.sends(), store.pending_sends(), error(&store)), (3, 1, None));
+
+            fixture.mac.lock().deliver("");
+            fixture.mac.lock().rows.last_mut().unwrap()["attachments"] = json!([{ "guid": "att", "transferName": "clip.mov" }]);
+            next_turn(&store).await;
+            assert_eq!((fixture.sends(), store.pending_sends(), error(&store)), (3, 0, None));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn fails_a_send_the_server_gave_up_on_without_repeating_it() {
+            let fixture = Fixture::new([Fate::UnderWay]).await;
+            let store = fixture.store().await;
+            store.send("a", "stuck", None);
+            turn(&store).await;
+            while store.pending_sends() > 0 {
+                next_turn(&store).await;
+            }
+            assert_eq!(fixture.sends(), 2);
+            assert_eq!(error(&store).as_deref(), Some(SEND_UNCONFIRMED));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn leaves_a_send_alone_that_could_be_either_of_two_messages() {
+            let fixture = Fixture::new([Fate::AnswerLost]).await;
+            let store = fixture.store().await;
+            store.send("a", "ok", None);
+            turn(&store).await;
+            fixture.mac.lock().row("ok", now_ms() + 1000);
+            next_turn(&store).await;
+            assert_eq!((fixture.sends(), store.pending_sends()), (1, 1));
+            while store.pending_sends() > 0 {
+                next_turn(&store).await;
+            }
+            assert_eq!(fixture.sends(), 1);
+            assert_eq!(error(&store).as_deref(), Some(SEND_UNCONFIRMED));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_message_only_stands_for_a_send_that_was_tried_around_then_with_the_same_target() {
+            let mine = Message { reply_to: Some("reply".into()), ..message("a", "ok", now_ms(), true) };
+            let theirs = |date, reply_to: Option<&str>| Message { reply_to: reply_to.map(str::to_owned), ..message("a", "ok", date, true) };
+            let mut item = OutboxItem {
+                chat_guid: "a".into(),
+                temp_guid: mine.guid.clone(),
+                optimistic: mine,
+                reply_root: Some("root".into()),
+                send: Outgoing::Text { text: "ok".into(), reply_to: Some("reply".into()), effect: None },
+                attempted: None,
+                failures: 0,
+                last_error: None,
+                due: None,
+                settles_by: None,
+            };
+            let now = now_ms();
+            assert!(!item.could_be(&theirs(now, Some("root"))));
+            let seen = theirs(now, Some("root"));
+            item.attempted = Some(Attempt { first: now, last: now, seen: vec![seen.guid.clone()], caught_up: false });
+            assert!(!item.could_be(&seen));
+            assert!(item.could_be(&theirs(now + 1000, Some("root"))));
+            assert!(item.could_be(&theirs(now + 1000, Some("reply"))));
+            assert!(!item.could_be(&theirs(now + 1000, Some("another"))));
+            assert!(!item.could_be(&theirs(now + 1000, None)));
+            assert!(!item.could_be(&theirs(now + 3_600_000, Some("root"))));
+            assert!(!item.could_be(&theirs(now - 3_600_000, Some("root"))));
+            // Just before the first try: another device's, or a Mac whose clock is behind.
+            let early = theirs(now - 1000, Some("root"));
+            assert!(item.could_be(&early) && !item.must_be(&early));
         }
     }
 

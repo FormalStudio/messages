@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -14,21 +15,24 @@ pub enum ConnectionStatus {
     Offline,
 }
 
+/// The server answers a send once the message shows up in chat.db, and waits two
+/// minutes for a text and twenty for an attachment. Giving up before it does
+/// would report, or repeat, a send that is still under way.
+pub const SEND_TEXT_TIMEOUT: Duration = Duration::from_secs(2 * 60 + 15);
+pub const SEND_ATTACHMENT_TIMEOUT: Duration = Duration::from_secs(21 * 60);
+
 /// `Server` is a definite answer (a 4xx or 5xx envelope) and is never retried.
-/// `Network` is anything else a request throws, a dropped socket or a timeout, and is.
+/// `Queued` is the answer to a repeat of a send the server is still working on.
+/// `Network` is anything else a request throws, a dropped socket or a timeout: it says
+/// nothing about whether the request got through.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum TransportError {
     #[error("{message}")]
     Server { status: u16, message: String },
     #[error("{0}")]
+    Queued(String),
+    #[error("{0}")]
     Network(String),
-}
-
-impl TransportError {
-    /// Port of `isRetryable`.
-    pub fn is_retryable(&self) -> bool {
-        matches!(self, TransportError::Network(_))
-    }
 }
 
 pub type TransportResult<T> = Result<T, TransportError>;

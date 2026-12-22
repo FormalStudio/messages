@@ -38,11 +38,6 @@ pub struct BlueBubblesOptions {
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-/// The server answers a send once the message shows up in chat.db, and waits two
-/// minutes for a text and twenty for an attachment. Giving up before it does
-/// would report, or repeat, a send that is still under way.
-const SEND_TEXT_TIMEOUT: Duration = Duration::from_secs(2 * 60 + 15);
-const SEND_ATTACHMENT_TIMEOUT: Duration = Duration::from_secs(21 * 60);
 const ICON_TIMEOUT: Duration = Duration::from_secs(3);
 const ICON_SLOTS: usize = 6;
 /// Every contact photo is a full RGBA bitmap while it is cut square.
@@ -336,9 +331,10 @@ impl Inner {
 
     async fn send(&self, path: &str, body: Body, timeout: Duration) -> TransportResult<RawMessage> {
         match self.request_within(reqwest::Method::POST, path, &[], body, timeout).await {
-            // The answer to a repeat while the first copy is still going out.
-            Err(TransportError::Server { message, .. }) if message.contains("already queued") => Err(TransportError::Network(message)),
-            other => other?.ok_or_else(|| TransportError::Server { status: 200, message: "The server sent no data".into() }),
+            Err(TransportError::Server { message, .. }) if message.contains("already queued") => Err(TransportError::Queued(message)),
+            // A success that cannot be read is a send that went out with its answer lost.
+            Err(TransportError::Server { status, message }) if status < 400 => Err(TransportError::Network(message)),
+            other => other?.ok_or_else(|| TransportError::Network("The server sent no data".into())),
         }
     }
 
@@ -1437,11 +1433,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_repeat_of_a_send_still_under_way_is_tried_again_later() {
-        let server = serve(|_| Response::json(400, json!({ "status": 400, "message": "bad", "error": { "message": "Message is already queued to be sent! (Temp GUID: t)" } }))).await;
+    async fn tells_a_refused_send_from_one_under_way_and_one_whose_answer_was_lost() {
+        let answer = Arc::new(Mutex::new((200, Value::Null)));
+        let current = answer.clone();
+        let server = serve(move |_| {
+            let (status, body) = current.lock().clone();
+            Response::json(status, body)
+        })
+        .await;
         let dir = crate::dedupe::tests::TestDir::new("queued");
-        let error = transport_at(&server.url, &dir.join("cache")).send_text("chat", "hi", SendTextOptions::default()).await.unwrap_err();
-        assert!(error.is_retryable(), "{error}");
+        let transport = transport_at(&server.url, &dir.join("cache"));
+        let send = async |status: u16, body: Value| {
+            *answer.lock() = (status, body);
+            transport.send_text("chat", "hi", SendTextOptions::default()).await.unwrap_err()
+        };
+        let queued = json!({ "status": 400, "message": "bad", "error": { "message": "Message is already queued to be sent! (Temp GUID: t)" } });
+        assert!(matches!(send(400, queued).await, TransportError::Queued(_)));
+        assert!(matches!(send(400, json!({ "status": 400, "message": "No such chat" })).await, TransportError::Server { status: 400, .. }));
+        assert!(matches!(send(200, json!({ "status": 200, "message": "Success" })).await, TransportError::Network(_)));
+        assert!(matches!(send(200, json!({ "status": 200, "message": "Success", "data": { "guid": 5 } })).await, TransportError::Network(_)));
     }
 
     #[test]

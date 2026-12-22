@@ -42,6 +42,11 @@ impl Response {
     pub fn bytes(status: u16, body: &[u8]) -> Self {
         Response { status, content_type: "application/octet-stream", body: body.to_vec() }
     }
+
+    /// Hangs up without answering.
+    pub fn lost() -> Self {
+        Response { status: 0, content_type: "", body: Vec::new() }
+    }
 }
 
 pub struct Server {
@@ -90,6 +95,9 @@ pub async fn serve(answer: impl Fn(&Request) -> Response + Send + Sync + 'static
                 let request = Request { method, target, headers, body: buffer[header_end..].to_vec() };
                 let response = answer(&request);
                 log.lock().push(request);
+                if response.status == 0 {
+                    return;
+                }
                 let head = format!(
                     "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     response.status,
