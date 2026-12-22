@@ -48,7 +48,8 @@ date moves past them. `AppState::reach` says per paged thread how far back it
 holds everything up to the cursor; paging goes on from there, never from the
 oldest row on screen, which can be an old send that was not confirmed. When the table is a new one, or more than `REPAGE_ROWS` came in or
 changed, every thread is marked as never paged and read again (`repage_all`, once per
-burst of changes: `Private.changes_repaged`),
+burst of changes: `Private.changes_repaged`, after which dates still to come, from a
+clock that runs ahead, are asked for once they have),
 and so are the group photos. A page and the sweep can cross: rows the sweep
 finds for a thread whose page is in flight are held in `Private.paging` and
 join it, and a page asked for before a `repage_all` is thrown away. Both are
@@ -58,10 +59,12 @@ boundary again and pages on by offset until it is past it. An attachment can arr
 after its message without moving any date the sweep asks about, so every pass
 reads loaded messages that are `attachment_pending` again by guid: at most
 `PENDING_BUDGET` of them, the open conversation first, each half as often every
-time it comes back unchanged. A batch that fails does not hold up the rest. What is worth a
+time it comes back unchanged. A batch the server refuses does not hold up the rest,
+and one that never left counts for nothing. What is worth a
 notification (`StoreEvent::Incoming`) is decided by how a message got here
 (`Arrival`), not by whether its row is new: rows come and go. The first page of a
-thread is history and announces nothing; the socket and the sweep announce, each
+thread is history and announces nothing, and neither does a row that is read again or
+only changed; the socket and the sweep of new rows announce, each
 guid once (`Private.announced`, seeded from the cache at launch). News from a chat
 that is not in the list yet waits in `Private.unplaced` until it is. Names are not part of a
 row either: `ContactIndex` (`contacts.rs`) labels rows as they enter the store

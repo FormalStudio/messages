@@ -949,12 +949,15 @@ fn cocoa_nanos(ms: Millis) -> i64 {
 }
 
 /// Edits and unsends have their own columns from macOS 13 on.
-fn changed_since(since: Millis, macos_major: u32) -> WhereClause {
-    let mut statement = "message.date_read > :since OR message.date_delivered > :since".to_owned();
-    if macos_major >= 13 {
-        statement.push_str(" OR message.date_edited > :since OR message.date_retracted > :since");
-    }
-    WhereClause::new(&format!("({statement})"), Some(json!({ "since": cocoa_nanos(since) })))
+fn changed_since(since: Millis, until: Option<Millis>, macos_major: u32) -> WhereClause {
+    let columns: &[&str] = if macos_major >= 13 { &["read", "delivered", "edited", "retracted"] } else { &["read", "delivered"] };
+    let within = |column: &&str| match until {
+        Some(_) => format!("(message.date_{column} > :since AND message.date_{column} <= :until)"),
+        None => format!("message.date_{column} > :since"),
+    };
+    let statement = columns.iter().map(within).collect::<Vec<_>>().join(" OR ");
+    let args = object(vec![("since", Some(json!(cocoa_nanos(since)))), ("until", until.map(|until| json!(cocoa_nanos(until))))]);
+    WhereClause::new(&format!("({statement})"), Some(args))
 }
 
 /// Search filters to where clauses. Dates stay in the top-level `after`/`before` fields (Cocoa epoch in chat.db).
@@ -1153,9 +1156,9 @@ impl Transport for BlueBubblesTransport {
         Ok(raw.iter().zip(messages).map(|(raw, message)| StoredMessage { row: raw.original_rowid, message }).collect())
     }
 
-    async fn changed_messages(&self, since: Millis, limit: u32, offset: u32) -> TransportResult<Page<Message>> {
+    async fn changed_messages(&self, since: Millis, until: Option<Millis>, limit: u32, offset: u32) -> TransportResult<Page<Message>> {
         let major = macos_major(self.inner.server_info.read().as_ref());
-        let (raw, total) = self.inner.query_messages(changed_since(since, major), &FULL_MESSAGE, "DESC", limit, offset).await?;
+        let (raw, total) = self.inner.query_messages(changed_since(since, until, major), &FULL_MESSAGE, "DESC", limit, offset).await?;
         Ok(Page { has_more: !raw.is_empty() && u64::from(offset) + (raw.len() as u64) < total, items: self.inner.map_messages(&raw, None).await })
     }
 
@@ -1492,10 +1495,14 @@ mod tests {
 
     #[test]
     fn changes_are_looked_up_in_apple_time_and_only_in_columns_that_exist() {
-        let clause = changed_since(978_307_201_000, 15);
+        let clause = changed_since(978_307_201_000, None, 15);
         assert_eq!(clause.args, Some(json!({ "since": 1_000_000_000_i64 })));
         assert!(clause.statement.contains("date_edited"));
-        assert!(!changed_since(0, 12).statement.contains("date_edited"));
+        assert!(!changed_since(0, None, 12).statement.contains("date_edited"));
+        let clause = changed_since(978_307_201_000, Some(978_307_202_000), 12);
+        assert_eq!(clause.args, Some(json!({ "since": 1_000_000_000_i64, "until": 2_000_000_000_i64 })));
+        let column = |name: &str| format!("(message.{name} > :since AND message.{name} <= :until)");
+        assert_eq!(clause.statement, format!("({} OR {})", column("date_read"), column("date_delivered")));
     }
 
     #[test]

@@ -859,7 +859,7 @@ impl Transport for DemoTransport {
         Ok(Vec::new())
     }
 
-    async fn changed_messages(&self, _since: Millis, _limit: u32, _offset: u32) -> TransportResult<Page<Message>> {
+    async fn changed_messages(&self, _since: Millis, _until: Option<Millis>, _limit: u32, _offset: u32) -> TransportResult<Page<Message>> {
         Ok(Page { items: Vec::new(), has_more: false })
     }
 

@@ -190,8 +190,8 @@ pub trait Transport: Send + Sync + 'static {
     async fn rows_since(&self, cursor: &RowCursor) -> TransportResult<Option<u64>>;
     /// The messages in the rows after `after`, up to and including `through`, in row order.
     async fn load_rows(&self, after: i64, through: i64) -> TransportResult<Vec<StoredMessage>>;
-    /// Messages read, delivered, edited or unsent since `since`.
-    async fn changed_messages(&self, since: Millis, limit: u32, offset: u32) -> TransportResult<Page<Message>>;
+    /// Messages read, delivered, edited or unsent after `since`, up to and including `until`.
+    async fn changed_messages(&self, since: Millis, until: Option<Millis>, limit: u32, offset: u32) -> TransportResult<Page<Message>>;
     /// Newest first.
     /// The messages with these guids, in no order; one the Mac no longer has is left out.
     async fn messages_by_guid(&self, guids: &[String]) -> TransportResult<Vec<Message>>;
