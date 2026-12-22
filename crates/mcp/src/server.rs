@@ -17,7 +17,7 @@ use tokio::sync::OnceCell;
 use tokio::time::{Instant, timeout_at};
 
 use crate::reader::{Chats, Cursor, Reader};
-use crate::wait::{Found, NO_ANSWER, codes_in, wait_for_code};
+use crate::wait::{Found, NO_ANSWER, Timing, codes_in, wait_for_code};
 
 const DEFAULT_MINUTES: u32 = 10;
 const MAX_MINUTES: u32 = 24 * 60;
@@ -95,6 +95,9 @@ struct CodeEntry {
     /// taken out of the text, so it is as reliable as the sender.
     code: String,
     time: String,
+    /// "plausible" when every time on the message is within the wait, else "uncertain". A hint:
+    /// it does not prove that the code is new.
+    timing: Timing,
     untrusted: CodeSource,
 }
 
@@ -197,10 +200,10 @@ fn sender_of(message: &Message) -> (String, Option<String>) {
     }
 }
 
-impl From<Found> for CodeEntry {
-    fn from(Found { code, message }: Found) -> Self {
+impl CodeEntry {
+    fn new(Found { code, message }: Found, timing: Timing) -> Self {
         let (sender, address) = sender_of(&message);
-        CodeEntry { code: code.code, time: stamp(message.date), untrusted: CodeSource { sender, address, domain: code.domain, text: message.text } }
+        CodeEntry { code: code.code, time: stamp(message.date), timing, untrusted: CodeSource { sender, address, domain: code.domain, text: message.text } }
     }
 }
 
@@ -320,7 +323,7 @@ impl MessagesMcp {
         let after = chrono::Utc::now().timestamp_millis() - i64::from(minutes) * 60_000;
         let found = codes_in(reader.since(after).await?).await;
         let messages = reader.named(found.iter().map(|found| found.message.clone()).collect()).await;
-        let codes: Vec<CodeEntry> = found.into_iter().zip(messages).map(|(found, message)| Found { message, ..found }.into()).collect();
+        let codes: Vec<CodeEntry> = found.into_iter().zip(messages).map(|(found, message)| CodeEntry::new(Found { message, ..found }, Timing::Uncertain)).collect();
         Ok(answer(Codes { codes }))
     }
 
@@ -332,7 +335,7 @@ impl MessagesMcp {
         let deadline = called + Duration::from_secs(timeout);
         let reader = timeout_at(deadline, self.reader()).await.map_err(|_| NO_ANSWER)??;
         let waited = wait_for_code(reader, sender, cursor, deadline).await?;
-        Ok(answer(NewCodes { codes: waited.found.into_iter().map(CodeEntry::from).collect(), cursor: waited.next.to_string() }))
+        Ok(answer(NewCodes { codes: waited.found.into_iter().map(|(found, timing)| CodeEntry::new(found, timing)).collect(), cursor: waited.next.to_string() }))
     }
 
     async fn read_place(&self) -> Result<CallToolResult, Failure> {

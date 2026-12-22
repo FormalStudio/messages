@@ -227,7 +227,10 @@ codex mcp add messages -- "$PWD/target/release/messages-mcp"
 
 What is new goes by the order in which the Mac got its messages, the row number in chat.db, and
 by no clock. A cursor holds the last row there was. A wait returns the codes in later rows, each
-once, and a cursor past every row it looked at.
+once, and a cursor past every row it looked at. The times on a message only mark it: `timing` is
+`plausible` when all of them are within the wait, give or take 30 seconds, and `uncertain` when
+one is not. That is what an old message looks like that iCloud brings late, and also a new one
+from a sender whose clock is off.
 
 `wait_for_code` looks once a second, and each look is one `POST /api/v1/message/query` for the
 rows after the cursor (1000 of them make it a second request). A code that is found costs one

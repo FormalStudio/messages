@@ -256,6 +256,10 @@ fn codes(answer: &Value) -> Vec<&str> {
     answer["codes"].as_array().unwrap().iter().map(|entry| entry["code"].as_str().unwrap()).collect()
 }
 
+fn timings(answer: &Value) -> Vec<&str> {
+    answer["codes"].as_array().unwrap().iter().map(|entry| entry["timing"].as_str().unwrap()).collect()
+}
+
 fn texts(answer: &Value) -> Vec<&str> {
     answer["messages"].as_array().unwrap().iter().map(|entry| entry["untrusted"]["text"].as_str().unwrap()).collect()
 }
@@ -436,6 +440,50 @@ async fn no_time_on_a_message_keeps_it_out_or_brings_it_back() {
         let found = agent.ask("wait_for_code", after(found["cursor"].clone(), 2)).await;
         assert_eq!(codes(&found), ["333333"], "{what}: the one after");
     }
+}
+
+/// The wait is by the clock of the Mac, right or not, so it does not fit a message dated by
+/// another one.
+#[tokio::test]
+async fn timing_says_whether_the_times_on_a_message_fit_the_wait() {
+    const OFF: i64 = 180_000;
+    let sms = |date: i64, delivery: i64| {
+        let mut row = message("1", APPLE, "Apple", &code("111111"), 0);
+        row["dateCreated"] = json!(date);
+        row["dateDelivered"] = json!(delivery);
+        row
+    };
+    let now = now();
+    for (what, ahead, row, expected) in [
+        ("right", Some(0), sms(now, now), "plausible"),
+        ("a fast sender", Some(0), sms(now + OFF, now), "uncertain"),
+        ("a slow sender", Some(0), sms(now - OFF, now), "uncertain"),
+        ("no delivery", Some(0), sms(now, 0), "uncertain"),
+        ("a delivery to come", Some(0), sms(now, now + OFF), "uncertain"),
+        ("a fast Mac", Some(OFF), sms(now + OFF, now + OFF), "plausible"),
+        ("a fast Mac, dated by the network", Some(OFF), sms(now, now + OFF), "uncertain"),
+        ("a slow Mac", Some(-OFF), sms(now - OFF, now - OFF), "plausible"),
+        ("a Mac that gives no time", None, sms(now, now), "uncertain"),
+    ] {
+        let clock = move |_: &Request, response: Response| Response { date: ahead.and_then(http_date), ..response };
+        let (_server, table, mut agent) = fixture_with(Vec::new(), clock).await;
+        let cursor = agent.place().await;
+        table.lock().push(row);
+        let found = agent.ask("wait_for_code", after(cursor, 2)).await;
+        assert_eq!((codes(&found), timings(&found)), (vec!["111111"], vec![expected]), "{what}");
+        assert_eq!(timings(&agent.ask("latest_codes", json!({ "minutes": 60 })).await), ["uncertain"], "{what}: no wait to fit");
+    }
+}
+
+/// The code arrives in the second call, dated in the first.
+#[tokio::test]
+async fn a_wait_that_goes_on_is_still_the_same_wait() {
+    let (_server, table, mut agent) = fixture(Vec::new()).await;
+    let started = now() - 50_000;
+    let empty = agent.ask("wait_for_code", after(format!("c0.{started}"), 1)).await;
+    table.lock().push(message("1", APPLE, "Apple", &code("111111"), 45_000));
+    let found = agent.ask("wait_for_code", after(empty["cursor"].clone(), 2)).await;
+    assert_eq!((codes(&found), timings(&found)), (vec!["111111"], vec!["plausible"]));
 }
 
 #[tokio::test]

@@ -2,13 +2,18 @@
 
 use std::time::Duration;
 
-use messages_core::Message;
+use messages_core::{Message, Millis};
+use rmcp::schemars::{self, JsonSchema};
+use serde::Serialize;
 use tokio::time::{Instant, timeout_at};
 
 use crate::codes::{self, Code};
 use crate::reader::{Cursor, Reader};
 
 const POLL: Duration = Duration::from_secs(1);
+/// How far outside the wait a time can be and still fit it: networks round, and are slow.
+const TOLERANCE: Millis = 30_000;
+
 pub const NO_ANSWER: &str = "The Messages server did not answer within the timeout.";
 
 #[derive(Debug)]
@@ -30,10 +35,28 @@ pub async fn codes_in(messages: Vec<Message>) -> Vec<Found> {
     found
 }
 
+/// What the times on a message say about the wait it came in. They are other people's clocks,
+/// and iCloud can bring an old message at any moment, so they are a hint and decide nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Timing {
+    /// Every time on the message is within the wait.
+    Plausible,
+    /// One is not, or what time it is cannot be told: the message can be an old one.
+    Uncertain,
+}
+
+/// The wait is from `start` to `end`, by the clock of the Mac.
+fn timing(message: &Message, start: Option<Millis>, end: Option<Millis>) -> Timing {
+    let (Some(start), Some(end)) = (start, end) else { return Timing::Uncertain };
+    let fits = |at: Millis| (start - TOLERANCE..=end + TOLERANCE).contains(&at);
+    if fits(message.date) && message.date_delivered.is_none_or(fits) { Timing::Plausible } else { Timing::Uncertain }
+}
+
 /// How a wait ended.
 pub struct Waited {
     /// The last to arrive first.
-    pub found: Vec<Found>,
+    pub found: Vec<(Found, Timing)>,
     /// Past every row that was looked at.
     pub next: Cursor,
 }
@@ -60,6 +83,7 @@ pub async fn wait_for_code(reader: &Reader, from: Option<&str>, cursor: Cursor, 
     // A server that does not answer at all is worth knowing at once. Later it is waited out.
     let first = timeout_at(deadline, reader.beyond(cursor.row)).await;
     let mut answer = Ok(first.map_err(|_| NO_ANSWER)??);
+    // Keeps the time of `cursor`: when nothing came, the next call is still the same wait.
     let mut next = cursor;
     loop {
         let missed = match answer {
@@ -73,7 +97,11 @@ pub async fn wait_for_code(reader: &Reader, from: Option<&str>, cursor: Cursor, 
                     found.retain(|found| from.is_none_or(|from| is_from(found, from)));
                 }
                 if !found.is_empty() {
-                    return Ok(Waited { found, next: arrived.end });
+                    let found = found.into_iter().map(|found| {
+                        let timing = timing(&found.message, cursor.time, arrived.end.time);
+                        (found, timing)
+                    });
+                    return Ok(Waited { found: found.collect(), next: arrived.end });
                 }
                 None
             }
@@ -99,5 +127,27 @@ mod tests {
     async fn a_deadline_holds_while_codes_are_looked_for() {
         let messages = (0..20_000).map(|n| Message { guid: n.to_string(), text: "the code of 1234 and 5678 again ".repeat(40), ..Message::default() }).collect();
         assert!(tokio::time::timeout(Duration::from_millis(50), codes_in(messages)).await.is_err());
+    }
+
+    #[test]
+    fn a_time_outside_the_wait_makes_a_message_uncertain() {
+        const START: Millis = 1_000_000_000;
+        const MINUTE: Millis = 60_000;
+        for (what, date, delivered, expected) in [
+            ("an iMessage", 5000, None, Timing::Plausible),
+            ("an SMS", 5000, Some(6000), Timing::Plausible),
+            ("an SMS the network dates early", -20_000, Some(6000), Timing::Plausible),
+            ("a fast sender", 20 * MINUTE, None, Timing::Uncertain),
+            ("a slow sender", -20 * MINUTE, None, Timing::Uncertain),
+            ("synced late", -20 * MINUTE, Some(6000), Timing::Uncertain),
+            ("synced late with its old times", -20 * MINUTE, Some(-20 * MINUTE), Timing::Uncertain),
+            ("a delivery time of zero", 5000, Some(-START), Timing::Uncertain),
+            ("a delivery to come", 5000, Some(20 * MINUTE), Timing::Uncertain),
+            ("no date", -START, None, Timing::Uncertain),
+        ] {
+            let message = Message { date: START + date, date_delivered: delivered.map(|at| START + at), ..Message::default() };
+            assert_eq!(timing(&message, Some(START), Some(START + MINUTE)), expected, "{what}");
+            assert_eq!(timing(&message, None, Some(START + MINUTE)), Timing::Uncertain, "{what}, no clock");
+        }
     }
 }
