@@ -2,10 +2,10 @@
 //! up twice. Those fold into one conversation: the most recently active chat is
 //! the primary the sidebar lists and sends go to; the others lend their messages.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::contacts::{AddressMap, ContactIndex};
+use crate::contacts::{AddressMap, ContactIndex, canonical, is_international};
 use crate::findmy::normalize_address;
 use crate::model::{Chat, FocusStatus, Handle, Message};
 use crate::store::AppState;
@@ -18,23 +18,40 @@ pub struct Grouping {
     pub merged: HashMap<String, Vec<String>>,
 }
 
-/// Groups one-to-one chats by the contact that owns their address, else by the address itself.
+/// Groups one-to-one chats by the contact that owns their address, else by the
+/// address itself. A number without its country code joins the international one
+/// it is the rest of only when there is one: sends go to the primary, so two
+/// numbers that may be two people stay apart.
 pub fn group_chats(chats: &[Arc<Chat>], contacts: &ContactIndex) -> Grouping {
+    let people: Vec<(&Chat, &str, String)> = chats
+        .iter()
+        .filter(|chat| !chat.is_group && chat.participants.len() == 1)
+        .filter_map(|chat| {
+            let address = chat.participants[0].address.as_str();
+            Some((&**chat, address, canonical(address)?))
+        })
+        .collect();
+    let mut claims: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for (_, address, number) in &people {
+        if let Some(card) = contacts.matched_loosely(address) {
+            claims.entry(card).or_default().insert(number);
+        }
+    }
+    let owner = |address: &str| {
+        let contested = contacts.matched_loosely(address).is_some_and(|card| claims[card].len() > 1);
+        contacts.owner(address).filter(|_| !contested)
+    };
+    let mut unknown: AddressMap<&str> = AddressMap::default();
+    for (_, address, number) in people.iter().filter(|(_, address, _)| owner(address).is_none() && is_international(address)) {
+        unknown.insert(address, number);
+    }
     let mut by_key: HashMap<String, Vec<&Chat>> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
-    let mut unknown: AddressMap<String> = AddressMap::default();
-    for chat in chats {
-        if chat.is_group || chat.participants.len() != 1 {
-            continue;
-        }
-        let address = &chat.participants[0].address;
-        let key = match contacts.owner(address) {
+    for (chat, address, number) in &people {
+        let chat = *chat;
+        let key = match owner(address) {
             Some(contact) => contact.to_owned(),
-            None => unknown.get(address).cloned().unwrap_or_else(|| {
-                let key = format!("address:{address}");
-                unknown.insert(address, key.clone());
-                key
-            }),
+            None => format!("address:{}", unknown.get(address).copied().unwrap_or(number)),
         };
         match by_key.get_mut(&key) {
             Some(list) => list.push(chat),
@@ -196,6 +213,24 @@ mod tests {
     fn keeps_two_strangers_apart_whose_numbers_only_end_the_same() {
         let chats = vec![chat("ny", "+12125550100", 10), chat("chicago", "+13125550100", 20)];
         assert!(group_chats(&chats, &ContactIndex::default()).merged.is_empty());
+    }
+
+    #[test]
+    fn a_number_without_its_country_joins_the_only_one_it_can_be() {
+        let (bare, spain, france) = (chat("bare", "612345678", 30), chat("es", "+34612345678", 20), chat("fr", "+33612345678", 10));
+        let strangers = |chats: &[Arc<Chat>]| group_chats(chats, &ContactIndex::default());
+        for chats in [[bare.clone(), spain.clone()], [spain.clone(), bare.clone()]] {
+            assert_eq!(conversation_guid(&strangers(&chats), "es"), "bare");
+        }
+        assert!(strangers(&[bare.clone(), spain.clone(), france.clone()]).merged.is_empty());
+        assert!(strangers(&[france.clone(), bare, spain.clone()]).merged.is_empty());
+
+        // The card says Marta, not which of the two is hers.
+        let card = Contact { id: "1".into(), name: "Marta".into(), addresses: vec!["612 34 56 78".into(), "marta@example.com".into()], avatar: None };
+        let contacts = ContactIndex::new(&[card]);
+        let mail = chat("mail", "marta@example.com", 5);
+        assert_eq!(conversation_guid(&group_chats(&[spain.clone(), mail.clone()], &contacts), "mail"), "es");
+        assert!(group_chats(&[spain, france, mail], &contacts).merged.is_empty());
     }
 
     #[test]

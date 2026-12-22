@@ -54,13 +54,14 @@ fn is_national_form(national: &str, international: &str) -> bool {
 }
 
 /// Values by address. An exact number wins; a number stored without its country
-/// code matches the international one it is the rest of. Two international numbers
-/// only match when they are equal, so +1 212 555 0100 never answers for +1 312 555 0100.
+/// code matches the international one it is the rest of, as long as everything it
+/// matches agrees on the value. Two international numbers only match when they are
+/// equal, so +1 212 555 0100 never answers for +1 312 555 0100.
 #[derive(Clone, Debug)]
 pub struct AddressMap<T> {
     exact: HashMap<String, T>,
     /// Phone numbers by their last eight digits.
-    tails: HashMap<String, Vec<(String, bool, T)>>,
+    tails: HashMap<String, Vec<(String, bool)>>,
 }
 
 impl<T> Default for AddressMap<T> {
@@ -69,11 +70,23 @@ impl<T> Default for AddressMap<T> {
     }
 }
 
+pub(crate) fn is_international(address: &str) -> bool {
+    matches!(Address::parse(address), Some(Address::Phone { international: true, .. }))
+}
+
+/// One spelling for every way of writing the same address, country code or not aside.
+pub(crate) fn canonical(address: &str) -> Option<String> {
+    Address::parse(address).map(|address| match address {
+        Address::Name(name) => name,
+        Address::Phone { digits, .. } => digits,
+    })
+}
+
 fn tail(digits: &str) -> Option<&str> {
     digits.len().checked_sub(NATIONAL_DIGITS).map(|start| &digits[start..])
 }
 
-impl<T: Clone> AddressMap<T> {
+impl<T: PartialEq> AddressMap<T> {
     pub fn insert(&mut self, address: &str, value: T) {
         match Address::parse(address) {
             None => {}
@@ -82,7 +95,7 @@ impl<T: Clone> AddressMap<T> {
             }
             Some(Address::Phone { digits, international }) => {
                 if let Some(tail) = tail(&digits) {
-                    self.tails.entry(tail.to_owned()).or_default().push((digits.clone(), international, value.clone()));
+                    self.tails.entry(tail.to_owned()).or_default().push((digits.clone(), international));
                 }
                 self.exact.insert(digits, value);
             }
@@ -90,19 +103,30 @@ impl<T: Clone> AddressMap<T> {
     }
 
     pub fn get(&self, address: &str) -> Option<&T> {
-        match Address::parse(address)? {
-            Address::Name(name) => self.exact.get(&name),
-            Address::Phone { digits, international } => self.exact.get(&digits).or_else(|| {
-                let candidates = self.tails.get(tail(&digits)?)?;
-                candidates
-                    .iter()
-                    .rev()
-                    .find(|(other, other_international, _)| {
-                        !(international && *other_international) && (is_national_form(other, &digits) || is_national_form(&digits, other))
-                    })
-                    .map(|(_, _, value)| value)
-            }),
+        self.find(address).map(|(_, value)| value)
+    }
+
+    /// The value and the address it is kept under.
+    fn find(&self, address: &str) -> Option<(&str, &T)> {
+        let (digits, international) = match Address::parse(address)? {
+            Address::Name(name) => return self.exact.get_key_value(&name).map(|(key, value)| (key.as_str(), value)),
+            Address::Phone { digits, international } => (digits, international),
+        };
+        if let Some((key, value)) = self.exact.get_key_value(&digits) {
+            return Some((key, value));
         }
+        let mut found: Option<(&str, &T)> = None;
+        for (other, other_international) in self.tails.get(tail(&digits)?)? {
+            if (international && *other_international) || !(is_national_form(other, &digits) || is_national_form(&digits, other)) {
+                continue;
+            }
+            let value = self.exact.get(other)?;
+            if found.is_some_and(|(_, first)| first != value) {
+                return None;
+            }
+            found = Some((other, value));
+        }
+        found
     }
 
     pub fn is_empty(&self) -> bool {
@@ -140,6 +164,13 @@ impl ContactIndex {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// The number on a card, written without its country code, that `address`
+    /// was matched to. More than one number can be.
+    pub(crate) fn matched_loosely(&self, address: &str) -> Option<&str> {
+        let own = canonical(address)?;
+        self.by_address.find(address).map(|(key, _)| key).filter(|key| *key != own)
     }
 
     fn lookup(&self, address: &str) -> Option<&Entry> {
@@ -240,6 +271,19 @@ mod tests {
         let contacts = ContactIndex::new(&[contact("1", "New York", &["+1 212 555 0100"], None)]);
         assert_eq!(contacts.resolve("+13125550100"), None);
         assert_eq!(contacts.resolve("+12125550100"), Some("New York"));
+    }
+
+    #[test]
+    fn a_number_without_its_country_belongs_to_nobody_when_two_people_could_have_it() {
+        let spain = contact("1", "Marta", &["+34 612 345 678"], None);
+        let france = contact("2", "Luc", &["+33 612 345 678"], None);
+        let contacts = ContactIndex::new(&[spain.clone(), france.clone()]);
+        assert_eq!(contacts.resolve("612345678"), None);
+        assert_eq!(contacts.resolve("+34612345678"), Some("Marta"));
+        assert_eq!(contacts.resolve("+33612345678"), Some("Luc"));
+        assert_eq!(ContactIndex::new(&[spain.clone(), france, contact("3", "Ana", &["612345678"], None)]).resolve("612345678"), Some("Ana"));
+        // Twice the same person is not a doubt.
+        assert_eq!(ContactIndex::new(&[contact("1", "Marta", &["+34612345678", "+33612345678"], None)]).resolve("612345678"), Some("Marta"));
     }
 
     #[test]
