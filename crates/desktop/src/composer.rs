@@ -369,9 +369,12 @@ impl Composer {
 
     fn schedule_at(&mut self, at: i64, cx: &mut Context<Self>) {
         let (Some(store), Some(chat)) = (bridge::store(cx), self.chat.clone()) else { return };
-        let text = self.draft.text.to_string();
         self.popover = Popover::None;
         cx.notify();
+        if !self.can_schedule(&store) {
+            return;
+        }
+        let text = self.draft.text.to_string();
         crate::rt::detach(async move { store.schedule_send(&chat, &text, at).await });
     }
 
@@ -609,17 +612,21 @@ impl Composer {
         });
     }
 
+    /// The server schedules a text alone, so a draft with an attachment has no Send Later.
+    fn can_schedule(&self, store: &messages_core::MessagesStore) -> bool {
+        store.state().capabilities.scheduled_messages
+            && !self.draft.text.trim().is_empty()
+            && self.draft.attachments.is_empty()
+    }
+
     /// What the "+" offers in the open conversation: GIFs, effects, send later.
     fn plus_offers(&self, cx: &App) -> (bool, bool, bool) {
         let Some(store) = bridge::store(cx) else { return (false, false, false) };
+        let can_schedule = self.can_schedule(&store);
         let state = store.state();
         let sms = self.chat.as_deref().and_then(|c| state.chat(c)).is_some_and(|c| c.service != Service::IMessage);
         let editing = self.chat.as_ref().is_some_and(|c| state.editing.contains_key(c));
-        (
-            self.klipy.is_some(),
-            state.capabilities.effects && !sms && !editing,
-            state.capabilities.scheduled_messages && !self.draft.text.trim().is_empty(),
-        )
+        (self.klipy.is_some(), state.capabilities.effects && !sms && !editing, can_schedule)
     }
 
     /// The "+": a menu over the button, one row per thing to add, each opening its panel beside the
@@ -883,6 +890,9 @@ impl Render for Composer {
         ready.attachments.retain(|attachment| attachment.path.is_some());
         let held = !is_editing && !chips.is_empty();
 
+        if self.popover == Popover::Schedule && !self.can_schedule(&store) {
+            self.popover = Popover::None;
+        }
         // Messages' "+": everything that is not typing lives in one menu beside the field.
         let popover = match self.popover {
             Popover::None => None,
@@ -1221,6 +1231,33 @@ mod tests {
         fixture.until("the error", |fixture| !fixture.error().is_empty());
         assert_eq!(fixture.error(), "Not attached: the conversation is gone");
         assert_eq!(fixture.draft().1, 0);
+    }
+
+    #[test]
+    fn a_draft_with_an_attachment_cannot_be_scheduled() {
+        let Some(dir) = alone("a_draft_with_an_attachment_cannot_be_scheduled") else { return };
+        let mut fixture = Fixture::new(&dir);
+        let before = fixture.store.state().scheduled.len();
+        let at = ui::now_ms() + 3_600_000;
+        fixture.write("see you then");
+        fixture.with(|composer, cx| composer.schedule_at(at, cx));
+        fixture.saved();
+        fixture.with(|composer, cx| composer.schedule_at(at, cx));
+        let start = Instant::now();
+        fixture.until("a schedule", |_| start.elapsed() > Duration::from_millis(300));
+        fixture.with(|composer, cx| composer.sync(cx));
+        assert_eq!(fixture.draft(), ("see you then".to_owned(), 2));
+        assert_eq!(fixture.store.state().scheduled.len(), before);
+        assert!(!fixture.with(|composer, cx| composer.plus_offers(cx).2));
+
+        fixture.with(|composer, cx| {
+            for attachment in composer.draft.attachments.clone() {
+                composer.change(&ComposerEvent::Remove(attachment.id), cx);
+            }
+            assert!(composer.plus_offers(cx).2);
+            composer.schedule_at(at, cx);
+        });
+        fixture.until("the schedule", |fixture| fixture.store.state().scheduled.len() == before + 1);
     }
 
     #[test]

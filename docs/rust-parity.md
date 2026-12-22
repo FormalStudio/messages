@@ -358,6 +358,7 @@ for core items and `apps/desktop/src/ui/` for UI items at that commit
 - [x] Row with clock icon, text, "Sends at <time>" (scheduled.tsx:27-31)
 - [x] "Cancel send" button (scheduled.tsx:32)
 - [x] Nothing rendered when the chat has none (scheduled.tsx:41)
+- [x] Rust only: the server schedules a text alone, so Send Later is not offered while the draft has an attachment
 - [x] Right-click the send button opens the schedule menu when ready and supported (composer.tsx:167-190, 435)
 - [x] Options "Send in 1 hour", "Send tonight at 20:00", "Send tomorrow at 09:00", "Send at…" (composer.tsx:176-187)
 - [x] Custom panel placeholder "HH:MM, tomorrow HH:MM, or YYYY-MM-DD HH:MM", Escape or click outside closes, errors inline (composer.tsx:463-488)
