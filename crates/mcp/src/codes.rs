@@ -69,6 +69,23 @@ pattern!(
 );
 pattern!(FOR_LOGIN, r"(?i)verif|\b(?:one-time|otp|2fa|security|log-?in|sign-?in|passcode|authenti\w+)\b|segurid|acceso|autentic|confirmaci|un solo uso|beveilig|inlog|toegang|eenmalig");
 
+// Doors and parcels have codes too, and so do orders. A code in a message about one is for that,
+// unless it says that it is for a login. "Access" and "security" do not say so: doors have those.
+pattern!(
+    PLACE,
+    r"(?ix)\b(?:parcels?|packages?|lockers?|courier|driver|delivery|collect(?:ion|ed)?|pick(?:ed)?[\s-]?up|doors?|gates?|garage|building|entrance|apartment|reception|front\s+desk|alarm|key\s?(?:box|pad|safe)|lock\s?box|parking
+        |paquetes?|taquilla|repartidor\w*|mensajero|entrega|recog\w+|puerta|edificio|garaje|apartamento|alarma|recepci[oó]n|buz[oó]n
+        |pakket\w*|kluis\w*|bezorg\w*|levering|afhal\w*|ophal\w*|afhaal\w*|\w*deur|poort|gebouw|appartement|sleutelk\w+|receptie|slagboom)\b"
+);
+pattern!(ORDER, r"(?i)\b(?:orders?|pedidos?|bestelling\w*|bestelnummer|ordernummer|invoice|factura|factuur)\b");
+pattern!(IN_ORDER_TO, r"(?i)\bin order (?:to|for)\b");
+pattern!(
+    FOR_LOGIN_ONLY,
+    r"(?i)verif|\b(?:one-time|otp|2fa|two-factor|log(?:ging)?[ -]?in|sign(?:ing)?[ -]?in|authenti\w+|un solo uso|inici(?:o|ar) (?:de |la )?sesi[oó]n)\b|autentic|inlog|in te loggen|aan te melden|eenmalig"
+);
+pattern!(YEAR, r"^(?:199\d|20[0-4]\d)$");
+pattern!(SENTENCE_END, r"[.!?;]\s");
+
 // "Do we ever ask for your code? 1234": the word is there and the number is not a code.
 pattern!(
     NO_VOUCH,
@@ -85,7 +102,11 @@ pattern!(
 pattern!(ENTER, r"(?i)\b(?:use|enter|type|usa|utiliza|introduce|ingresa|escribe|gebruik|voer|vul)\W+$");
 pattern!(
     TO_LOG_IN,
-    r"(?i)^\s+(?:to|para|om)\s+(?:(?:confirm and|finish|complete|te)\s+)?(?:verif\w+|log ?in|sign(?:ing)? ?in|logging in|inloggen|in te loggen|aan te melden|iniciar (?:la )?sesi[oó]n|autenti\w+|authenti\w+)\b"
+    r"(?ix)^\s+(?:to|para|om)\s+(?:
+      (?:(?:confirm\ and|finish|complete|te)\s+)?(?:log\ ?in|sign(?:ing)?\ ?in|logging\ in|inloggen|in\ te\ loggen|aan\ te\ melden|iniciar\ (?:la\ )?sesi[oó]n)\b
+    | (?:verif\w+|authenti\w+|autenti\w+)(?:\W*$|\s*[.!;\n]|[^.!?;\n]*\b(?:accounts?|identity|log-?in|sign-?in|e-?mail|(?:phone|mobile|your)\ number|device|yourself|it['’]?s\ (?:really\ )?you|cuenta|identidad|correo|tel[eé]fono|m[oó]vil|dispositivo|identiteit|telefoon\w*|apparaat)\b)
+    | [^.!?;\n]*\b(?:account|identiteit|e-?mail\w*|telefoon\w*|apparaat)\s+te\s+verifi[eë]ren\b
+    )"
 );
 
 pattern!(NUMBERS, r"\+?\d+(?:[ \u{a0}.,:/()-]\d+)*");
@@ -268,8 +289,18 @@ fn tie(text: &str, one: &Candidate, words: &[Range<usize>]) -> Option<Tie> {
         let gap = text.get(one.at.end..word.start)?;
         (!one.named && NAMES_IT.is_match(gap) && !OTHER_WORDS.is_match(gap)).then_some(Tie::Said)
     };
-    let to_login = (ENTER.is_match(&text[..one.at.start]) && TO_LOG_IN.is_match(after)).then_some(Tie::Said);
+    let to_login = (ENTER.is_match(&text[..one.at.start]) && TO_LOG_IN.is_match(after) && !PLACE.is_match(text)).then_some(Tie::Said);
     words.iter().filter_map(to_word).chain(to_login).max()
+}
+
+/// Whether the message has the number for a door, a parcel or an order, or as a year. A login
+/// spoken of in the same sentence outweighs that.
+fn for_something_else(text: &str, one: &Candidate) -> bool {
+    let start = SENTENCE_END.find_iter(&text[..one.at.start]).last().map_or(0, |end| end.end());
+    let end = CLAUSE_END.find(&text[one.at.end..]).map_or(text.len(), |end| one.at.end + end.start());
+    let sentence = SENTENCE_END.find(&text[one.at.end..]).map_or(text.len(), |end| one.at.end + end.start());
+    let clause = blank(&text[start..end], &IN_ORDER_TO);
+    (PLACE.is_match(text) || ORDER.is_match(&clause) || YEAR.is_match(&text[one.at.clone()])) && !FOR_LOGIN_ONLY.is_match(&text[start..sentence])
 }
 
 /// Longer than any text message a service sends. More is someone's story, and slow to read.
@@ -292,7 +323,7 @@ pub fn find(text: &str) -> Option<Code> {
         FOR_LOGIN.is_match(&text[before..word.end])
     };
     let words: Vec<Range<usize>> = KEYWORD.find_iter(&text).map(|word| word.range()).filter(|word| !offer || for_login(word)).collect();
-    let tied: Vec<(Tie, Candidate)> = candidates(&text).into_iter().filter_map(|one| Some((tie(&text, &one, &words)?, one))).collect();
+    let tied: Vec<(Tie, Candidate)> = candidates(&text).into_iter().filter(|one| !for_something_else(&text, one)).filter_map(|one| Some((tie(&text, &one, &words)?, one))).collect();
     let surest = tied.iter().map(|(tie, _)| *tie).max()?;
     let mut best = tied.into_iter().filter(|(tie, _)| *tie == surest).map(|(_, one)| one.code);
     let code = best.next()?;

@@ -245,6 +245,8 @@ synced late.
 
 A number is a code when the message ties a word for one to it ("your code is", "is your PIN",
 "use ... to log in", in English, Spanish and Dutch) or has it on the autofill line at the end.
+In a message about a parcel, a door or an order, and for a number that can be a year, the
+sentence has to speak of a login or a verification as well.
 With no such tie nothing is returned, so read the message with `recent_messages` when a code
 should have come. `code` holds letters, digits and at most one dash.
 
