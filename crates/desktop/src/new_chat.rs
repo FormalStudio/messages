@@ -117,6 +117,23 @@ impl NewChat {
         }
     }
 
+    /// The server starts a conversation with a text alone.
+    pub fn refuse_attachments(&mut self, cx: &mut Context<Self>) {
+        self.error = Some("Send a message first, then attach files".to_owned());
+        cx.notify();
+    }
+
+    fn event(&mut self, event: &ComposerEvent, cx: &mut Context<Self>) {
+        match event {
+            ComposerEvent::Send => self.send(cx),
+            ComposerEvent::Images(_) | ComposerEvent::Files(_) => self.refuse_attachments(cx),
+            _ => {
+                self.draft.apply(event);
+            }
+        }
+        cx.notify();
+    }
+
     fn send(&mut self, cx: &mut Context<Self>) {
         if self.busy || self.recipients.is_empty() || self.draft.text.trim().is_empty() {
             return;
@@ -299,14 +316,7 @@ impl Render for NewChat {
                         .placeholder(if self.recipients.is_empty() { "Add someone first" } else { "iMessage" })
                         .disabled(self.busy)
                         .without_attach()
-                        .on_event(cx.listener(move |this, e: &ComposerEvent, _, cx| {
-                            if *e == ComposerEvent::Send {
-                                this.send(cx);
-                            } else {
-                                this.draft.apply(e);
-                            }
-                            cx.notify();
-                        })),
+                        .on_event(cx.listener(|this, e: &ComposerEvent, _, cx| this.event(e, cx))),
                 ),
             )
             .when(!ready, |col| col)
@@ -316,6 +326,36 @@ impl Render for NewChat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_conversation_refuses_what_is_pasted_dropped_or_opened() {
+        use messages_core::config::Config;
+        use nd::components::forms::PastedImage;
+        use nd::theme::{Preset, ThemeRegistry, ThemeState};
+        let mut app = nd::test::TestApp::new();
+        app.set_global(ThemeState(ThemeRegistry::new(Preset::Adwaita)));
+        bridge::Bridge::install(&mut app);
+        let window = app.open_window(nd::test::Size { width: 800., height: 600. }, |window, cx| {
+            cx.new(|cx| Root::with_config(Some(Config::default()), window, cx))
+        });
+        let root = window.root().clone();
+        let new_chat = app.new(|cx| NewChat::new(root.downgrade(), cx));
+        root.update(&mut app, |root, _| root.new_chat = Some(new_chat.clone()));
+        let image = PastedImage { bytes: std::sync::Arc::from(&b"pixels"[..]), mime: "image/png".into() };
+        let file = std::path::PathBuf::from("notes.txt");
+        let ways: [&dyn Fn(&mut App); 3] = [
+            &|app| new_chat.update(app, |this, cx| this.event(&ComposerEvent::Images(vec![image.clone()]), cx)),
+            &|app| new_chat.update(app, |this, cx| this.event(&ComposerEvent::Files(vec![file.clone()]), cx)),
+            &|app| root.update(app, |root, cx| root.attach_files(vec![file.clone()], cx)),
+        ];
+        for way in ways {
+            new_chat.update(&mut app, |this, _| this.error = None);
+            way(&mut app);
+            let this = new_chat.read(&app);
+            assert_eq!(this.error.as_deref(), Some("Send a message first, then attach files"));
+            assert!(this.draft.attachments.is_empty());
+        }
+    }
 
     #[test]
     fn addresses_are_phone_numbers_or_emails() {

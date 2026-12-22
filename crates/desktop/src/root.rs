@@ -97,7 +97,7 @@ pub struct Root {
     config: Config,
     info_open: bool,
     focus_search: bool,
-    new_chat: Option<Entity<new_chat::NewChat>>,
+    pub(crate) new_chat: Option<Entity<new_chat::NewChat>>,
     switcher: switcher::Switcher,
     toast: Option<(String, SharedString)>,
     toast_epoch: u64,
@@ -296,6 +296,10 @@ impl Root {
 
     /// Files dropped on the window or picked: staged in the composer of the open chat.
     pub fn attach_files(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+        if let Some(new_chat) = &self.new_chat {
+            new_chat.update(cx, |new_chat, cx| new_chat.refuse_attachments(cx));
+            return;
+        }
         self.composer.update(cx, |composer, cx| composer.stage_files(paths, cx));
     }
 
