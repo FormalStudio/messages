@@ -85,29 +85,70 @@ merged thread, unread and typing state. Message actions use the message's own
 `chatGuid`; conversation state (drafts, replying, editing) keys on the primary.
 
 Sends go through an outbox in the store: one at a time and in order within a
-chat, queued while the connection is down and flushed on reconnect. The queue travels in
-the state cache with everything else, so a relaunch puts the waiting rows back
-and goes on with them once the connection is up. Each send is in one `SendState`:
-`Queued` (never left), `Attempted` (the server may have it), and at the end
-`Unconfirmed` or `Failed`, which keep their row until the user resends or deletes
-it. A confirmed send leaves the outbox, and only the server confirms one: in the
-answer to the POST or with our temp guid on a message from the socket. A message
-that says the same can be another device's, so it gets a row of its own and
-settles nothing.
-A POST goes out again by itself only after `TransportError::Unsent`, the one
-error that proves the request never left; a refusal (`TransportError::Server`)
-ends as `Failed`. After a lost answer or "already queued"
-(`TransportError::Queued`) the server can still be at it, and nothing in the
-thread tells mine from another device's, so there is no lookup: the send stays
-`Attempted` until the deadline (when the server itself gives up) and then becomes
-`Unconfirmed`, never a second message. The attempt and its deadline are on disk
-before the POST; when that write fails nothing is sent. An outbox entry without a
-state is from an older build and counts as attempted. Another server or password
-makes a new store on the same outbox and cache file, so it starts only once the
-old one has stopped (`StoreOptions::after`): the send under way answered or left
-as `Attempted`, the cache written and closed. Another agent url or token goes to
-the running store (`set_agent`). The connection itself is retried with
-backoff until it comes up.
+chat, queued while the connection is down. The queue is part of the state cache and
+synced to disk the moment it changes, not with the debounce of the rest. Each send is
+in one `SendState`:
+
+- `Queued`: no byte of it left this machine.
+- `Attempted`: the server may have it. On disk, with the time the server gives up on it
+  too, before the POST. It is "in flight" while the request here is under way and
+  "waiting" after that. Never sent again by itself.
+- `Unconfirmed`: that time is up and nothing said what became of it.
+- `Failed`: `attempted: true` when the server refused it, `false` when it never left.
+
+The last two keep their row until the user picks Try Again or Delete. A confirmed send
+leaves the outbox, and only the server confirms one: in the answer to the POST, or with
+our temp guid on a message from the socket. A message that says the same can be another
+device's, so it gets a row of its own and settles nothing. What names a send that never
+left is about another message, and settles nothing either.
+
+What happens in every state (`-` is nothing, "waits" is `Attempted` until its deadline):
+
+| Event | Queued | Attempted, in flight | Attempted, waiting | Unconfirmed, or Failed after an attempt | Failed, never left |
+| --- | --- | --- | --- | --- | --- |
+| Answer with a message | - | confirmed | - | - | - |
+| Answer that names another send | keeps its place | waits | that one confirmed | that one confirmed | - |
+| Answer with a message another send has | - | waits | - | - | - |
+| Refusal (4xx, 5xx with an envelope) | - | Failed, attempted | - | - | - |
+| "Already queued", redirect, lost or partial answer, timeout, success nobody can read | - | waits | - | - | - |
+| Connection never made, file unreadable (`Unsent`) | - | Queued, again after 2, 4 and 6 s, then Failed, never left | - | - | - |
+| Echo with our temp guid | a row of its own | confirmed | confirmed | confirmed | a row of its own |
+| Echo without it | a row of its own | a row of its own | a row of its own | a row of its own | a row of its own |
+| Online | who the server is, then sent; retries start over | - | - | - | - |
+| Offline | stays | goes on, the request ends itself | goes on, the deadline stands | - | - |
+| Server is another Mac or account, or the send does not say whose it is | Failed, never left | - | goes on | - | - |
+| Server does not say who it is | as `Unsent` | - | - | - | - |
+| Connection changes while the attempt is written down | stays Queued | - | - | - | - |
+| Deadline | - | the request's own time limit comes first | Unconfirmed | - | - |
+| Clock turned back or forward | - | - | at most the full time again; ends early | - | - |
+| The disk refuses the write | Failed, never left | - | tried again later | tried again later | tried again later |
+| Crash or power cut | Queued | waits | waits | same | same |
+| Relaunch | Queued, in front of what was typed since | waits | waits, or confirmed when a cached row has its temp guid | same | same |
+| Quit, or another server or password | Queued | five seconds for the answer, then waits | waits | same | same |
+| Another agent url or token | - | - | - | - | - |
+| Try Again | not offered | not offered | not offered | a new send for the server there is now | same |
+| Delete | not offered | not offered | not offered | gone | gone |
+| Its chat is deleted here | gone, back when the server refuses | gone once the server agrees | same | same | same |
+| Its chat is gone from the server's list | the chat stays while it holds the send | same | same | same | same |
+
+`Unsent` is the one error that proves nothing left, so it is only what a request on a
+connection of its own says when that connection was not made: sends have a client that
+follows no redirect, reuses no connection and repeats nothing (`sending_client`).
+Nothing in a thread tells mine from another device's, so there is no lookup after a lost
+answer. `flush_outbox` sends and runs only while there is a connection;
+`watch_deadlines` ends what ran out of time and needs none. A send carries the
+`ServerIdentity` it was written for (iCloud account, name of the Mac, address), and
+once per connection `verify` asks the server who it is before anything queued leaves.
+An entry without a state is from an older build and counts as attempted, one without an
+identity is left to the user. The rows of the table are tests in `store.rs`, `mod
+sending` (against a fake transport) and `mod outbox` (over HTTP, with a cache on disk).
+
+Another server or password makes a new store on the same outbox and cache file, so it
+starts only once the old one has stopped (`StoreOptions::after`), the cache written and
+closed. Another agent url or token goes to the running store (`set_agent`). However
+the app quits, the process waits for `stop` before it is gone (`bridge::stop_store`). The
+connection itself is retried with backoff until it comes up, and `status` is what the
+transport said last, never what the launch assumes.
 The reconcile sweep asks for ten messages at a time and keeps paging, so a
 long absence catches up progressively instead of in one request that hangs.
 It re-reads the open thread before the sweep, so what is on screen never waits

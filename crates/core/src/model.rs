@@ -361,6 +361,43 @@ pub struct ServerInfo {
     pub helper_connected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icloud_account: Option<String>,
+    /// User and host name of the Mac.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computer: Option<String>,
+    /// Scheme, host and port it answered at.
+    #[serde(default)]
+    pub origin: String,
+}
+
+impl ServerInfo {
+    pub fn identity(&self) -> ServerIdentity {
+        ServerIdentity { account: self.icloud_account.clone(), computer: self.computer.clone(), origin: self.origin.clone() }
+    }
+}
+
+/// Whose messages a server sends.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerIdentity {
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub computer: Option<String>,
+    pub origin: String,
+}
+
+impl ServerIdentity {
+    /// Whether both are one account on one Mac. The Mac can change its address, and its
+    /// name with the network it is on, but not both; and only where a server does
+    /// not say who it is does the address alone count.
+    pub fn is_same(&self, other: &Self) -> bool {
+        let both = |a: &Option<String>, b: &Option<String>| a.as_ref().zip(b.as_ref()).map(|(a, b)| a == b);
+        let (account, computer) = (both(&self.account, &other.account), both(&self.computer, &other.computer));
+        match account {
+            Some(false) => false,
+            Some(true) => computer == Some(true) || self.origin == other.origin,
+            None => computer.unwrap_or(self.origin == other.origin),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -486,8 +523,26 @@ pub fn tapback_glyph(kind: TapbackKind, emoji: Option<&str>) -> &str {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_server_is_the_same_by_account_and_mac_and_by_address_only_when_it_says_neither() {
+        let server = |account: &str, computer: &str, origin: &str| {
+            let known = |value: &str| (!value.is_empty()).then(|| value.to_owned());
+            ServerIdentity { account: known(account), computer: known(computer), origin: origin.into() }
+        };
+        let mine = server("me", "me@mac", "http://mac");
+        assert!(mine.is_same(&mine));
+        assert!(mine.is_same(&server("me", "me@mac", "http://tunnel")), "it moved");
+        assert!(mine.is_same(&server("me", "me@mac.lan", "http://mac")), "its name moved");
+        assert!(mine.is_same(&server("", "me@mac", "http://tunnel")));
+        assert!(mine.is_same(&server("", "", "http://mac")));
+        assert!(!mine.is_same(&server("you", "me@mac", "http://mac")));
+        assert!(!mine.is_same(&server("me", "me@studio", "http://studio")));
+        assert!(!mine.is_same(&server("", "me@studio", "http://mac")));
+        assert!(!mine.is_same(&server("", "", "http://studio")));
+    }
+
     fn info(macos: &str, private_api: bool, helper_connected: bool) -> ServerInfo {
-        ServerInfo { version: "1.9.9".into(), macos_version: Some(macos.into()), private_api, helper_connected, icloud_account: None }
+        ServerInfo { version: "1.9.9".into(), macos_version: Some(macos.into()), private_api, helper_connected, ..ServerInfo::default() }
     }
 
     #[test]

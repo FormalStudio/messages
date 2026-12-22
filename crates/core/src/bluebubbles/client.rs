@@ -424,7 +424,7 @@ impl Inner {
 
     async fn fetch_server_info(&self) -> TransportResult<ServerInfo> {
         let raw: RawServerInfo = self.data(reqwest::Method::GET, "/server/info", &[], Body::None).await?;
-        Ok(to_server_info(&raw))
+        Ok(to_server_info(&raw, self.base.origin().ascii_serialization()))
     }
 
     fn send_method(&self) -> &'static str {
@@ -1100,6 +1100,10 @@ impl Transport for BlueBubblesTransport {
                 self.inner.offline("io client disconnect".into());
             }
         }
+    }
+
+    async fn server_info(&self) -> TransportResult<ServerInfo> {
+        self.inner.fetch_server_info().await
     }
 
     fn subscribe(&self) -> mpsc::UnboundedReceiver<TransportEvent> {

@@ -245,6 +245,8 @@ pub struct RawServerInfo {
     pub helper_connected: bool,
     #[serde(default, deserialize_with = "opt_string")]
     pub detected_icloud: Option<String>,
+    #[serde(default, deserialize_with = "opt_string")]
+    pub computer_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -942,13 +944,15 @@ pub fn to_chat(raw: &RawChat, options: &MapOptions<'_>) -> Chat {
     }
 }
 
-pub fn to_server_info(raw: &RawServerInfo) -> ServerInfo {
+pub fn to_server_info(raw: &RawServerInfo, origin: String) -> ServerInfo {
     ServerInfo {
         version: raw.server_version.clone(),
         macos_version: Some(raw.os_version.clone()),
         private_api: raw.private_api,
         helper_connected: raw.helper_connected,
         icloud_account: raw.detected_icloud.clone().filter(|account| !account.is_empty()),
+        computer: raw.computer_id.clone().filter(|computer| !computer.is_empty()),
+        origin,
     }
 }
 
@@ -1227,16 +1231,19 @@ mod tests {
     fn maps_the_server_metadata_response() {
         let raw: RawServerInfo = serde_json::from_value(json!({
             "os_version": "14.5", "server_version": "1.9.4", "private_api": true, "helper_connected": true, "detected_icloud": "user@icloud.com",
+            "computer_id": "user@mac.local",
         }))
         .unwrap();
         assert_eq!(
-            to_server_info(&raw),
+            to_server_info(&raw, "http://mac:1234".into()),
             ServerInfo {
                 version: "1.9.4".into(),
                 macos_version: Some("14.5".into()),
                 private_api: true,
                 helper_connected: true,
                 icloud_account: Some("user@icloud.com".into()),
+                computer: Some("user@mac.local".into()),
+                origin: "http://mac:1234".into(),
             }
         );
     }
@@ -1247,7 +1254,7 @@ mod tests {
             "os_version": "14.5", "server_version": "1.9.4", "private_api": false, "helper_connected": false, "detected_icloud": "",
         }))
         .unwrap();
-        assert_eq!(to_server_info(&raw).icloud_account, None);
+        assert_eq!(to_server_info(&raw, String::new()).icloud_account, None);
     }
 
     // toHandle

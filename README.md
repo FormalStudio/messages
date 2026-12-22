@@ -21,7 +21,9 @@ running on your Mac.
 
 Threads update live, sends are optimistic and queue while offline, and the
 window opens on the last known state before the server answers. It idles at
-0% CPU.
+0% CPU. A message goes out once: one the Mac may already have is never sent again
+by itself, and one written for another Mac or Apple Account waits for you to pick
+Try Again or Delete.
 
 | | |
 |---|---|

@@ -797,17 +797,22 @@ impl Transport for DemoTransport {
 
     async fn connect(&self) -> TransportResult<ServerInfo> {
         self.inner.emit(TransportEvent::Connection { status: ConnectionStatus::Connecting, error: None });
-        let info = ServerInfo {
+        let info = self.server_info().await?;
+        self.inner.later(50, |inner| inner.emit(TransportEvent::Connection { status: ConnectionStatus::Online, error: None }));
+        let contacts = self.list_contacts().await?;
+        self.inner.emit(TransportEvent::Contacts(contacts));
+        Ok(info)
+    }
+
+    async fn server_info(&self) -> TransportResult<ServerInfo> {
+        Ok(ServerInfo {
             version: "demo".into(),
             macos_version: Some("15.6".into()),
             private_api: true,
             helper_connected: true,
             icloud_account: Some("you@icloud.com".into()),
-        };
-        self.inner.later(50, |inner| inner.emit(TransportEvent::Connection { status: ConnectionStatus::Online, error: None }));
-        let contacts = self.list_contacts().await?;
-        self.inner.emit(TransportEvent::Contacts(contacts));
-        Ok(info)
+            ..ServerInfo::default()
+        })
     }
 
     async fn disconnect(&self) {

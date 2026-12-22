@@ -179,6 +179,8 @@ pub trait Transport: Send + Sync + 'static {
     /// Resolves once the server answered and the event stream is open. Fails on the first error; the store retries.
     async fn connect(&self) -> TransportResult<ServerInfo>;
     async fn disconnect(&self);
+    /// Who answers at the other end, asked now.
+    async fn server_info(&self) -> TransportResult<ServerInfo>;
     /// Every event from now on. The store is the only subscriber in practice; each call gets its own receiver.
     fn subscribe(&self) -> mpsc::UnboundedReceiver<TransportEvent>;
     /// Last known address book, so names resolve before the server's own list arrives.

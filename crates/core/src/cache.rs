@@ -9,9 +9,8 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use tokio::task::AbortHandle;
 
-use crate::model::{Chat, Contact, Message, Millis};
+use crate::model::{Chat, Contact, Message, Millis, ServerIdentity};
 use crate::store::AppState;
 use crate::transport::RowCursor;
 
@@ -47,6 +46,9 @@ pub struct CachedState {
     /// Chats read here and the newest message date that read covered.
     #[serde(default)]
     pub read_at: HashMap<String, Millis>,
+    /// The Mac and account last talked to.
+    #[serde(default)]
+    pub account: Option<ServerIdentity>,
     /// Messages announced last, which are not all among the rows.
     #[serde(default)]
     pub announced: Vec<String>,
@@ -58,9 +60,11 @@ struct Shared {
     file: PathBuf,
     temp: PathBuf,
     pending: Mutex<Option<Snapshot>>,
-    timer: Mutex<Option<AbortHandle>>,
-    /// Held for the length of a write, so `flush` can wait out one in flight.
-    writing: tokio::sync::Mutex<()>,
+    /// A write is coming up. It takes whatever is pending by then.
+    timer: AtomicBool,
+    /// Held for the length of a write, so `flush` can wait out one in flight. The write
+    /// itself holds it: dropping the future that asked for one does not stop it.
+    writing: Arc<tokio::sync::Mutex<()>>,
     closed: AtomicBool,
 }
 
@@ -85,8 +89,8 @@ impl StateCache {
                 file,
                 temp,
                 pending: Mutex::new(None),
-                timer: Mutex::new(None),
-                writing: tokio::sync::Mutex::new(()),
+                timer: AtomicBool::new(false),
+                writing: Arc::default(),
                 closed: AtomicBool::new(false),
             }),
         }
@@ -124,31 +128,25 @@ impl StateCache {
     /// Must be called inside the runtime's context (`Handle::enter`).
     pub fn schedule(&self, snapshot: Snapshot) {
         *self.shared.pending.lock() = Some(snapshot);
-        let mut timer = self.shared.timer.lock();
-        if timer.is_some() {
+        if self.shared.timer.swap(true, Ordering::SeqCst) {
             return;
         }
         let shared = self.shared.clone();
-        let task = tokio::spawn(async move {
+        tokio::spawn(async move {
             tokio::time::sleep(SAVE_DELAY).await;
-            shared.timer.lock().take();
+            shared.timer.store(false, Ordering::SeqCst);
             flush(&shared).await;
         });
-        *timer = Some(task.abort_handle());
     }
 
     /// Writes `snapshot` through to the disk and says whether that worked. Taken
     /// once it is its turn, so nothing written before it is newer.
     pub async fn save(&self, snapshot: Snapshot) -> std::io::Result<()> {
-        let _writing = self.shared.writing.lock().await;
         write_out(&self.shared, snapshot, true).await
     }
 
     /// Writes anything pending and waits for an in-flight write.
     pub async fn flush(&self) {
-        if let Some(timer) = self.shared.timer.lock().take() {
-            timer.abort();
-        }
         flush(&self.shared).await;
     }
 
@@ -163,22 +161,31 @@ impl StateCache {
 
 async fn flush(shared: &Arc<Shared>) {
     let snapshot = shared.pending.lock().take();
-    let _writing = shared.writing.lock().await;
-    let Some(snapshot) = snapshot else { return };
+    let Some(snapshot) = snapshot else {
+        drop(shared.writing.lock().await);
+        return;
+    };
     if let Err(error) = write_out(shared, snapshot, false).await {
         tracing::warn!("cache: {error}");
     }
 }
 
-/// With `writing` held.
+/// A write with sends in it always waits for the disk: a rename that lands before the
+/// data does would leave an empty file after a power cut.
 async fn write_out(shared: &Shared, snapshot: Snapshot, sync: bool) -> std::io::Result<()> {
+    let writing = shared.writing.clone().lock_owned().await;
     if shared.closed.load(Ordering::SeqCst) {
         return Err(std::io::Error::other("the cache is closed"));
     }
     let state = snapshot();
     let file = shared.file.clone();
     let temp = shared.temp.clone();
-    tokio::task::spawn_blocking(move || write(&file, &temp, &state, sync)).await.map_err(std::io::Error::other)?
+    let sync = sync || !state.outbox.is_empty();
+    let write = move || {
+        let _writing = writing;
+        write(&file, &temp, &state, sync)
+    };
+    tokio::task::spawn_blocking(write).await.map_err(std::io::Error::other)?
 }
 
 /// `sync` waits for the disk itself, file and rename both.
@@ -238,6 +245,7 @@ pub fn snapshot_for_cache(state: &AppState, outbox: Vec<crate::store::OutboxItem
         contacts: state.contacts.clone(),
         outbox,
         read_at,
+        account: None,
         announced: Vec::new(),
     }
 }
@@ -294,7 +302,7 @@ mod tests {
         let dir = temp_dir("debounce");
         let cache = StateCache::new(&dir);
         let snapshot = |n: i64| -> Snapshot {
-            Box::new(move || CachedState { version: VERSION, synced_at: n, cursor: None, selected_chat: None, chats: vec![], messages: HashMap::new(), contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new(), announced: vec![] })
+            Box::new(move || CachedState { version: VERSION, synced_at: n, cursor: None, selected_chat: None, chats: vec![], messages: HashMap::new(), contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new(), account: None, announced: vec![] })
         };
         cache.schedule(snapshot(1));
         cache.schedule(snapshot(2));
@@ -364,7 +372,7 @@ mod tests {
                 .collect();
             messages.insert(chat.guid.clone(), rows);
         }
-        let state = CachedState { version: VERSION, synced_at: 0, cursor: None, selected_chat: None, chats, messages, contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new(), announced: vec![] };
+        let state = CachedState { version: VERSION, synced_at: 0, cursor: None, selected_chat: None, chats, messages, contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new(), account: None, announced: vec![] };
         let bytes = serde_json::to_vec(&state).unwrap();
         let started = std::time::Instant::now();
         let runs = 20;
