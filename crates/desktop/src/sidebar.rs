@@ -73,6 +73,7 @@ pub struct Sidebar {
     /// What the note row says when the list shows one.
     note: Option<(SharedString, Option<SharedString>)>,
     selected: Option<String>,
+    pending_selection: Option<(String, u64)>,
 }
 
 /// The sidebar's line for a chat's last message.
@@ -171,6 +172,7 @@ impl Sidebar {
             searching: false,
             note: None,
             selected: None,
+            pending_selection: None,
         }
     }
 
@@ -372,22 +374,21 @@ impl Sidebar {
         } else {
             PINNED_LIST_PICTURE
         };
-        // The list's selection on the sidebar: libadwaita's tenth of the text colour, WinUI's
-        // subtle fill, which on Fluent carries its accent pill under the name.
         let list_selection = theme.hover(theme.surface.sidebar);
+        let native = cx.backend().retains_frames();
+        let fill = if look == ui::Look::Mac { theme.accent_fill } else { list_selection };
+        let radius = if look == ui::Look::Mac { px(12.) } else { theme.radius.md };
         let cell = |chat: &Arc<Chat>| {
             let unread = store.as_ref().is_some_and(|s| conversation_unread(&s.state(), &chat.guid));
             let selected = self.selected.as_deref() == Some(chat.guid.as_str());
             let name = match chat.participants.first() {
-                Some(person) if !single && !chat.is_group && chat.display_name.is_none() => {
-                    given_name(person)
-                }
+                Some(person) if !single && !chat.is_group && chat.display_name.is_none() => given_name(person),
                 _ => chat_title(chat),
             };
             let guid = chat.guid.clone();
             let menu_chat = chat.clone();
             let name_color = match look {
-                ui::Look::Mac if selected => theme.accent_container.fg,
+                ui::Look::Mac if selected && native => theme.text.on_accent,
                 ui::Look::Mac => theme.text.secondary,
                 _ => theme.text.primary,
             };
@@ -401,9 +402,18 @@ impl Sidebar {
                 .px_1()
                 .when(single, |cell| cell.flex_row().px_3().gap_3())
                 .relative()
-                .rounded(if look == ui::Look::Mac { px(12.) } else { theme.radius.md })
+                .rounded(radius)
                 .when(look == ui::Look::Adwaita && !selected, |cell| cell.hover(|style| style.bg(list_selection)))
-                .when(selected, |cell| cell.bg(if look == ui::Look::Mac { theme.accent } else { list_selection }))
+                .when(selected && native, |cell| cell.bg(fill))
+                .when(selected && !native, |cell| {
+                    cell.child(
+                        list_selection_target()
+                            .bg(fill)
+                            .rounded(radius)
+                            .when(look == ui::Look::Mac, |tile| tile.text_color(theme.text.on_accent))
+                            .when(single, |tile| tile.text_color(theme.text.primary)),
+                    )
+                })
                 .on_tap(move |_, window, cx| Self::open(&guid, window, cx))
                 .context_menu(move |menu, _, _| chat_menu(menu, &menu_chat, true))
                 .child(div().relative().child(ui::chat_avatar(chat, picture)).when(unread, |cell| {
@@ -435,13 +445,6 @@ impl Sidebar {
                         .max_w_full()
                         .text_color(name_color)
                         .into_any_element()
-                })
-                .when(selected && look == ui::Look::Fluent, |cell| {
-                    cell.child(
-                        h_flex().absolute().bottom(px(2.)).left_0().right_0().justify_center().child(
-                            div().w(px(16.)).h(px(3.)).rounded_full().bg(theme.accent),
-                        ),
-                    )
                 })
                 .into_any_element()
         };
@@ -587,9 +590,7 @@ fn chat_row(guid: &str, selected: bool, cx: &mut App) -> AnyElement {
                 .gap_0p5()
                 .relative()
                 // The hairline under each row, from the text's edge, as Messages draws them.
-                .when(!selected, |col| {
-                    col.child(separator().absolute().bottom_0().left_0().right_0())
-                })
+                .when(!selected, |col| col.child(separator().absolute().bottom_0().left_0().right_0()))
                 .child(
                     h_flex()
                         .gap_1()
@@ -706,6 +707,13 @@ impl Render for Sidebar {
             }
             None => (Vec::new(), ConnectionStatus::Connecting, true, None, 0),
         };
+        let selected = match &self.pending_selection {
+            Some((guid, revision)) if *revision == Bridge::selection_revision(cx) => Some(guid.clone()),
+            _ => {
+                self.pending_selection = None;
+                selected
+            }
+        };
         if !people.is_empty() {
             crate::trace::once(&crate::trace::FIRST_ROWS, "conversation rows render");
         }
@@ -813,13 +821,14 @@ impl Render for Sidebar {
             rows.push((Item::Note, hasher.finish()));
         }
         self.list.set_items_versioned(rows, cx);
-        if self.selected != selected {
-            self.selected = selected.clone();
-            match selected {
-                Some(guid) => self.list.set_selected(vec![Item::Chat(guid)], cx),
-                None => self.list.set_selected(Vec::new(), cx),
+        self.selected = selected;
+        let active = self.selected.as_ref().map(|guid| {
+            if !cx.backend().retains_frames() && self.pinned.iter().any(|chat| chat.guid == *guid) {
+                Item::Pinned
+            } else {
+                Item::Chat(guid.clone())
             }
-        }
+        });
 
         let theme = cx.theme().clone();
         let show_tips = look != ui::Look::Adwaita
@@ -895,11 +904,15 @@ impl Render for Sidebar {
                 list("chats", &self.list, cx.processor(Self::row))
                     .inset()
                     .estimated_row_height(px(if look == ui::Look::Mac { ROW_HEIGHT } else { LIST_ROW }))
-                    .selection(Selection::single())
-                    // The pinned grid is no row to select: its cells open their chats.
+                    .selected_opt(active)
+                    // Only the individual tiles can open a pinned chat.
                     .selectable(|item, _| !matches!(item, Item::Pinned | Item::ResultsHeader | Item::Note))
-                    .on_select(cx.listener(|_, e: &SelectEvent<Item>, window, cx| match &e.key {
-                        Item::Chat(guid) => Self::open(guid, window, cx),
+                    .on_select(cx.listener(|this, e: &SelectEvent<Item>, window, cx| match &e.key {
+                        Item::Chat(guid) => {
+                            this.pending_selection = Some((guid.clone(), Bridge::selection_revision(cx)));
+                            cx.notify();
+                            Self::open(guid, window, cx);
+                        }
                         Item::Pinned | Item::Result(_) | Item::ResultsHeader | Item::Note => {}
                     }))
                     .flex_1()
@@ -914,6 +927,45 @@ impl Render for Sidebar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidebar_keeps_the_clicked_row_until_the_store_selects_it() {
+        use nd::theme::{Preset, ThemeRegistry, ThemeState};
+        use nd::virtual_list::RowsSelected;
+
+        let mut app = nd::test::TestApp::new();
+        app.set_global(ThemeState(ThemeRegistry::new(Preset::MacOs)));
+        Bridge::install(&mut app);
+        let config = messages_core::config::Config { demo: true, ..Default::default() };
+        let runtime = crate::rt::handle();
+        let store = crate::root::build_store(&config, runtime.clone(), None);
+        let alex = "iMessage;-;+14155550134";
+        let family = "iMessage;+;chat240119384759";
+        runtime.block_on(async {
+            store.start().await;
+            store.select_chat(Some(alex)).await;
+        });
+        app.set_global(bridge::StoreHandle(Some(store.clone())));
+        let window = app.open_window(nd::test::Size { width: 320., height: 600. }, |window, cx| {
+            cx.new(|cx| Sidebar::new(window, cx))
+        });
+        let root = app.semantic_window(window.id()).unwrap().root;
+        let node = root.iter().find(|n| n.test_id.as_deref() == Some("chats")).unwrap().id;
+        let list = window.root().read(&app).list.clone();
+        let chat = |guid: &str| Item::Chat(guid.to_owned());
+        assert_eq!(list.selected(), [chat(alex)]);
+        app.emit(node, RowsSelected::new(vec![list.row_of(&chat(family)).unwrap()]));
+        assert_eq!(list.selected(), [chat(family)]);
+        Bridge::deliver(&mut app, Ok(messages_core::StoreEvent::ChatList));
+        app.run_until_idle();
+        assert_eq!(list.selected(), [chat(family)]);
+        for guid in [family, alex] {
+            runtime.block_on(store.select_chat(Some(guid)));
+            Bridge::deliver(&mut app, Ok(messages_core::StoreEvent::Selection));
+            app.run_until_idle();
+            assert_eq!(list.selected(), [chat(guid)]);
+        }
+    }
 
     #[test]
     fn a_multi_line_message_previews_as_one_line() {

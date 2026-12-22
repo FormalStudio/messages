@@ -46,6 +46,7 @@ struct State {
     on_incoming: Option<Rc<dyn Fn(&Incoming, &mut App)>>,
     /// Bumped by every `drain`, so the pump of a store that was replaced stops.
     epoch: u64,
+    selection_revision: u64,
 }
 
 /// An app global. nd's `App` hands out globals by shared reference only, so the state sits in
@@ -126,9 +127,16 @@ impl Bridge {
         }
     }
 
+    pub(crate) fn selection_revision(cx: &App) -> u64 {
+        cx.global::<Bridge>().0.borrow().selection_revision
+    }
+
     fn dispatch(cx: &mut App, topic: &Topic) {
         let ids: Vec<EntityId> = {
             let mut state = Self::get(cx);
+            if *topic == Topic::Selection {
+                state.selection_revision += 1;
+            }
             let watchers = &mut state.watchers;
             let Some(entities) = watchers.get_mut(topic) else { return };
             entities.retain(|w| (w.alive)());
@@ -182,6 +190,7 @@ impl Bridge {
         let epoch = {
             let mut state = Self::get(cx);
             state.epoch += 1;
+            state.selection_revision += 1;
             state.epoch
         };
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();

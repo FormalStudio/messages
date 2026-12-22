@@ -154,6 +154,112 @@ fn sync_photo(cx: &mut HeadlessAppContext, host: &GpuiHost, message: messages_co
     settle(cx, host);
 }
 
+struct Display(std::rc::Rc<std::cell::Cell<f64>>);
+
+impl nd_backend_gpui::OsHooks for Display {
+    fn frame_time(&self, _: &nd_backend_gpui::FrameRequest, _: &nd_gpui::gpui::Window) -> Option<nd_ui::FrameTime> {
+        Some(nd_ui::FrameTime { target: self.0.get(), ..Default::default() })
+    }
+
+    fn reduce_motion(&self) -> Option<bool> {
+        Some(false)
+    }
+}
+
+fn sidebar_selection() {
+    let time = std::rc::Rc::new(std::cell::Cell::new(1000.));
+    let text = nd_gpui::gpui_platform::current_platform(true).text_system();
+    let mut cx =
+        HeadlessAppContext::with_platform(text, Arc::new(()), nd_gpui::gpui_platform::current_headless_renderer);
+    let mut window = None;
+    let host = cx.update(|cx| {
+        GpuiHost::builder().hooks(Display(time.clone())).quit_when_empty(false).start(cx, |app| {
+            let backend = app.backend_as::<GpuiBackend>().unwrap().clone();
+            app.set_global(nd::components::Chrome(GpuiChrome::new(backend)));
+            window = Some(messages::open_demo(app).id());
+        })
+    });
+    let window = window.unwrap();
+    settle(&mut cx, &host);
+    let alex = centre(&host, window, "chat-+14155550134").unwrap();
+    let family = centre(&host, window, "chat-chat240119384759").unwrap();
+    let x = bounds(&host, window, "chats").unwrap().origin.x as u32 + 10;
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).parent().unwrap().join("gnome-shots/selection-motion");
+    std::fs::create_dir_all(&dir).unwrap();
+    let shot = |cx: &mut HeadlessAppContext, t: f64, name: &str| {
+        time.set(1000. + t);
+        settle(cx, &host);
+        let image = cx.capture_screenshot(host.window_handle(window).unwrap()).unwrap();
+        image.save(dir.join(format!("chats-{name}.png"))).unwrap();
+        image
+    };
+    let store = host.read(|app| messages::bridge::store(app).unwrap());
+    let start = shot(&mut cx, 1., "start");
+    let scale = start.width() / messages::DEFAULT_SIZE.0 as u32;
+    let x = x * scale;
+    let ink = *start.get_pixel(x, alex.y as u32 * scale);
+    let between = ((alex.y + family.y) / 2.) as u32 * scale;
+    assert_ne!(*start.get_pixel(x, between), ink);
+    click(&mut cx, &host, window, family);
+    let wait_for = |cx: &mut HeadlessAppContext, chat: &str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while store.state().selected_chat.as_deref() != Some(chat) {
+            assert!(std::time::Instant::now() < deadline, "did not open {chat}");
+            draw(cx, &host);
+        }
+    };
+    wait_for(&mut cx, FAMILY);
+    let deliver = |cx: &mut HeadlessAppContext, event| {
+        cx.update(|gcx| host.update(gcx, |app| messages::bridge::Bridge::deliver(app, Ok(event))));
+        settle(cx, &host);
+    };
+    deliver(&mut cx, messages_core::StoreEvent::Selection);
+    let mid = shot(&mut cx, 1.034, "mid");
+    let end = shot(&mut cx, 2., "end");
+    assert_eq!(*mid.get_pixel(x, between), ink);
+    assert_ne!(*end.get_pixel(x, between), ink);
+    assert_eq!(*end.get_pixel(x, family.y as u32 * scale), ink);
+
+    let incoming = messages_core::Message {
+        guid: "demo-reorder".into(),
+        chat_guid: FAMILY.into(),
+        text: "On the way".into(),
+        date: messages::ui::now_ms(),
+        ..Default::default()
+    };
+    store.apply_message(incoming, messages_core::store::Arrival::Socket);
+    deliver(&mut cx, messages_core::StoreEvent::ChatList);
+    let moved = centre(&host, window, "chat-chat240119384759").unwrap();
+    assert_eq!(moved.y, alex.y);
+    let mid = shot(&mut cx, 2.034, "reorder");
+    assert_eq!(*mid.get_pixel(x, between), ink);
+    let end = shot(&mut cx, 3., "reordered");
+    assert_eq!(*end.get_pixel(x, moved.y as u32 * scale), ink);
+    assert_ne!(*end.get_pixel(x, between), ink);
+
+    cx.update(|gcx| host.update(gcx, |app| assert!(app.focus_id(window, "chats"))));
+    settle(&mut cx, &host);
+    let down = SyntheticInput::Key(nd_ui::Keystroke::parse("down").unwrap());
+    cx.update(|gcx| host.update(gcx, |app| app.synthesize(window, &down).unwrap()));
+    wait_for(&mut cx, ALEX);
+    deliver(&mut cx, messages_core::StoreEvent::Selection);
+    let next = centre(&host, window, "chat-+14155550134").unwrap();
+    let between = ((moved.y + next.y) / 2.) as u32 * scale;
+    let mid = shot(&mut cx, 3.034, "key");
+    assert_eq!(*mid.get_pixel(x, between), ink);
+    let end = shot(&mut cx, 4., "keyboard");
+    assert_eq!(*end.get_pixel(x, next.y as u32 * scale), ink);
+    assert_ne!(*end.get_pixel(x, between), ink);
+
+    store.toggle_pin(ALEX);
+    deliver(&mut cx, messages_core::StoreEvent::ChatList);
+    let pin = bounds(&host, window, &format!("pinned-{ALEX}")).unwrap();
+    let end = shot(&mut cx, 5., "pinned");
+    let y = (pin.origin.y + 12.) as u32 * scale;
+    let tile = end.get_pixel((pin.origin.x + 5.) as u32 * scale, y);
+    assert_ne!(tile, end.get_pixel((pin.origin.x + pin.size.width + 2.) as u32 * scale, y));
+}
+
 fn main() {
     if std::env::args().any(|a| a == "--list") {
         println!("frame: test");
@@ -177,6 +283,9 @@ fn main() {
         }
         return;
     };
+    if preset == Preset::Adwaita {
+        sidebar_selection();
+    }
     for scheme in [Scheme::Light, Scheme::Dark] {
         for (label, scene, size) in
             SCENES.into_iter().chain(ADWAITA_SCENES.into_iter().filter(|_| preset == Preset::Adwaita))
@@ -208,6 +317,9 @@ fn main() {
             registry.set_os(os);
             // The app reads its own registry (`cx.theme()`), the backend draws from its copy.
             cx.update(|gcx| host.update(gcx, |app| nd::theme::update_registry(app, |r| *r = registry.clone())));
+            let theme = registry.window_theme(window.unwrap());
+            let tile = if preset == Preset::MacOs { theme.accent_fill } else { theme.hover(theme.surface.sidebar) };
+            let accent = theme.accent;
             host.backend().set_theme(registry);
             cx.update(|gcx| host.update(gcx, |app| app.set_reduce_motion(true)));
             settle(&mut cx, &host);
@@ -242,7 +354,25 @@ fn main() {
                         })
                     });
                     settle(&mut cx, &host);
-                    assert!(centre(&host, window, &format!("pinned-{ALEX}")).is_some(), "Alex is pinned");
+                    let pin = bounds(&host, window, &format!("pinned-{ALEX}")).expect("Alex is pinned");
+                    let image = cx.capture_screenshot(host.window_handle(window).unwrap()).unwrap();
+                    let scale = image.width() as f32 / size.0;
+                    let check = |x: f32, y: f32, color: nd_gpui::gpui::Hsla| {
+                        let expected = color.to_rgb();
+                        let x = ((pin.origin.x + x) * scale) as u32;
+                        let y = ((pin.origin.y + y) * scale) as u32;
+                        let [r, g, b, _] = image.get_pixel(x, y).0;
+                        for (value, channel) in [(r, expected.r), (g, expected.g), (b, expected.b)] {
+                            assert!(
+                                (f32::from(value) - channel * 255.).abs() < 3.,
+                                "{preset:?} at {x},{y}: {r},{g},{b} vs {expected:?}"
+                            );
+                        }
+                    };
+                    check(1.5, pin.size.height / 2., tile);
+                    if preset == Preset::Fluent {
+                        check(pin.size.width / 2., pin.size.height - 3.5, accent);
+                    }
                 }
                 Scene::NewMessage => {
                     cx.update(|gcx| {
