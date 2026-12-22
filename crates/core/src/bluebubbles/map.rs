@@ -245,6 +245,8 @@ pub struct RawServerInfo {
     pub helper_connected: bool,
     #[serde(default, deserialize_with = "opt_string")]
     pub detected_icloud: Option<String>,
+    #[serde(default, deserialize_with = "opt_string")]
+    pub detected_imessage: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -949,6 +951,7 @@ pub fn to_server_info(raw: &RawServerInfo) -> ServerInfo {
         private_api: raw.private_api,
         helper_connected: raw.helper_connected,
         icloud_account: raw.detected_icloud.clone().filter(|account| !account.is_empty()),
+        imessage_account: raw.detected_imessage.clone().filter(|account| !account.is_empty()),
     }
 }
 
@@ -1238,6 +1241,7 @@ mod tests {
                 private_api: true,
                 helper_connected: true,
                 icloud_account: Some("user@icloud.com".into()),
+                imessage_account: None,
             }
         );
     }

@@ -157,7 +157,9 @@ that leads to another Mac nor another account on the same one drops the connecti
 is not known equals nothing. BlueBubbles reports no hardware or install id, only
 `user@hostname`, which follows the network and is not used. The Mac is told by the message
 at a row of its table instead (`ServerIdentity::row`, `guid`), and the account by
-`detected_icloud`. That cannot tell a Mac from a clone or a migrated copy of it with the same
+`detected_icloud`, or by `detected_imessage` on a Mac that leaves that out. The latter is the
+login of the newest iMessage chat: another account that signs in goes unseen until it has a
+chat of its own. None of it can tell a Mac from a clone or a migrated copy of it with the same
 messages up to that row, or see an iMessage account that differs from the iCloud one. If
 exactly that message is deleted on the Mac, what was written before the next pass fails and
 asks the user.

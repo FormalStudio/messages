@@ -1196,7 +1196,7 @@ impl MessagesStore {
                 private.announced.insert(&guid);
             }
             private.read_locally = std::mem::take(&mut cached.read_at);
-            private.account = cached.icloud_account.take();
+            private.account = cached.server_account.take();
         }
         *self.inner.directory.write() = Arc::new(ContactIndex::new(&contacts));
         self.inner.update(|state, events| {
@@ -1356,7 +1356,7 @@ impl MessagesStore {
 
     fn know_server(&self, info: ServerInfo) {
         // What is written while the server names none was written for the last one it named.
-        if let Some(account) = &info.icloud_account {
+        if let Some(account) = info.account() {
             self.inner.private.lock().account = Some(account.clone());
         }
         self.inner.update(|state, events| {
@@ -2624,7 +2624,7 @@ impl MessagesStore {
         let meant = meant.ok_or(MAC_UNKNOWN)?;
         let transport = &self.inner.transport;
         let (info, guid) = tokio::try_join!(transport.server_info(), transport.guid_at(meant.row)).map_err(|error| error.to_string())?;
-        let account = info.icloud_account.clone();
+        let account = info.account().cloned();
         self.know_server(info);
         match account {
             Some(account) if account == meant.account && guid.as_ref() == Some(&meant.guid) => Ok(()),
@@ -2639,7 +2639,7 @@ impl MessagesStore {
         let transport = &self.inner.transport;
         let here = async {
             let (info, RowCursor { row, guid }) = tokio::try_join!(transport.server_info(), transport.latest_row()).ok()?;
-            let account = info.icloud_account.clone();
+            let account = info.account().cloned();
             self.know_server(info);
             Some(ServerIdentity { account: account?, row, guid: guid? })
         };
@@ -3602,7 +3602,7 @@ impl Inner {
             let unplaced: HashSet<&str> = private.unplaced.iter().map(|(message, _)| message.guid.as_str()).collect();
             let announced = private.announced.order.iter().filter(|guid| !unplaced.contains(guid.as_str())).cloned().collect();
             let kept = snapshot_for_cache(&state, private.outbox.iter().cloned().collect(), private.read_locally.clone());
-            CachedState { icloud_account: private.account.clone(), announced, ..kept }
+            CachedState { server_account: private.account.clone(), announced, ..kept }
         }))
     }
 
@@ -6217,6 +6217,8 @@ mod tests {
             account: Option<String>,
             /// The message at the row the app goes by, `first` unless it is another Mac.
             first: Option<String>,
+            /// The login of its newest iMessage chat.
+            imessage: Option<String>,
             /// What it says about itself that says nothing about who it is.
             host: Option<String>,
             /// What it says to a deletion, instead of that it worked.
@@ -6286,7 +6288,8 @@ mod tests {
                         }
                         let host = shared.lock().host.clone().unwrap_or_else(|| "me@mac.home".into());
                         let account = (account != "nobody").then_some(account);
-                        Response::json(200, json!({ "status": 200, "data": { "computer_id": host, "server_version": host, "detected_icloud": account } }))
+                        let imessage = shared.lock().imessage.clone();
+                        Response::json(200, json!({ "status": 200, "data": { "computer_id": host, "server_version": host, "detected_icloud": account, "detected_imessage": imessage } }))
                     }
                     "/api/v1/message/query" if request.json()["where"][0]["statement"] == "message.ROWID = :row" => {
                         let guid = shared.lock().first.clone().unwrap_or_else(|| "first".into());
@@ -6696,6 +6699,26 @@ mod tests {
             store.send("a", "whose", None);
             turn(&store).await;
             assert_eq!((fixture.sends(), store.pending_sends(), error(&store)), (0, 0, Some(format!("Not sent: {MAC_UNKNOWN}"))));
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_mac_without_an_icloud_account_goes_by_its_imessage_one() {
+            let fixture = Fixture::new([]).await;
+            (fixture.mac.lock().account, fixture.mac.lock().imessage) = (Some("nobody".into()), Some("me".into()));
+            let store = fixture.store().await;
+            store.send("a", "for me", None);
+            turn(&store).await;
+            for (imessage, why) in [(Some("you".into()), MAC_OTHER), (None, MAC_SILENT)] {
+                fixture.mac.lock().imessage = Some("me".into());
+                store.handle(TransportEvent::Server(store.transport().server_info().await.unwrap()));
+                fixture.mac.lock().imessage = imessage;
+                store.send("a", "still for me", None);
+                turn(&store).await;
+                let last = store.state().messages["a"].last().unwrap().error.clone();
+                assert_eq!((store.pending_sends(), last), (0, Some(format!("Not sent: {why}"))));
+            }
+            assert_eq!(fixture.mac.lock().sends, ["for me"]);
             store.stop().await;
         }
 
@@ -8964,6 +8987,11 @@ mod tests {
         store.reconcile().await;
         store.sync_events().await;
         println!("started in {:?}: {} chats, {} contacts, {} threads paged", began.elapsed(), store.state().chats.len(), store.state().contacts.len(), store.state().reach.len());
+
+        // Without this nothing could ever be sent to this Mac.
+        let identity = store.inner.identity(&store.state());
+        assert!(identity.is_some());
+        assert_eq!(store.verify(identity.as_ref()).await, Ok(()));
 
         let guids: Vec<String> = store.state().chats.iter().map(|chat| chat.guid.clone()).collect();
         futures_util::stream::iter(&guids).for_each_concurrent(4, |guid| store.load_older(guid, true)).await;

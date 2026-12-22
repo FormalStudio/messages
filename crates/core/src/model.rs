@@ -361,9 +361,20 @@ pub struct ServerInfo {
     pub helper_connected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icloud_account: Option<String>,
+    /// The login of the newest iMessage chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imessage_account: Option<String>,
 }
 
-/// Whose messages a server sends: an iCloud account on a Mac. Its address is no part of
+impl ServerInfo {
+    /// Some Macs name no iCloud account. The iMessage one says less: another that signs in
+    /// shows only once it has a chat of its own.
+    pub fn account(&self) -> Option<&String> {
+        self.icloud_account.as_ref().or(self.imessage_account.as_ref())
+    }
+}
+
+/// Whose messages a server sends: an Apple Account on a Mac. Its address is no part of
 /// that, since a tunnel can lead to another Mac tomorrow, and neither is the host name it
 /// reports, which follows the network. It names nothing else that stays, so the Mac is told
 /// by a message at a row of its table.

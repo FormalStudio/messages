@@ -51,7 +51,7 @@ pub struct CachedState {
     pub read_at: HashMap<String, Millis>,
     /// The account last talked to.
     #[serde(default)]
-    pub icloud_account: Option<String>,
+    pub server_account: Option<String>,
     /// Messages announced last, which are not all among the rows.
     #[serde(default)]
     pub announced: Vec<String>,
@@ -307,7 +307,7 @@ pub(crate) fn snapshot_for_cache(state: &AppState, outbox: Vec<crate::store::Out
         contacts: state.contacts.clone(),
         outbox,
         read_at,
-        icloud_account: None,
+        server_account: None,
         announced: Vec::new(),
     }
 }
@@ -436,7 +436,7 @@ mod tests {
         let dir = temp_dir("debounce");
         let cache = StateCache::new(&dir);
         let snapshot = |n: i64| -> Snapshot {
-            Box::new(move || CachedState { version: VERSION, synced_at: n, cursor: None, selected_chat: None, chats: vec![], messages: HashMap::new(), contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new(), icloud_account: None, announced: vec![] })
+            Box::new(move || CachedState { version: VERSION, synced_at: n, cursor: None, selected_chat: None, chats: vec![], messages: HashMap::new(), contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new(), server_account: None, announced: vec![] })
         };
         cache.schedule(snapshot(1));
         cache.schedule(snapshot(2));
@@ -506,7 +506,7 @@ mod tests {
                 .collect();
             messages.insert(chat.guid.clone(), rows);
         }
-        let state = CachedState { version: VERSION, synced_at: 0, cursor: None, selected_chat: None, chats, messages, contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new(), icloud_account: None, announced: vec![] };
+        let state = CachedState { version: VERSION, synced_at: 0, cursor: None, selected_chat: None, chats, messages, contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new(), server_account: None, announced: vec![] };
         let bytes = serde_json::to_vec(&state).unwrap();
         let started = std::time::Instant::now();
         let runs = 20;
