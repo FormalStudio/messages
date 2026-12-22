@@ -1768,14 +1768,14 @@ impl MessagesStore {
         let mut complete = false;
         while offset < CHAT_LIMIT {
             let page = self.inner.transport.list_chats(ListChatsOptions { limit: Some(CHAT_PAGE), offset: Some(offset) }).await?;
-            chats.extend(page.items.into_iter().map(|chat| self.inner.named_chat(chat)));
+            chats.extend(page.items);
             complete = !page.has_more;
             // On first load the first page is enough to paint. A refresh keeps the
             // full list on screen until the new one is complete.
             if offset == 0 {
                 self.inner.update(|state, events| {
                     if state.chats.is_empty() && !chats.is_empty() {
-                        let first: Vec<Arc<Chat>> = chats.iter().map(|chat| Arc::new(self.inner.with_prefs(chat))).collect();
+                        let first: Vec<Arc<Chat>> = chats.iter().map(|chat| Arc::new(self.inner.with_prefs(&self.inner.named_chat(chat.clone())))).collect();
                         self.inner.set_chats(state, events, first);
                     }
                 });
@@ -1804,7 +1804,8 @@ impl MessagesStore {
                 if !seen.insert(chat.guid.clone()) {
                     continue;
                 }
-                let fresh = self.inner.with_prefs(chat);
+                // Named now: the address book can have changed while the pages came in.
+                let fresh = self.inner.with_prefs(&self.inner.named_chat(chat.clone()));
                 match current.get(chat.guid.as_str()) {
                     Some(existing) if same_chat(existing, &fresh) => next.push((*existing).clone()),
                     // The socket brought a newer message while the list was on its way.
@@ -3768,6 +3769,9 @@ mod tests {
         cancel_failure: Option<TransportError>,
         /// Holds a delete, a rename or the chat list open, so a test can look at the state in between.
         action_delay_ms: u64,
+        /// Holds every page of the chat list but the first back, once it was made up, and makes pages this small.
+        chat_page_delay_ms: u64,
+        chat_page: usize,
         /// Holds an answer that lists messages back, once it was made up.
         page_delay_ms: u64,
         focus_calls: Vec<String>,
@@ -3780,6 +3784,26 @@ mod tests {
         /// What the address book reads as from the next refresh on.
         next_contacts: Option<Vec<Contact>>,
         contacts_delay_ms: u64,
+    }
+
+    impl Fake {
+        fn chat_page(&self, page: usize) -> TransportResult<(Page<Chat>, u64)> {
+            if let Some(error) = self.list_failure.clone() {
+                return Err(error);
+            }
+            let items = self
+                .chats
+                .iter()
+                .skip(page.saturating_mul(self.chat_page))
+                .take(self.chat_page)
+                .map(|chat| {
+                    let newest = self.messages.iter().filter(|item| item.chat_guid == chat.guid).max_by_key(|item| item.date).cloned();
+                    Chat { last_message: newest.or_else(|| chat.last_message.clone()), ..chat.clone() }
+                })
+                .collect();
+            let has_more = self.chats.len() > (page + 1).saturating_mul(self.chat_page);
+            Ok((Page { items, has_more }, if page > 0 { self.chat_page_delay_ms } else { 0 }))
+        }
     }
 
     /// Every failure the network can produce and every answer the server can give, on demand.
@@ -3808,6 +3832,8 @@ mod tests {
                 rename_failure: None,
                 cancel_failure: None,
                 action_delay_ms: 0,
+                chat_page_delay_ms: 0,
+                chat_page: usize::MAX,
                 page_delay_ms: 0,
                 focus_calls: Vec::new(),
                 focus: FocusStatus::None,
@@ -3888,23 +3914,15 @@ mod tests {
         }
 
         /// Like the real server, every row carries its newest message.
-        async fn list_chats(&self, _options: ListChatsOptions) -> TransportResult<Page<Chat>> {
+        async fn list_chats(&self, options: ListChatsOptions) -> TransportResult<Page<Chat>> {
             self.delay().await;
-            let fake = self.lock();
-            if let Some(error) = fake.list_failure.clone() {
-                return Err(error);
+            let page = (options.offset.unwrap_or(0) / CHAT_PAGE) as usize;
+            let (page, delay) = self.lock().chat_page(page)?;
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
             }
-            let items = fake
-                .chats
-                .iter()
-                .map(|chat| {
-                    let newest = fake.messages.iter().filter(|item| item.chat_guid == chat.guid).max_by_key(|item| item.date).cloned();
-                    Chat { last_message: newest.or_else(|| chat.last_message.clone()), ..chat.clone() }
-                })
-                .collect();
-            Ok(Page { items, has_more: false })
+            Ok(page)
         }
-
         async fn get_chat(&self, chat_guid: &str) -> TransportResult<Chat> {
             self.lock()
                 .chats
@@ -5517,6 +5535,30 @@ mod tests {
                 assert_eq!(state.messages["g"][1].tapbacks[0].sender.as_ref().unwrap().name.as_deref(), Some(name));
                 assert!(events.contains(&StoreEvent::Contacts) && events.contains(&StoreEvent::Thread("g".into())));
             }
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_rename_between_two_pages_of_the_chat_list_stands() {
+            let with = |guid: &str| Chat { participants: vec![handle("+15555550100")], is_group: true, ..chat(guid, 1000) };
+            let transport = FakeTransport::new(vec![with("g"), with("h")]);
+            transport.lock().next_contacts = Some(casey("Casey"));
+            let store = started(&transport, StoreOptions { warm_chats: Some(0), ..options() }).await;
+            settle(&store).await;
+            {
+                let mut fake = transport.lock();
+                (fake.chat_page, fake.chat_page_delay_ms, fake.contacts_delay_ms) = (1, 1000, 500);
+                fake.next_contacts = Some(casey("Casey Jones"));
+                // As the transport labels them with what it knew when it read them.
+                fake.chats.iter_mut().for_each(|chat| chat.participants[0].name = Some("Casey".into()));
+            }
+            store.reconcile().await;
+            settle(&store).await;
+            let state = store.state();
+            for chat in &state.chats {
+                assert_eq!(chat.participants[0].name.as_deref(), Some("Casey Jones"), "{}", chat.guid);
+            }
+            drop(state);
             store.stop().await;
         }
 
