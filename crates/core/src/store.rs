@@ -1976,18 +1976,21 @@ impl MessagesStore {
                     continue;
                 }
             };
-            // Placing the chat announces what waited for it, and that can have been read since.
-            let queued = self.inner.waiting_for(&message.chat_guid);
-            for guids in queued.chunks(PENDING_BATCH) {
-                match self.inner.transport.messages_by_guid(guids).await {
-                    Ok(found) => self.inner.drop_read(found.iter()),
-                    Err(error) => tracing::debug!("{}: {error}", message.chat_guid),
-                }
-            }
+            self.drop_read_while_waiting(&message.chat_guid).await;
             self.inner.drop_read(page.iter().map(|stored| &stored.message));
             // What the socket brought in the meantime knows more.
             if unknown(&message.chat_guid) {
                 self.upsert_chat(chat);
+            }
+        }
+    }
+
+    /// Placing a chat announces what waited for it, and that can have been read since.
+    async fn drop_read_while_waiting(&self, chat_guid: &str) {
+        for guids in self.inner.waiting_for(chat_guid).chunks(PENDING_BATCH) {
+            match self.inner.transport.messages_by_guid(guids).await {
+                Ok(found) => self.inner.drop_read(found.iter()),
+                Err(error) => tracing::debug!("{chat_guid}: {error}"),
             }
         }
     }
@@ -2179,6 +2182,9 @@ impl MessagesStore {
         let mut complete = false;
         while offset < CHAT_LIMIT {
             let page = self.inner.transport.list_chats(ListChatsOptions { limit: Some(CHAT_PAGE), offset: Some(offset) }).await?;
+            for chat in &page.items {
+                self.drop_read_while_waiting(&chat.guid).await;
+            }
             chats.extend(page.items);
             complete = !page.has_more;
             // On first load the first page is enough to paint. A refresh keeps the
@@ -8209,6 +8215,26 @@ mod tests {
             settle(&store).await;
             assert!(unread(&store, "b"));
             assert_eq!(announced(&mut events), ["found by the pass"]);
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn the_pass_asks_what_was_read_before_it_places_a_chat_that_was_waited_for() {
+            let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
+            let store = started(&transport, StoreOptions { warm_chats: Some(0), ..options() }).await;
+            let mut events = store.events();
+            let late = now_ms() - 60_000;
+            transport.lock().messages.extend([message("new", "read on the phone", late, false), message("new", "unread", late + 1, false)]);
+            store.look_for_rows().await;
+            assert_eq!(announced(&mut events), [""; 0]);
+            {
+                let mut fake = transport.lock();
+                fake.chats.push(chat("new", 0));
+                fake.messages.iter_mut().find(|item| item.text == "read on the phone").unwrap().date_read = Some(late + 5_000);
+            }
+            store.reconcile().await;
+            settle(&store).await;
+            assert_eq!(announced(&mut events), ["unread"]);
             store.stop().await;
         }
 
