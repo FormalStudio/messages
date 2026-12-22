@@ -11,9 +11,9 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Hex SHA-1 of a string, for names derived from guids.
-pub(crate) fn sha1_hex(text: &str) -> String {
-    hex(&Sha1::digest(text.as_bytes()))
+/// Hex SHA-1, for names derived from a guid or from content.
+pub(crate) fn sha1_hex(content: impl AsRef<[u8]>) -> String {
+    hex(&Sha1::digest(content.as_ref()))
 }
 
 /// Streamed hex SHA-1, so a sixty megabyte video never sits in memory.

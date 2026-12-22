@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -234,8 +234,8 @@ struct Inner {
     /// `any;` chat guids on macOS 26 carry no service, and a message I sent has no
     /// handle to read one from, so every mapped chat records its service here.
     chat_services: RwLock<HashMap<String, Service>>,
-    /// Groups whose icon answered 404 this session, so a chat with no photo is not asked again every pass.
-    icon_misses: Mutex<HashSet<String>>,
+    /// Group photos looked up this session, None for a group without one, so no chat is asked again every pass.
+    icons: Mutex<HashMap<String, Option<String>>>,
     icon_slots: Semaphore,
     avatars_ready: tokio::sync::OnceCell<()>,
     ffmpeg: tokio::sync::OnceCell<bool>,
@@ -265,7 +265,7 @@ impl BlueBubblesTransport {
                 listeners: Mutex::new(Vec::new()),
                 downloads: Mutex::new(HashMap::new()),
                 chat_services: RwLock::new(HashMap::new()),
-                icon_misses: Mutex::new(HashSet::new()),
+                icons: Mutex::new(HashMap::new()),
                 icon_slots: Semaphore::new(ICON_SLOTS),
                 avatars_ready: tokio::sync::OnceCell::new(),
                 ffmpeg: tokio::sync::OnceCell::new(),
@@ -562,29 +562,44 @@ impl Inner {
         tokio::fs::try_exists(path).await.unwrap_or(false)
     }
 
+    /// Every cut of a group's photo on disk. The name carries the content, since
+    /// the window keeps a decoded picture for as long as its path stays the same.
+    async fn icon_files(&self, chat_guid: &str) -> Vec<PathBuf> {
+        let stem = format!("chat-{}", sha1_hex(chat_guid));
+        let mut files = Vec::new();
+        if let Ok(mut entries) = tokio::fs::read_dir(self.avatars_dir()).await {
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                if entry.file_name().to_string_lossy().starts_with(&stem) {
+                    files.push(entry.path());
+                }
+            }
+        }
+        files
+    }
+
+    /// The group has another photo now, or none.
+    async fn forget_chat_icon(&self, chat_guid: &str) {
+        for file in self.icon_files(chat_guid).await {
+            let _ = tokio::fs::remove_file(file).await;
+        }
+        self.icons.lock().remove(chat_guid);
+    }
+
     /// `GET /chat/:guid/icon` 404s for a group with no photo, and a slow icon must never hold up the chat list.
     async fn fetch_chat_icon(&self, chat_guid: &str) -> Option<String> {
-        if self.icon_misses.lock().contains(chat_guid) {
-            return None;
+        let known = || self.icons.lock().get(chat_guid).cloned();
+        if let Some(known) = known() {
+            return known;
         }
-        let hash = sha1_hex(chat_guid);
-        let path = self.avatars_dir().join(format!("chat-{hash}.jpg"));
-        let square = self.avatars_dir().join(format!("chat-{hash}.png"));
-        let cached = || async {
-            if Self::exists(&square).await {
-                Some(path_string(&square))
-            } else if Self::exists(&path).await {
-                Some(path_string(&path))
-            } else {
-                None
-            }
-        };
-        if let Some(found) = cached().await {
-            return Some(found);
+        let files = self.icon_files(chat_guid).await;
+        if let Some(found) = files.iter().find(|file| file.extension().is_some_and(|extension| extension == "png")).or(files.first()) {
+            let found = Some(path_string(found));
+            self.icons.lock().insert(chat_guid.to_owned(), found.clone());
+            return found;
         }
         let _slot = self.icon_slots.acquire().await.ok()?;
-        if let Some(found) = cached().await {
-            return Some(found);
+        if let Some(known) = known() {
+            return known;
         }
         let url = self.url(&format!("/chat/{}/icon", enc(chat_guid)), &[]);
         let fetched = tokio::time::timeout(ICON_TIMEOUT, async {
@@ -598,13 +613,17 @@ impl Inner {
         .flatten();
         let (status, bytes) = fetched?;
         if status == reqwest::StatusCode::NOT_FOUND {
-            self.icon_misses.lock().insert(chat_guid.to_owned());
+            self.icons.lock().insert(chat_guid.to_owned(), None);
             return None;
         }
         let bytes = bytes?.to_vec();
         self.ensure_avatars_dir().await.ok()?;
+        let name = format!("chat-{}-{}", sha1_hex(chat_guid), &sha1_hex(&bytes)[..12]);
+        let path = self.avatars_dir().join(format!("{name}.jpg"));
         tokio::fs::write(&path, &bytes).await.ok()?;
-        Some(self.write_square(bytes, &square, &path).await)
+        let icon = self.write_square(bytes, &self.avatars_dir().join(format!("{name}.png")), &path).await;
+        self.icons.lock().insert(chat_guid.to_owned(), Some(icon.clone()));
+        Some(icon)
     }
 
     async fn has_ffmpeg(&self) -> bool {
@@ -724,6 +743,9 @@ impl Inner {
             };
             let message = self.map_message(&raw, None).await;
             let chat_guid = message.chat_guid.clone();
+            if changes_icon(&raw) {
+                self.forget_chat_icon(&chat_guid).await;
+            }
             self.emit(TransportEvent::Message(message));
             if GROUP_EVENTS.contains(&name) {
                 let inner = self.clone();
@@ -820,6 +842,11 @@ impl WhereClause {
     fn to_json(&self) -> Value {
         json!({ "statement": self.statement, "args": self.args.clone().unwrap_or_else(|| json!({})) })
     }
+}
+
+/// A group photo set or removed.
+fn changes_icon(raw: &RawMessage) -> bool {
+    raw.item_type == 3 && matches!(raw.group_action_type, 1 | 2)
 }
 
 /// chat.db counts nanoseconds from 2001.
@@ -1019,6 +1046,9 @@ impl Transport for BlueBubblesTransport {
         let (mut raw, _) = self.inner.query_messages(range, &FULL_MESSAGE, "ASC", limit, 0).await?;
         raw.sort_by_key(|raw| raw.original_rowid);
         let messages = self.inner.map_messages(&raw, None).await;
+        for (_, message) in raw.iter().zip(&messages).filter(|(raw, _)| changes_icon(raw)) {
+            self.inner.forget_chat_icon(&message.chat_guid).await;
+        }
         Ok(raw.iter().zip(messages).map(|(raw, message)| StoredMessage { row: raw.original_rowid, message }).collect())
     }
 
@@ -1228,7 +1258,9 @@ impl Transport for BlueBubblesTransport {
 
     async fn set_group_icon(&self, chat_guid: &str, path: &Path) -> TransportResult<()> {
         let form = reqwest::multipart::Form::new().part("icon", file_part(path, file_name(path)).await?);
-        self.inner.request_within::<IgnoredAny>(reqwest::Method::POST, &format!("/chat/{}/icon", enc(chat_guid)), &[], Body::Form(form), TRANSFER_TIMEOUT).await.map(|_| ())
+        self.inner.request_within::<IgnoredAny>(reqwest::Method::POST, &format!("/chat/{}/icon", enc(chat_guid)), &[], Body::Form(form), TRANSFER_TIMEOUT).await?;
+        self.inner.forget_chat_icon(chat_guid).await;
+        Ok(())
     }
 
     /// The helper answers "unknown" for a Focus the person does not share, the same as none from here.
@@ -1374,6 +1406,34 @@ mod tests {
 
     fn transport_at(url: &str, dir: &Path) -> BlueBubblesTransport {
         BlueBubblesTransport::new(BlueBubblesOptions { url: url.into(), password: "p".into(), attachments_dir: dir.join("attachments") }, reqwest::Client::new())
+    }
+
+    #[tokio::test]
+    async fn a_new_group_photo_replaces_the_one_on_disk() {
+        let photo = Arc::new(Mutex::new((200, b"first".to_vec())));
+        let current = photo.clone();
+        let server = serve(move |_| {
+            let (status, bytes) = current.lock().clone();
+            Response::bytes(status, &bytes)
+        })
+        .await;
+        let dir = crate::dedupe::tests::TestDir::new("group-icon");
+        let transport = transport_at(&server.url, &dir.join("cache"));
+        let inner = &transport.inner;
+        let first = inner.fetch_chat_icon("group").await.unwrap();
+        assert_eq!(std::fs::read(&first).unwrap(), b"first");
+        assert_eq!(transport_at(&server.url, &dir.join("cache")).inner.fetch_chat_icon("group").await, Some(first.clone()));
+        assert_eq!(server.requests.lock().len(), 1);
+
+        photo.lock().1 = b"second".to_vec();
+        inner.handle_event("group-icon-changed", vec![json!({ "guid": "g", "dateCreated": 1, "itemType": 3, "groupActionType": 1, "chats": [{ "guid": "group" }] })]).await;
+        let second = inner.fetch_chat_icon("group").await.unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&second).unwrap(), b"second");
+
+        photo.lock().0 = 404;
+        inner.forget_chat_icon("group").await;
+        assert_eq!(inner.fetch_chat_icon("group").await, None);
     }
 
     #[tokio::test]
