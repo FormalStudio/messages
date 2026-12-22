@@ -6191,7 +6191,7 @@ mod tests {
     mod outbox {
         use super::*;
         use crate::bluebubbles::{BlueBubblesOptions, BlueBubblesTransport};
-        use crate::testing::{Request, Response, Server, serve};
+        use crate::testing::{Request, Response, Server, serve_kept_alive};
         use serde_json::{Value, json};
 
         enum Fate {
@@ -6223,6 +6223,8 @@ mod tests {
             host: Option<String>,
             /// What it says to a deletion, instead of that it worked.
             deletion: Option<fn() -> Response>,
+            /// From this connection on the address leads to somebody else's Mac. The ones before stay open.
+            moved: Option<usize>,
         }
 
         impl Mac {
@@ -6279,10 +6281,11 @@ mod tests {
                 tokio::task::spawn_blocking(move || held.recv());
                 let mac = Arc::new(Mutex::new(Mac { next: fates.into_iter().collect(), ..Mac::default() }));
                 let shared = mac.clone();
-                let server = serve(move |request| match request.path() {
+                let server = serve_kept_alive(move |request| match request.path() {
                     "/api/v1/message/text" | "/api/v1/message/attachment" => shared.lock().send(request),
                     "/api/v1/server/info" => {
-                        let account = shared.lock().account.clone().unwrap_or_else(|| "me".into());
+                        let moved = shared.lock().moved.is_some_and(|moved| request.connection >= moved);
+                        let account = if moved { Some("you".to_owned()) } else { shared.lock().account.clone() }.unwrap_or_else(|| "me".into());
                         if let Some(file) = shared.lock().cuts.take() {
                             std::fs::write(file, b"cut").unwrap();
                         }
@@ -6687,6 +6690,30 @@ mod tests {
                 turn(&store).await;
                 assert_eq!(fixture.mac.lock().sends, ["for me"]);
                 assert_eq!((store.pending_sends(), error(&store)), (0, Some(format!("Not sent: {why}"))));
+                store.stop().await;
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn an_address_that_leads_elsewhere_is_noticed_while_older_connections_stay_open() {
+            for deletes in [false, true] {
+                let fixture = Fixture::new([]).await;
+                let store = fixture.store_with_chat().await;
+                // Two reads can be under way at once, and each leaves a connection to use again.
+                let filters = SearchFilters::default();
+                let _ = tokio::join!(store.reconcile(), store.transport().search_messages("", &filters));
+                let opened = fixture.server.requests.lock().iter().map(|request| request.connection).max().unwrap() + 1;
+                fixture.mac.lock().moved = Some(opened);
+                let error = if deletes {
+                    store.delete_chat("a").await;
+                    store.state().error.clone()
+                } else {
+                    store.send("a", "for me", None);
+                    until("the verdict", || store.pending_sends() == 0).await;
+                    error(&store)
+                };
+                assert_eq!((fixture.sends(), fixture.deletions()), (0, 0), "deletes: {deletes}");
+                assert!(error.is_some_and(|error| error.ends_with(MAC_OTHER)));
                 store.stop().await;
             }
         }

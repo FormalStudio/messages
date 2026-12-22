@@ -13,6 +13,8 @@ pub struct Request {
     pub target: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// Which connection it came over, counted from 0.
+    pub connection: usize,
 }
 
 impl Request {
@@ -80,41 +82,56 @@ pub struct Server {
 
 /// Answers every request with `answer`, one connection per request, and records what was sent.
 pub async fn serve(answer: impl Fn(&Request) -> Response + Send + Sync + 'static) -> Server {
+    listen(false, answer).await
+}
+
+/// As `serve`, with every connection left open for the next request, as the real server does.
+pub async fn serve_kept_alive(answer: impl Fn(&Request) -> Response + Send + Sync + 'static) -> Server {
+    listen(true, answer).await
+}
+
+async fn listen(keep_alive: bool, answer: impl Fn(&Request) -> Response + Send + Sync + 'static) -> Server {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let requests: Arc<Mutex<Vec<Request>>> = Arc::default();
     let log = requests.clone();
     let answer = Arc::new(answer);
     tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
+        for connection in 0.. {
+            let Ok((mut socket, _)) = listener.accept().await else { return };
             let (log, answer) = (log.clone(), answer.clone());
             tokio::spawn(async move {
-                let Some(request) = read_request(&mut socket).await else { return };
-                let response = answer(&request);
-                log.lock().push(request);
-                if response.silent {
-                    std::future::pending::<()>().await;
+                while let Some(request) = read_request(&mut socket, connection).await {
+                    let response = answer(&request);
+                    log.lock().push(request);
+                    if response.silent {
+                        std::future::pending::<()>().await;
+                    }
+                    if response.status == 0 {
+                        return;
+                    }
+                    let head = format!(
+                        "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}{}\r\n",
+                        response.status,
+                        response.content_type,
+                        response.body.len() + response.missing,
+                        response.location.map(|to| format!("Location: {to}\r\n")).unwrap_or_default(),
+                        if keep_alive { "" } else { "Connection: close\r\n" }
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&response.body).await;
+                    if !keep_alive || response.missing > 0 {
+                        let _ = socket.shutdown().await;
+                        return;
+                    }
                 }
-                if response.status == 0 {
-                    return;
-                }
-                let head = format!(
-                    "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
-                    response.status,
-                    response.content_type,
-                    response.body.len() + response.missing,
-                    response.location.map(|to| format!("Location: {to}\r\n")).unwrap_or_default()
-                );
-                let _ = socket.write_all(head.as_bytes()).await;
-                let _ = socket.write_all(&response.body).await;
-                let _ = socket.shutdown().await;
             });
         }
     });
     Server { url, requests }
 }
 
-async fn read_request(socket: &mut TcpStream) -> Option<Request> {
+async fn read_request(socket: &mut TcpStream, connection: usize) -> Option<Request> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 8192];
     let header_end = loop {
@@ -138,7 +155,7 @@ async fn read_request(socket: &mut TcpStream) -> Option<Request> {
             read => buffer.extend_from_slice(&chunk[..read]),
         }
     }
-    Some(Request { method, target, headers, body: buffer[header_end..].to_vec() })
+    Some(Request { method, target, headers, body: buffer[header_end..].to_vec(), connection })
 }
 
 /// Stands in front of the real server at `upstream`, plain http, and lets through only what
@@ -153,7 +170,7 @@ pub async fn read_only(upstream: &str) -> Server {
         while let Ok((mut socket, _)) = listener.accept().await {
             let (log, host) = (log.clone(), host.clone());
             tokio::spawn(async move {
-                let Some(request) = read_request(&mut socket).await else { return };
+                let Some(request) = read_request(&mut socket, 0).await else { return };
                 let reads = request.reads();
                 log.lock().push(request.clone());
                 if !reads {

@@ -84,8 +84,9 @@ fn avatars_beside(attachments: &Path) -> PathBuf {
 
 /// One connection per request, used for nothing else and never made again: only then does a
 /// connection that failed mean that nothing was sent. A redirect would be a second one,
-/// after a server that has the whole message.
-fn sending_client() -> reqwest::Client {
+/// after a server that has the whole message. What asks who the server is goes this way
+/// too: a connection that was open already can lead to where the address no longer does.
+fn single_use_client() -> reqwest::Client {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
@@ -93,6 +94,10 @@ fn sending_client() -> reqwest::Client {
         .connect_timeout(SEND_CONNECT_TIMEOUT)
         .build()
         .expect("a TLS backend")
+}
+
+fn no_data() -> TransportError {
+    TransportError::Server { status: 200, message: "The server sent no data".into() }
 }
 
 fn network(err: reqwest::Error) -> TransportError {
@@ -268,7 +273,7 @@ struct Inner {
     password: String,
     attachments_dir: PathBuf,
     http: reqwest::Client,
-    sending: reqwest::Client,
+    single_use: reqwest::Client,
     connection: Mutex<Option<Connection>>,
     contacts: RwLock<Arc<ContactIndex>>,
     contacts_seeded: AtomicBool,
@@ -317,7 +322,7 @@ impl BlueBubblesTransport {
                 password: options.password,
                 attachments_dir: options.attachments_dir,
                 http,
-                sending: sending_client(),
+                single_use: single_use_client(),
                 connection: Mutex::new(None),
                 contacts: RwLock::new(Arc::new(ContactIndex::default())),
                 contacts_seeded: AtomicBool::new(false),
@@ -364,11 +369,12 @@ impl Inner {
     }
 
     async fn request_within<T: DeserializeOwned>(&self, method: reqwest::Method, path: &str, query: &[(&str, String)], body: Body, timeout: Duration) -> TransportResult<Option<T>> {
-        self.envelope(method, path, query, body, timeout).await.map(|envelope| envelope.data)
+        self.envelope(&self.http, method, path, query, body, timeout).await.map(|envelope| envelope.data)
     }
 
-    async fn envelope<T: DeserializeOwned>(&self, method: reqwest::Method, path: &str, query: &[(&str, String)], body: Body, timeout: Duration) -> TransportResult<Envelope<T>> {
-        let mut builder = self.http.request(method, self.url(path, query));
+    #[allow(clippy::too_many_arguments)]
+    async fn envelope<T: DeserializeOwned>(&self, client: &reqwest::Client, method: reqwest::Method, path: &str, query: &[(&str, String)], body: Body, timeout: Duration) -> TransportResult<Envelope<T>> {
+        let mut builder = client.request(method, self.url(path, query));
         builder = match body {
             Body::None => builder.timeout(timeout),
             Body::Json(json) => builder.timeout(timeout).json(&json),
@@ -381,7 +387,12 @@ impl Inner {
     }
 
     async fn data<T: DeserializeOwned>(&self, method: reqwest::Method, path: &str, query: &[(&str, String)], body: Body) -> TransportResult<T> {
-        self.request(method, path, query, body).await?.ok_or_else(|| TransportError::Server { status: 200, message: "The server sent no data".into() })
+        self.request(method, path, query, body).await?.ok_or_else(no_data)
+    }
+
+    /// A read on a connection of its own.
+    async fn fresh<T: DeserializeOwned>(&self, path: &str) -> TransportResult<T> {
+        self.envelope(&self.single_use, reqwest::Method::GET, path, &[], Body::None, REQUEST_TIMEOUT).await?.data.ok_or_else(no_data)
     }
 
     /// A POST that makes the Mac send something, now or later.
@@ -391,7 +402,7 @@ impl Inner {
 
     /// A request that cannot be taken back: it goes out once, and an error says whether it may have arrived.
     async fn once<T: DeserializeOwned>(&self, method: reqwest::Method, path: &str, body: Body, timeout: Duration) -> TransportResult<Option<T>> {
-        let request = self.sending.request(method, self.url(path, &[])).timeout(timeout);
+        let request = self.single_use.request(method, self.url(path, &[])).timeout(timeout);
         let request = match body {
             Body::None => request,
             Body::Json(json) => request.json(&json),
@@ -413,15 +424,19 @@ impl Inner {
 
     /// One `POST /message/query`, and how many messages match it beyond its limit.
     async fn query_messages(&self, clause: WhereClause, with: &[&str], sort: &str, limit: u32, offset: u32) -> TransportResult<(Vec<RawMessage>, u64)> {
+        self.query_messages_on(&self.http, clause, with, sort, limit, offset).await
+    }
+
+    async fn query_messages_on(&self, client: &reqwest::Client, clause: WhereClause, with: &[&str], sort: &str, limit: u32, offset: u32) -> TransportResult<(Vec<RawMessage>, u64)> {
         let body = json!({ "with": with, "where": [clause.to_json()], "sort": sort, "limit": limit, "offset": offset });
-        let envelope: Envelope<Vec<RawMessage>> = self.envelope(reqwest::Method::POST, "/message/query", &[], Body::Json(body), REQUEST_TIMEOUT).await?;
+        let envelope: Envelope<Vec<RawMessage>> = self.envelope(client, reqwest::Method::POST, "/message/query", &[], Body::Json(body), REQUEST_TIMEOUT).await?;
         let rows = envelope.data.unwrap_or_default();
         let total = envelope.metadata.as_ref().and_then(|metadata| metadata.get("total")).and_then(Value::as_u64);
         Ok((rows, total.ok_or_else(|| TransportError::Server { status: 200, message: "The server did not count the messages".into() })?))
     }
 
     async fn guid_at(&self, row: i64) -> TransportResult<Option<String>> {
-        let (rows, _) = self.query_messages(WhereClause::new("message.ROWID = :row", Some(json!({ "row": row }))), &[], "ASC", 1, 0).await?;
+        let (rows, _) = self.query_messages_on(&self.single_use, WhereClause::new("message.ROWID = :row", Some(json!({ "row": row }))), &[], "ASC", 1, 0).await?;
         Ok(rows.into_iter().next().map(|raw| raw.guid))
     }
 
@@ -430,7 +445,7 @@ impl Inner {
     }
 
     async fn fetch_server_info(&self) -> TransportResult<ServerInfo> {
-        let raw: RawServerInfo = self.data(reqwest::Method::GET, "/server/info", &[], Body::None).await?;
+        let raw: RawServerInfo = self.fresh("/server/info").await?;
         Ok(to_server_info(&raw))
     }
 
@@ -1167,11 +1182,11 @@ impl Transport for BlueBubblesTransport {
     async fn latest_row(&self) -> TransportResult<RowCursor> {
         self.inner.doubt_icons().await;
         *self.inner.people.write() = People::default();
-        let totals: Value = self.inner.data(reqwest::Method::GET, "/server/statistics/totals", &[], Body::None).await?;
+        let totals: Value = self.inner.fresh("/server/statistics/totals").await?;
         let mut cursor = RowCursor { row: totals.get("messages").and_then(Value::as_i64).unwrap_or(0), guid: None };
         loop {
             let beyond = WhereClause::new("message.ROWID > :row", Some(json!({ "row": cursor.row })));
-            let (rows, _) = self.inner.query_messages(beyond, &[], "DESC", PAGE_LIMIT, 0).await?;
+            let (rows, _) = self.inner.query_messages_on(&self.inner.single_use, beyond, &[], "DESC", PAGE_LIMIT, 0).await?;
             let Some(top) = rows.into_iter().max_by_key(|raw| raw.original_rowid) else { break };
             if top.original_rowid <= cursor.row {
                 break;

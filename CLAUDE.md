@@ -144,7 +144,8 @@ list from the server decides. What is written in it meanwhile waits for the answ
 
 `Unsent` is the one error that proves nothing left, so it is only what a request on a
 connection of its own says when that connection was not made: sends and deletions have a
-client that follows no redirect, reuses no connection and repeats nothing (`sending_client`).
+client that follows no redirect, reuses no connection and repeats nothing (`single_use_client`).
+The reads that say who the server is use it too.
 Nothing in a thread tells mine from another device's, so there is no lookup after a lost
 answer. An attachment is read into memory, and a large GIF shrunk, on a task beside the
 queue (`prepare`, `Transport::prepare_attachment`): the queue itself reads no file of the
