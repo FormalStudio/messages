@@ -49,7 +49,7 @@ pub struct CachedState {
     pub read_at: HashMap<String, Millis>,
 }
 
-type Snapshot = Box<dyn FnOnce() -> CachedState + Send>;
+pub type Snapshot = Box<dyn FnOnce() -> CachedState + Send>;
 
 struct Shared {
     file: PathBuf,
@@ -117,7 +117,7 @@ impl StateCache {
 
     /// Schedules a write. `snapshot` runs when the timer fires, not now.
     /// Must be called inside the runtime's context (`Handle::enter`).
-    pub fn schedule(&self, snapshot: Box<dyn FnOnce() -> CachedState + Send>) {
+    pub fn schedule(&self, snapshot: Snapshot) {
         *self.shared.pending.lock() = Some(snapshot);
         let mut timer = self.shared.timer.lock();
         if timer.is_some() {
@@ -130,6 +130,13 @@ impl StateCache {
             flush(&shared).await;
         });
         *timer = Some(task.abort_handle());
+    }
+
+    /// Writes `snapshot` through to the disk and says whether that worked. Taken
+    /// once it is its turn, so nothing written before it is newer.
+    pub async fn save(&self, snapshot: Snapshot) -> std::io::Result<()> {
+        let _writing = self.shared.writing.lock().await;
+        write_out(&self.shared, snapshot, true).await
     }
 
     /// Writes anything pending and waits for an in-flight write, so `stop` leaves the file complete.
@@ -145,18 +152,20 @@ async fn flush(shared: &Arc<Shared>) {
     let snapshot = shared.pending.lock().take();
     let _writing = shared.writing.lock().await;
     let Some(snapshot) = snapshot else { return };
-    let state = snapshot();
-    let file = shared.file.clone();
-    let temp = shared.temp.clone();
-    let result = tokio::task::spawn_blocking(move || write(&file, &temp, &state)).await;
-    match result {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::warn!("cache: {error}"),
-        Err(error) => tracing::warn!("cache: {error}"),
+    if let Err(error) = write_out(shared, snapshot, false).await {
+        tracing::warn!("cache: {error}");
     }
 }
 
-fn write(file: &Path, temp: &Path, state: &CachedState) -> std::io::Result<()> {
+async fn write_out(shared: &Shared, snapshot: Snapshot, sync: bool) -> std::io::Result<()> {
+    let state = snapshot();
+    let file = shared.file.clone();
+    let temp = shared.temp.clone();
+    tokio::task::spawn_blocking(move || write(&file, &temp, &state, sync)).await.map_err(std::io::Error::other)?
+}
+
+/// `sync` waits for the disk itself, file and rename both.
+fn write(file: &Path, temp: &Path, state: &CachedState, sync: bool) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(dir) = file.parent() {
         let mut builder = std::fs::DirBuilder::new();
@@ -172,8 +181,16 @@ fn write(file: &Path, temp: &Path, state: &CachedState) -> std::io::Result<()> {
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut out = options.open(temp)?;
     out.write_all(&bytes)?;
+    if sync {
+        out.sync_all()?;
+    }
     drop(out);
-    std::fs::rename(temp, file)
+    std::fs::rename(temp, file)?;
+    #[cfg(unix)]
+    if let Some(dir) = file.parent().filter(|_| sync) {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// Keeps the last 100 settled messages per paged chat (rows of any other came off
@@ -184,7 +201,7 @@ pub fn snapshot_for_cache(state: &AppState, outbox: Vec<crate::store::OutboxItem
     for (guid, list) in state.messages.iter().filter(|(guid, _)| state.has_older.contains_key(*guid)) {
         let settled: Vec<Arc<Message>> = list
             .iter()
-            .filter(|message| message.temp_guid.as_deref() != Some(message.guid.as_str()))
+            .filter(|message| !message.local())
             .cloned()
             .collect();
         if settled.is_empty() {

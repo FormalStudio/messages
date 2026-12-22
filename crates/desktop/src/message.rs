@@ -433,6 +433,9 @@ pub fn message_menu(menu: ContextMenu, data: &MessageRowData, props: &RowProps) 
                 .entry(MenuItem::action("Undo Send", Unsend(at(data))).destructive().enabled(age <= UNSEND_WINDOW_MS));
         }
     }
+    if failed {
+        menu = menu.separator().item_destructive("Delete", Discard(at(data)));
+    }
     menu
 }
 

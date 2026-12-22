@@ -23,6 +23,7 @@ pub const SEND_ATTACHMENT_TIMEOUT: Duration = Duration::from_secs(21 * 60);
 
 /// `Server` is a definite answer (a 4xx or 5xx envelope) and is never retried.
 /// `Queued` is the answer to a repeat of a send the server is still working on.
+/// `Unsent` is a request that never left: nothing took the connection, or there was nothing to send.
 /// `Network` is anything else a request throws, a dropped socket or a timeout: it says
 /// nothing about whether the request got through.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -31,6 +32,8 @@ pub enum TransportError {
     Server { status: u16, message: String },
     #[error("{0}")]
     Queued(String),
+    #[error("{0}")]
+    Unsent(String),
     #[error("{0}")]
     Network(String),
 }
@@ -74,6 +77,14 @@ pub struct RowCursor {
     /// The message at `row`, which tells the same table from one built anew.
     #[serde(default)]
     pub guid: Option<String>,
+}
+
+/// From where on to look for messages I sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SentSince {
+    Row(RowCursor),
+    /// By the Mac's clock, for when no row is known.
+    Date(Millis),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -185,6 +196,10 @@ pub trait Transport: Send + Sync + 'static {
     async fn rows_since(&self, cursor: &RowCursor) -> TransportResult<Option<u64>>;
     /// The messages in the rows after `after`, up to and including `through`, in row order.
     async fn load_rows(&self, after: i64, through: i64) -> TransportResult<Vec<StoredMessage>>;
+    /// What I sent since then, in any chat and from any of my devices, or None when
+    /// the table `since` names a row of is gone. All of it or an error: whoever asks
+    /// takes what is not in it for never sent.
+    async fn sent_since(&self, since: &SentSince) -> TransportResult<Option<Vec<Message>>>;
     /// Messages read, delivered, edited or unsent since `since`.
     async fn changed_messages(&self, since: Millis, limit: u32, offset: u32) -> TransportResult<Page<Message>>;
     /// Newest first.

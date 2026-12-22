@@ -66,17 +66,25 @@ merged thread, unread and typing state. Message actions use the message's own
 
 Sends go through an outbox in the store: one at a time and in order within a
 chat, queued while the connection is down and flushed on reconnect. The queue travels in
-the state cache with everything else, so a relaunch while offline puts the
-waiting rows back and sends them once the connection is up. A send the server
-refused (`TransportError::Server`) fails at once. One whose answer was lost may
-have gone out, so it is never simply sent again: the attempt is written to the
-cache before the POST, and a retry first reads the thread back to the time of
-that attempt (`find_sent`). Only a lookup that succeeded and found nothing
-allows another POST; a failed one keeps the send waiting. "Already queued"
-(`TransportError::Queued`) means the server is still at it, so the outbox polls
-until the server's own deadline without counting that as a failure. A message
-stands in for a send only when it was tried around then, with the same text and
-reply target, and nothing else fits. The connection itself is retried with backoff until it comes up.
+the state cache with everything else, so a relaunch puts the waiting rows back
+and goes on with them once the connection is up. Each send is in one `SendState`:
+`Queued` (never left), `Attempted` (the server may have it), and at the end
+`Unconfirmed` or `Failed`, which keep their row until the user resends or deletes
+it. A confirmed send leaves the outbox, and only the server confirms one: in the
+answer to the POST or with our temp guid on a message from the socket. A message
+that says the same can be another device's, so it gets a row of its own and
+settles nothing.
+The attempt is on disk before the POST; when that write fails nothing is sent.
+It holds a deadline (when the server itself gives up on the last POST) and a
+baseline (the last row of the message table before the first one, so clocks do
+not matter). While it is open, `certainly_absent` reads everything I sent behind
+the baseline: only a complete answer with nothing that `could_be` the send allows
+another POST. A lookup that failed, a row that could be it, and "already queued"
+(`TransportError::Queued`) all wait, and at the deadline the send becomes
+`Unconfirmed`, never a second message. `TransportError::Unsent` is the one error
+that proves a request never left. An outbox entry without a state is from an
+older build and counts as attempted. The connection itself is retried with
+backoff until it comes up.
 The reconcile sweep asks for ten messages at a time and keeps paging, so a
 long absence catches up progressively instead of in one request that hangs.
 It re-reads the open thread before the sweep, so what is on screen never waits

@@ -301,6 +301,13 @@ pub struct Message {
     pub url_preview: Option<UrlPreview>,
 }
 
+impl Message {
+    /// Whether this is a send of mine the server has not confirmed: its row goes by our own guid.
+    pub fn local(&self) -> bool {
+        self.temp_guid.as_ref() == Some(&self.guid)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Chat {

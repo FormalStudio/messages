@@ -429,6 +429,11 @@ impl Root {
                 store.retry(&this.primary_of(&at.chat), &at.message);
             }
         }))
+        .on_action(cx.listener(|this, Discard(at): &Discard, _, _| {
+            if let Some(store) = this.store() {
+                store.discard(&this.primary_of(&at.chat), &at.message);
+            }
+        }))
         .on_action(cx.listener(|this, NotifyAnyway(at): &NotifyAnyway, _, _| {
             if let Some(store) = this.store().cloned() {
                 let (chat, message) = (this.primary_of(&at.chat), at.message.clone());

@@ -858,6 +858,10 @@ impl Transport for DemoTransport {
         Ok(Vec::new())
     }
 
+    async fn sent_since(&self, _since: &SentSince) -> TransportResult<Option<Vec<Message>>> {
+        Ok(Some(Vec::new()))
+    }
+
     async fn changed_messages(&self, _since: Millis, _limit: u32, _offset: u32) -> TransportResult<Page<Message>> {
         Ok(Page { items: Vec::new(), has_more: false })
     }

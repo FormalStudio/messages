@@ -68,7 +68,7 @@ macro_rules! message_actions {
     )*};
 }
 
-message_actions!(Reply, CopyText, Translate, Edit, Unsend, Retry, NotifyAnyway, OpenThread, JumpTo, OpenTapbacks);
+message_actions!(Reply, CopyText, Translate, Edit, Unsend, Retry, Discard, NotifyAnyway, OpenThread, JumpTo, OpenTapbacks);
 
 actions!(
     messages,
