@@ -3,5 +3,6 @@ dist/
 web-dist/
 tmp/
 screenshots/
+artifacts/
 .claude/
 /target
