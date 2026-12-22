@@ -104,7 +104,18 @@ impl MessagesSettings {
 
 fn read_secret(file: &str) -> Result<String, String> {
     let unreadable = |error: std::io::Error| format!("cannot be read ({error})");
-    let secret = std::fs::read_to_string(file).map_err(unreadable)?;
+    // Asked before it is opened, since opening a pipe waits for whoever writes to it.
+    if !std::fs::metadata(file).map_err(unreadable)?.is_file() {
+        return Err("is not a regular file".to_owned());
+    }
+    let mut opened = std::fs::File::open(file).map_err(unreadable)?;
+    // Whoever can open a file that only its owner may is that owner.
+    #[cfg(unix)]
+    if std::os::unix::fs::PermissionsExt::mode(&opened.metadata().map_err(unreadable)?.permissions()) & 0o077 != 0 {
+        return Err("can be read by others, make it private (chmod 600)".to_owned());
+    }
+    let mut secret = String::new();
+    std::io::Read::read_to_string(&mut opened, &mut secret).map_err(unreadable)?;
     let secret = secret.trim();
     if secret.is_empty() { Err("is empty".to_owned()) } else { Ok(secret.to_owned()) }
 }
@@ -253,6 +264,29 @@ mod tests {
     fn write_secret(file: &std::path::Path, secret: &str) {
         std::fs::remove_file(file).ok();
         std::fs::write(file, secret).expect("write token");
+        set_mode(file, 0o600);
+    }
+
+    fn set_mode(file: &std::path::Path, mode: u32) {
+        #[cfg(unix)]
+        std::fs::set_permissions(file, std::os::unix::fs::PermissionsExt::from_mode(mode)).expect("set the mode");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_is_a_file_only_its_owner_reads() {
+        let file = std::env::temp_dir().join(format!("messages-secret-{}", std::process::id()));
+        let read = || read_secret(&file.to_string_lossy());
+        write_secret(&file, "secret\n");
+        assert_eq!(read(), Ok("secret".to_owned()));
+        for mode in [0o644, 0o640, 0o660] {
+            set_mode(&file, mode);
+            assert!(read().is_err_and(|error| error.contains("read by others")), "{mode:o}");
+        }
+        set_mode(&file, 0o400);
+        assert_eq!(read(), Ok("secret".to_owned()));
+        std::fs::remove_file(&file).ok();
+        assert!(read_secret("/dev/null").is_err_and(|error| error.contains("regular file")));
     }
 
     /// The committed schema and the Nix options generated from it match this struct. Run with

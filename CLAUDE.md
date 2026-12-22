@@ -147,7 +147,9 @@ saved cursor.
 agent (`scripts/install-mac-agent.sh`, label `es.canarycoders.messages.agent`,
 port 1236, token in `~/.config/messages/agent.json` or in the file its `tokenFile`
 names). The client's `agent_token_file` setting reads the same kind of file, so a host
-spec can hand one secret to both. It decrypts the Find My
+spec can hand one secret to both. Either side refuses a file others can read, and a
+named file without a token leaves the agent off (`settings::AgentProblem`): it never
+falls back to the token in `config.json`. It decrypts the Find My
 caches with keys from `~/.config/messages/findmy/` and serves
 `/findmy/friends` and `/findmy/devices`; `/health` says which keys exist and
 whether Find My is running. It also keeps `~/.config/messages/prefs.json`, the

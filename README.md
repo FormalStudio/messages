@@ -176,7 +176,8 @@ snapshots, and pins, mutes and GIF favorites synced across clients.
 
 To run it from a configuration manager, start `apps/mac-agent/src/agent.ts` with bun (it
 has no dependencies to install) and write `agent.json` yourself. `tokenFile` names a file
-that holds the token, so the same secret can go to `agent_token_file` on the clients. Over
+that holds the token, so the same secret can go to `agent_token_file` on the clients. Both
+take it only from a regular file that nobody but its owner can read (mode 600 or 400). Over
 Tailscale in userspace mode the agent only has to listen on loopback:
 
 ```json

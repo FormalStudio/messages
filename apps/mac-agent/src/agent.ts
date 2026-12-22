@@ -4,8 +4,8 @@
  * can reach them from the Linux desktop.
  */
 
-import { randomBytes } from 'node:crypto'
-import { mkdir } from 'node:fs/promises'
+import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { mkdir, open, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { subscribeFindMy } from './findmy/feed'
@@ -32,19 +32,34 @@ interface AgentConfig {
 const configDir = path.join(homedir(), '.config', 'messages')
 const configPath = path.join(configDir, 'agent.json')
 
+async function readTokenFile(tokenFile: string): Promise<string> {
+  // Asked before it is opened, since opening a pipe waits for whoever writes to it.
+  if (!(await stat(tokenFile)).isFile()) throw new Error(`mac-agent: ${tokenFile} is not a regular file`)
+  const file = await open(tokenFile)
+  try {
+    // Whoever can open a file that only its owner may is that owner.
+    if ((await file.stat()).mode & 0o077) throw new Error(`mac-agent: ${tokenFile} can be read by others, make it private (chmod 600)`)
+    const token = (await file.readFile('utf8')).trim()
+    if (!token) throw new Error(`mac-agent: ${tokenFile} is empty`)
+    return token
+  } finally {
+    await file.close()
+  }
+}
+
 export async function loadOrCreateConfig(configPath: string): Promise<AgentConfig> {
   const file = Bun.file(configPath)
   if (await file.exists()) {
     const stored = (await file.json()) as Partial<AgentConfig>
     // Thrown rather than replaced with a fresh token: no client would know that one, and launchd
     // starts the agent again once the file is there.
-    const token = stored.tokenFile ? (await Bun.file(stored.tokenFile).text()).trim() : stored.token
-    if (stored.tokenFile && !token) throw new Error(`mac-agent: ${stored.tokenFile} is empty`)
+    const token = stored.tokenFile ? await readTokenFile(stored.tokenFile) : stored.token
     if (token) return { token, port: stored.port ?? 1236, host: stored.host ?? '0.0.0.0', keepFindMyOpen: stored.keepFindMyOpen ?? true }
   }
   const config: AgentConfig = { token: randomBytes(32).toString('hex'), port: 1236, host: '0.0.0.0', keepFindMyOpen: true }
   await mkdir(path.dirname(configPath), { recursive: true, mode: 0o700 })
-  await Bun.write(configPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 })
+  // Bun.write takes a mode and does not apply it.
+  await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 })
   console.log(`mac-agent: wrote a new config (with a fresh token) to ${configPath}`)
   return config
 }
@@ -53,8 +68,10 @@ function json(body: unknown, init: ResponseInit = {}): Response {
   return new Response(JSON.stringify(body), { ...init, headers: { 'content-type': 'application/json', ...init.headers } })
 }
 
-function authorized(request: Request, token: string): boolean {
-  return request.headers.get('authorization') === `Bearer ${token}`
+export function authorized(request: Request, token: string): boolean {
+  const given = Buffer.from(request.headers.get('authorization') ?? '')
+  const wanted = Buffer.from(`Bearer ${token}`)
+  return given.length === wanted.length && timingSafeEqual(given, wanted)
 }
 
 function errorResponse(error: unknown): Response {
