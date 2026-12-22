@@ -72,9 +72,11 @@ pub struct Composer {
     draft: Draft,
     /// What is attached in the conversations that are not open.
     staged: HashMap<String, Draft>,
-    /// How many images were pasted, which numbers them across every draft.
+    /// How many attachments were staged before they had a file, which numbers them across every
+    /// draft.
     pasted: u64,
-    /// Why a pasted image has no file, by its attachment's id. One in neither is being saved.
+    /// Why a pasted image has no file, by its attachment's id. One without a file that is not in
+    /// here is still being read or saved.
     unsaved: HashMap<SharedString, String>,
     /// Where pasted images and GIFs are kept.
     dir: PathBuf,
@@ -226,6 +228,37 @@ impl Composer {
         }
     }
 
+    /// Holds the draft for files that were asked for and are not known yet.
+    fn await_files(&mut self, cx: &mut Context<Self>) -> SharedString {
+        self.pasted += 1;
+        let id = SharedString::from(format!("pasted-{}", self.pasted));
+        self.draft.attachments.push(Attachment {
+            id: id.clone(),
+            name: "Attachment".into(),
+            preview: None,
+            path: None,
+            bytes: None,
+        });
+        cx.notify();
+        id
+    }
+
+    /// Stages `paths` in place of what [`Self::await_files`] put in the draft of `chat`, unless
+    /// that was removed meanwhile.
+    fn files_arrived(&mut self, id: &SharedString, chat: &str, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let mut waiting = false;
+        for draft in std::iter::once(&mut self.draft).chain(self.staged.values_mut()) {
+            draft.attachments.retain(|attachment| {
+                waiting |= &attachment.id == id;
+                &attachment.id != id
+            });
+        }
+        if waiting && !paths.is_empty() {
+            self.stage_files_in(chat, paths, cx);
+        }
+        cx.notify();
+    }
+
     fn send(&mut self, cx: &mut Context<Self>) {
         let (Some(store), Some(chat)) = (bridge::store(cx), self.chat.clone()) else { return };
         let editing = store.state().editing.get(&chat).cloned();
@@ -280,7 +313,7 @@ impl Composer {
         }
     }
 
-    /// The pasted images without a file yet, or that will not get one.
+    /// The attachments without a file yet, or that will not get one.
     fn unsaved_chips(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = cx.theme().clone();
         let unsaved = self.draft.attachments.iter().filter(|attachment| attachment.path.is_none());
@@ -343,8 +376,10 @@ impl Composer {
 
     fn paste_attachments(&mut self, cx: &mut Context<Self>) {
         let Some(chat) = self.chat.clone() else { return };
+        let id = self.await_files(cx);
         let pasted = messages_core::clipboard::clipboard_attachments(self.dir.clone());
         crate::rt::spawn_for(cx.weak_entity(), pasted, move |this, pasted, cx| {
+            this.files_arrived(&id, &chat, pasted.as_ref().cloned().unwrap_or_default(), cx);
             match pasted {
                 Ok(paths) if paths.is_empty() => {
                     this.clipboard_notice = true;
@@ -356,7 +391,7 @@ impl Composer {
                         });
                     });
                 }
-                Ok(paths) => this.stage_files_in(&chat, paths, cx),
+                Ok(_) => {}
                 Err(error) => {
                     if let Some(store) = bridge::store(cx) {
                         store.report(format!("Not attached: the image could not be saved ({error})"));
@@ -601,14 +636,11 @@ impl Composer {
 
     fn choose_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(chat) = self.chat.clone() else { return };
+        let id = self.await_files(cx);
         let dialog = OpenDialog::file().multiple().title("Attach Files");
         let weak = cx.weak_entity();
-        window.open_dialog(cx, dialog, {
-            move |paths, cx| {
-                if let Some(paths) = paths {
-                    weak.update(cx, |this, cx| this.stage_files_in(&chat, paths, cx));
-                }
-            }
+        window.open_dialog(cx, dialog, move |paths, cx| {
+            weak.update(cx, |this, cx| this.files_arrived(&id, &chat, paths.unwrap_or_default(), cx));
         });
     }
 
@@ -979,7 +1011,9 @@ mod tests {
     use messages_core::demo::DemoTransport;
     use messages_core::{MessagesStore, StoreOptions};
     use nd::components::forms::PastedImage;
+    use nd::components::services::{AlertCallback, Chrome, ChromeServices, OpenCallback, SaveCallback};
     use nd::test::TestApp;
+    use nd_ui::WindowId;
 
     const RUN: &str = "MESSAGES_TEST_COMPOSER_DIR";
     const FIRST: &str = "iMessage;-;+14155550134";
@@ -1175,12 +1209,125 @@ mod tests {
 
         fixture.with(|composer, _| composer.dir = dir.join("images"));
         fixture.with(|composer, cx| composer.paste_attachments(cx));
-        fixture.until("the image", |fixture| fixture.draft().1 == 3);
+        fixture.until("the image", |fixture| {
+            fixture.with(|composer, _| composer.draft.attachments.last().is_some_and(|image| image.path.is_some()))
+        });
 
         clipboard("text/plain");
         fixture.with(|composer, cx| composer.paste_attachments(cx));
         fixture.until("the notice", |fixture| fixture.with(|composer, _| composer.clipboard_notice));
         assert_eq!(fixture.draft(), ("look at these".to_owned(), 3));
+    }
+
+    /// `wl-paste` is a script of the test's own, which answers once there is a file `go`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_draft_waits_for_the_clipboard_to_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(dir) = alone("a_draft_waits_for_the_clipboard_to_be_read") else { return };
+        std::fs::create_dir(dir.join("bin")).unwrap();
+        let (script, go) = (dir.join("bin/wl-paste"), dir.join("go"));
+        let clipboard = |types: &str| {
+            let _ = std::fs::remove_file(&go);
+            let wait = format!("while [ ! -e '{}' ]; do sleep 0.02; done", go.display());
+            let body = format!("#!/bin/sh\n{wait}\n[ \"$1\" = --list-types ] && echo {types} || printf pixels\n");
+            std::fs::write(&script, body).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let mut fixture = Fixture::new(&dir.join("images"));
+        let other = fixture.other();
+        fixture.store.set_draft(FIRST, "look at this");
+
+        clipboard("image/png");
+        fixture.with(|composer, cx| {
+            composer.sync(cx);
+            composer.paste_attachments(cx);
+            composer.send(cx);
+        });
+        assert_eq!(fixture.draft(), ("look at this".to_owned(), 1));
+        std::fs::write(&go, b"").unwrap();
+        fixture.saved();
+        assert_eq!(fixture.draft(), ("look at this".to_owned(), 1));
+
+        clipboard("text/plain");
+        fixture.with(|composer, cx| composer.paste_attachments(cx));
+        assert_eq!(fixture.draft().1, 2);
+        fixture.open(&other);
+        std::fs::write(&go, b"").unwrap();
+        fixture.until("the notice", |fixture| fixture.with(|composer, _| composer.clipboard_notice));
+        assert_eq!(fixture.draft().1, 0);
+        fixture.open(FIRST);
+        assert_eq!(fixture.draft(), ("look at this".to_owned(), 1));
+
+        clipboard("image/png");
+        fixture.with(|composer, cx| {
+            composer.paste_attachments(cx);
+            let id = composer.draft.attachments[1].id.clone();
+            composer.change(&ComposerEvent::Remove(id), cx);
+        });
+        std::fs::write(&go, b"").unwrap();
+        let images = |dir: &Path| std::fs::read_dir(dir.join("images")).map(|files| files.count()).unwrap_or(0);
+        fixture.until("the second image", |_| images(&dir) == 2);
+        let start = Instant::now();
+        fixture.until("the paste", |_| start.elapsed() > Duration::from_millis(300));
+        assert_eq!(fixture.draft().1, 1, "what was removed while it was read stays removed");
+        fixture.with(|composer, cx| composer.send(cx));
+        assert_eq!(fixture.sent(FIRST, "look at this").0, 1);
+        assert_eq!(fixture.draft(), (String::new(), 0));
+    }
+
+    /// File pickers that stay open until the test answers them.
+    #[derive(Clone, Default)]
+    struct Pickers(std::rc::Rc<std::cell::RefCell<Vec<OpenCallback>>>);
+
+    impl ChromeServices for Pickers {
+        fn set_menus(&self, _: &mut App, _: Vec<nd::components::Menu>) {}
+        fn show_context_menu(&self, _: &mut App, _: WindowId, _: nd_ui::NodeId, _: f32, _: f32, _: ContextMenu) {}
+        fn alert(&self, _: &mut App, _: WindowId, _: nd::components::Alert, _: AlertCallback) {}
+        fn open_dialog(&self, _: &mut App, _: WindowId, _: OpenDialog, done: OpenCallback) {
+            self.0.borrow_mut().push(done);
+        }
+        fn save_dialog(&self, _: &mut App, _: WindowId, _: nd::components::SaveDialog, _: SaveCallback) {}
+    }
+
+    #[test]
+    fn a_draft_waits_for_the_file_picker() {
+        let Some(dir) = alone("a_draft_waits_for_the_file_picker") else { return };
+        let mut fixture = Fixture::new(&dir);
+        let pickers = Pickers::default();
+        fixture.app.set_global(Chrome(std::rc::Rc::new(pickers.clone())));
+        fixture.store.set_draft(FIRST, "look at this");
+        fixture.with(|composer, cx| composer.sync(cx));
+        let composer = fixture.composer.clone();
+        fixture.app.open_window(nd::test::Size { width: 80., height: 60. }, |window, cx| {
+            composer.update(cx, |composer, cx| {
+                composer.choose_files(window, cx);
+                composer.choose_files(window, cx);
+                composer.send(cx);
+            });
+            cx.new(|_| Blank)
+        });
+        assert_eq!(fixture.draft(), ("look at this".to_owned(), 2));
+        let answer = |fixture: &mut Fixture, paths| {
+            let done = pickers.0.borrow_mut().remove(0);
+            done(paths, &mut fixture.app);
+        };
+        answer(&mut fixture, None);
+        assert_eq!(fixture.draft(), ("look at this".to_owned(), 1));
+        fixture.with(|composer, cx| composer.send(cx));
+        answer(&mut fixture, Some(vec![dir.join("a.txt"), dir.join("b.txt")]));
+        assert_eq!(fixture.draft(), ("look at this".to_owned(), 2));
+        fixture.with(|composer, cx| composer.send(cx));
+        assert_eq!(fixture.sent(FIRST, "look at this").0, 1);
+        assert_eq!(fixture.draft(), (String::new(), 0));
+    }
+
+    struct Blank;
+
+    impl Render for Blank {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
     }
 
     #[test]
