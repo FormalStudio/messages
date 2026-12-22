@@ -46,8 +46,8 @@ fn connection_key(config: &Config) -> Option<String> {
         return Some("demo".to_owned());
     }
     let server = config.server.as_ref().filter(|s| !s.url.is_empty())?;
-    let agent = config.agent.as_ref().map(|agent| agent.url.as_str()).unwrap_or("");
-    Some(format!("{}\u{0}{}\u{0}{agent}", server.url, server.password))
+    let (agent, token) = config.agent.as_ref().map(|agent| (agent.url.as_str(), agent.token.as_str())).unwrap_or_default();
+    Some([&server.url, &server.password, agent, token].join("\u{0}"))
 }
 
 /// One plain sentence for a transport error. The raw text goes to the log.
