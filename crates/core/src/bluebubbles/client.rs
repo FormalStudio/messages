@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -245,7 +245,7 @@ struct Inner {
     /// handle to read one from, so every mapped chat records its service here.
     chat_services: RwLock<HashMap<String, Service>>,
     /// Handles by their row in chat.db, read when a group event names one by it.
-    people: RwLock<HashMap<i64, RawHandle>>,
+    people: RwLock<People>,
     /// Group photos looked up this session, None for a group without one, so no chat is asked again every pass.
     icons: Mutex<HashMap<String, Option<String>>>,
     /// When rows were last skipped: one of them can have said that a group's photo
@@ -255,6 +255,13 @@ struct Inner {
     icon_slots: Semaphore,
     avatars_ready: tokio::sync::OnceCell<()>,
     ffmpeg: tokio::sync::OnceCell<bool>,
+}
+
+#[derive(Default)]
+struct People {
+    by_row: HashMap<i64, RawHandle>,
+    /// Rows that were not there when all of them were read, so they are not asked for every pass.
+    gone: HashSet<i64>,
 }
 
 /// REST timeouts: 30 s, uploads and downloads 5 min. Downloads stream to
@@ -282,7 +289,7 @@ impl BlueBubblesTransport {
                 listeners: Mutex::new(Vec::new()),
                 downloads: Mutex::new(HashMap::new()),
                 chat_services: RwLock::new(HashMap::new()),
-                people: RwLock::new(HashMap::new()),
+                people: RwLock::new(People::default()),
                 icons: Mutex::new(HashMap::new()),
                 icons_doubted: Mutex::new(doubted),
                 icon_slots: Semaphore::new(ICON_SLOTS),
@@ -431,13 +438,19 @@ impl Inner {
     /// removed is in no chat's list, so the handles themselves are asked for.
     async fn people_in<'a>(&self, raws: impl IntoIterator<Item = &'a RawMessage>) -> HashMap<i64, RawHandle> {
         let rows: Vec<i64> = raws.into_iter().filter(|raw| raw.item_type == 1 && raw.other_handle > 0).map(|raw| raw.other_handle).collect();
-        let known = |people: &HashMap<i64, RawHandle>| rows.iter().filter_map(|row| Some((*row, people.get(row)?.clone()))).collect::<HashMap<_, _>>();
-        let found = known(&self.people.read());
-        if rows.iter().all(|row| found.contains_key(row)) {
-            return found;
+        let known = |people: &People| rows.iter().filter_map(|row| Some((*row, people.by_row.get(row)?.clone()))).collect::<HashMap<_, _>>();
+        {
+            let people = self.people.read();
+            if rows.iter().all(|row| people.by_row.contains_key(row) || people.gone.contains(row)) {
+                return known(&people);
+            }
         }
         match self.fetch_people().await {
-            Ok(people) => *self.people.write() = people,
+            Ok(by_row) => {
+                let mut people = self.people.write();
+                people.gone.extend(rows.iter().filter(|row| !by_row.contains_key(row)));
+                people.by_row = by_row;
+            }
             Err(err) => tracing::warn!("BlueBubbles: failed to load the handles: {err}"),
         }
         known(&self.people.read())
@@ -445,12 +458,15 @@ impl Inner {
 
     async fn fetch_people(&self) -> TransportResult<HashMap<i64, RawHandle>> {
         let mut people = HashMap::new();
+        let mut offset = 0;
         loop {
-            let body = json!({ "limit": PAGE_LIMIT, "offset": people.len() });
+            let body = json!({ "limit": PAGE_LIMIT, "offset": offset });
             let page: Vec<RawHandle> = self.data(reqwest::Method::POST, "/handle/query", &[], Body::Json(body)).await?;
-            let last = page.len() < PAGE_LIMIT as usize;
+            offset += page.len();
+            let (last, before) = (page.len() < PAGE_LIMIT as usize, people.len());
             people.extend(page.into_iter().map(|handle| (handle.original_rowid, handle)));
-            if last {
+            // A page with nobody new on it is a server that does not page.
+            if last || people.len() == before {
                 return Ok(people);
             }
         }
@@ -1109,7 +1125,7 @@ impl Transport for BlueBubblesTransport {
     /// so the group photos and the handle rows are asked for again.
     async fn latest_row(&self) -> TransportResult<RowCursor> {
         self.inner.doubt_icons().await;
-        self.inner.people.write().clear();
+        *self.inner.people.write() = People::default();
         let totals: Value = self.inner.data(reqwest::Method::GET, "/server/statistics/totals", &[], Body::None).await?;
         let mut cursor = RowCursor { row: totals.get("messages").and_then(Value::as_i64).unwrap_or(0), guid: None };
         loop {
@@ -1685,6 +1701,29 @@ mod tests {
             assert_eq!(who.address, "+15555550107");
         }
         assert_eq!(server.requests.lock().iter().filter(|request| request.path() == "/api/v1/handle/query").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn reads_every_handle_page_once_and_does_not_ask_again_for_one_that_is_gone() {
+        for repeats in [false, true] {
+            let server = serve(move |request| {
+                let offset = if repeats { 0 } else { request.json()["offset"].as_i64().unwrap() };
+                // Two chats' worth of the same person: fewer people than rows.
+                let rows: Vec<Value> = (offset..(offset + 1000).min(1500))
+                    .map(|row| json!({ "originalROWID": if row < 2 { 1 } else { row }, "address": format!("+1555{row:07}"), "service": "iMessage" }))
+                    .collect();
+                Response::json(200, json!({ "status": 200, "message": "Success", "data": rows }))
+            })
+            .await;
+            let dir = crate::dedupe::tests::TestDir::new("handles");
+            let transport = transport_at(&server.url, &dir.join("cache"));
+            let joined: RawMessage = serde_json::from_value(json!({ "originalROWID": 40, "guid": "added", "itemType": 1, "otherHandle": 9999, "dateCreated": 1, "isFromMe": false })).unwrap();
+            for _ in 0..2 {
+                assert!(transport.inner.people_in([&joined]).await.is_empty());
+            }
+            let offsets: Vec<i64> = server.requests.lock().iter().map(|request| request.json()["offset"].as_i64().unwrap()).collect();
+            assert_eq!(offsets, [0, 1000]);
+        }
     }
 
     #[tokio::test]
