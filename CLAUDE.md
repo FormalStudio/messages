@@ -116,7 +116,8 @@ What happens in every state (`-` is nothing, "waits" is `Attempted` until its de
 | The file of an attachment hangs, or its GIF takes for ever to shrink | its own chat waits, the others go on; Failed, never left, after five minutes | - | - | - | - |
 | Echo with our temp guid | a row of its own | confirmed | confirmed | confirmed | a row of its own |
 | Echo without it | a row of its own | a row of its own | a row of its own | a row of its own | a row of its own |
-| Online | who the server is, then sent; retries start over | - | - | - | - |
+| Online after offline | who the server is, then sent; retries start over | - | - | - | - |
+| Online while online | who the server is, then sent once it is due; retries go on where they were | - | - | - | - |
 | Offline | stays | goes on, the request ends itself | goes on, the deadline stands | - | - |
 | Server is another Mac or account, or the send does not say whose it is | Failed, never left | - | goes on | - | - |
 | Another account signs in on the Mac, and the connection stays | asked before each send: Failed, never left | - | goes on | - | - |
@@ -128,7 +129,8 @@ What happens in every state (`-` is nothing, "waits" is `Attempted` until its de
 | Clock turned back or forward | - | - | at most the full time again; ends early | - | - |
 | The disk refuses the write | Failed, never left | - | tried again later | tried again later | tried again later |
 | Crash or power cut | Queued | waits | waits | same | same |
-| Relaunch | Queued, in front of what was typed since | waits | waits, or confirmed when a cached row has its temp guid | same | same |
+| Relaunch | Queued, in front of what was typed since | waits | waits | same | same |
+| Relaunch, and a cached message has its temp guid | Queued: that is about another message | confirmed | confirmed | confirmed | same |
 | The state file cannot be read | kept when only the rest of the file is damaged or from another version, otherwise lost, and the user is told | same | same | same | same |
 | Quit, or another server or password | Queued | five seconds for the answer, then waits | waits | same | same |
 | Another agent url or token | - | - | - | - | - |
@@ -163,8 +165,9 @@ before, gets nothing (`Likeness::Silent`).
 A state file that cannot be used goes to `state.json.unreadable`, and of what was in it only
 the outbox, the deletions and the identity are taken over (`StateCache::load`).
 An entry without a state is from an older build and counts as attempted, one without an
-identity is left to the user. The rows of the table are tests in `store.rs`, `mod
-sending` (against a fake transport) and `mod outbox` (over HTTP, with a cache on disk).
+identity is left to the user. The rows of the table are tests in `store.rs`: `mod
+table` takes one send in every state through a row at a time, `mod sending` (against a
+fake transport) and `mod outbox` (over HTTP, with a cache on disk) go into each.
 
 Another server or password makes a new store on the same outbox and cache file, so it
 starts only once the old one has stopped (`StoreOptions::after`), the cache written and

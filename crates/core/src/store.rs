@@ -4413,6 +4413,8 @@ mod tests {
         send_failures: VecDeque<Failure>,
         /// The temp guid the next answer to a send carries.
         answer_names: Option<String>,
+        /// The message the next answer is, instead of a new one.
+        answer_guid: Option<String>,
         send_delay_ms: u64,
         list_failure: Option<TransportError>,
         /// The rows each `load_rows` asked for.
@@ -4494,6 +4496,7 @@ mod tests {
                 reply_calls: Vec::new(),
                 send_failures: VecDeque::new(),
                 answer_names: None,
+                answer_guid: None,
                 send_delay_ms: 0,
                 list_failure: None,
                 row_calls: Vec::new(),
@@ -4711,10 +4714,11 @@ mod tests {
                 }
                 let sent = message(chat_guid, text, now_ms(), true);
                 fake.messages.push(sent.clone());
-                (Message { temp_guid: fake.answer_names.take(), ..sent }, fake.send_delay_ms)
+                let guid = fake.answer_guid.take().unwrap_or(sent.guid);
+                (Message { guid, ..sent }, fake.send_delay_ms)
             };
             tokio::time::sleep(Duration::from_millis(delay)).await;
-            Ok(sent)
+            Ok(Message { temp_guid: self.lock().answer_names.take(), ..sent })
         }
 
         async fn prepare_attachment(&self, path: &Path) -> TransportResult<Upload> {
@@ -6079,6 +6083,465 @@ mod tests {
             assert_eq!(store.state().replying_to.get("a").map(String::as_str), Some(earlier.guid.as_str()));
             assert!(!drain(&mut events).iter().any(|event| matches!(event, StoreEvent::Draft(_) | StoreEvent::ComposerMode(_))));
             store.stop().await;
+        }
+    }
+
+    /// The table in CLAUDE.md, a row at a time: one send in every state, each in a chat of
+    /// its own that goes by the name of its column.
+    mod table {
+        use super::*;
+
+        const COLUMNS: [&str; 6] = ["queued", "in flight", "waiting", "unconfirmed", "refused", "never left"];
+        const HOUR_MS: u64 = 3_600_000;
+
+        struct Board {
+            transport: Arc<FakeTransport>,
+            store: MessagesStore,
+            temps: HashMap<&'static str, String>,
+            dir: crate::dedupe::tests::TestDir,
+        }
+
+        fn mac(account: &str) -> ServerInfo {
+            ServerInfo { icloud_account: Some(account.into()), computer: Some("mac".into()), ..info() }
+        }
+
+        fn connection(status: ConnectionStatus) -> TransportEvent {
+            TransportEvent::Connection { status, error: None }
+        }
+
+        impl Board {
+            /// Offline, where the queued one stays that. The one in flight is answered after `answer_ms`.
+            async fn new(answer_ms: u64) -> Self {
+                let dir = crate::dedupe::tests::TestDir::new("table");
+                let transport = FakeTransport::new(COLUMNS.iter().map(|column| chat(column, 1000)).collect());
+                transport.lock().server_info = mac("me");
+                let mut board = Self { store: Self::launch(&transport, &dir), transport, temps: HashMap::new(), dir };
+                board.store.start().await;
+                board.transport.lock().send_failures = VecDeque::from([Failure::Network, Failure::Network, Failure::Server]);
+                for column in ["waiting", "unconfirmed", "refused"] {
+                    board.send(column).await;
+                }
+                board.end("unconfirmed", SendState::Unconfirmed);
+                board.transport.lock().send_delay_ms = answer_ms;
+                board.send("in flight").await;
+                board.transport.emit(connection(ConnectionStatus::Offline));
+                settle(&board.store).await;
+                board.send("never left").await;
+                board.end("never left", SendState::Failed { error: "nobody there".into(), attempted: false });
+                board.send("queued").await;
+                board.transport.lock().send_calls.clear();
+                board.expect(COLUMNS);
+                board.store.inner.save().await.unwrap();
+                board
+            }
+
+            /// With the request that is under way cut short.
+            async fn idle() -> Self {
+                let board = Self::new(1).await;
+                tokio::time::advance(Duration::from_millis(2)).await;
+                settle(&board.store).await;
+                board.transport.lock().send_delay_ms = 0;
+                board.expect(["queued", "confirmed", "waiting", "unconfirmed", "refused", "never left"]);
+                board
+            }
+
+            fn launch(transport: &Arc<FakeTransport>, dir: &crate::dedupe::tests::TestDir) -> MessagesStore {
+                let cache = Some(Arc::new(StateCache::new(&dir.join("cache"))));
+                store_with(transport, StoreOptions { cache, warm_chats: Some(0), ..options() })
+            }
+
+            async fn send(&mut self, column: &'static str) {
+                self.store.send(column, column, None);
+                self.temps.insert(column, self.store.inner.private.lock().outbox.back().unwrap().temp_guid.clone());
+                if self.store.online() {
+                    until("the request", || self.sent().iter().any(|text| text == column)).await;
+                }
+                settle(&self.store).await;
+            }
+
+            fn end(&self, column: &str, end: SendState) {
+                let item = self.item(column).unwrap();
+                self.store.conclude(&item, end);
+            }
+
+            fn item(&self, column: &str) -> Option<OutboxItem> {
+                self.store.inner.private.lock().outbox.iter().find(|item| item.temp_guid == self.temps[column]).cloned()
+            }
+
+            /// Where the send of `column` is by now, by the names of the columns.
+            fn state(&self, column: &str) -> &'static str {
+                let Some(item) = self.item(column) else {
+                    let named = |row: &Arc<Message>| row.temp_guid.as_ref() == Some(&self.temps[column]) && row.guid != self.temps[column];
+                    let confirmed = self.store.state().messages.values().flatten().any(named);
+                    return if confirmed { "confirmed" } else { "gone" };
+                };
+                let row = self.store.state().find_message(column, &item.temp_guid).cloned();
+                assert!(row.is_none_or(|row| row.error == item.state.error()), "{column}");
+                match item.state {
+                    SendState::Queued => "queued",
+                    SendState::Attempted { .. } if self.store.inner.private.lock().in_flight.as_ref() == Some(&item.temp_guid) => "in flight",
+                    SendState::Attempted { .. } => "waiting",
+                    SendState::Unconfirmed => "unconfirmed",
+                    SendState::Failed { attempted: true, .. } => "refused",
+                    SendState::Failed { attempted: false, .. } => "never left",
+                }
+            }
+
+            #[track_caller]
+            fn expect(&self, states: [&str; 6]) {
+                assert_eq!(COLUMNS.map(|column| self.state(column)), states);
+            }
+
+            fn rows(&self) -> [usize; 6] {
+                COLUMNS.map(|column| texts(&self.store, column).len())
+            }
+
+            fn sent(&self) -> Vec<String> {
+                self.transport.lock().send_calls.clone()
+            }
+
+            async fn emit(&self, event: TransportEvent) {
+                self.transport.emit(event);
+                settle(&self.store).await;
+            }
+
+            async fn pass(&self, time: Duration) {
+                tokio::time::advance(time).await;
+                settle(&self.store).await;
+            }
+
+            /// The launch after this one, on what is on disk. It has no connection yet.
+            async fn relaunch(self) -> Self {
+                self.store.stop().await;
+                self.next().await
+            }
+
+            async fn next(self) -> Self {
+                self.transport.lock().send_delay_ms = 0;
+                let store = Self::launch(&self.transport, &self.dir);
+                store.restore().await;
+                store.spawn_event_loop();
+                settle(&store).await;
+                Self { store, ..self }
+            }
+
+            fn file(&self) -> PathBuf {
+                self.dir.join("cache/state.json")
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn an_echo_with_our_temp_guid() {
+            let board = Board::new(HOUR_MS).await;
+            for column in COLUMNS {
+                let temp_guid = Some(board.temps[column].clone());
+                board.emit(TransportEvent::Message(Message { temp_guid, ..message(column, "echo", now_ms(), true) })).await;
+            }
+            board.expect(["queued", "confirmed", "confirmed", "confirmed", "confirmed", "never left"]);
+            assert_eq!(board.rows(), [2, 1, 1, 1, 1, 2]);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn an_echo_without_it() {
+            let board = Board::new(HOUR_MS).await;
+            for column in COLUMNS {
+                board.emit(TransportEvent::Message(message(column, column, now_ms(), true))).await;
+            }
+            board.expect(COLUMNS);
+            assert_eq!(board.rows(), [2; 6]);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn an_answer_with_a_message_while_offline() {
+            let board = Board::new(1000).await;
+            board.pass(Duration::from_secs(2)).await;
+            board.expect(["queued", "confirmed", "waiting", "unconfirmed", "refused", "never left"]);
+            assert_eq!(board.rows(), [1; 6]);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn an_answer_that_names_another_send() {
+            for (named, becomes) in [("queued", "queued"), ("waiting", "confirmed"), ("unconfirmed", "confirmed"), ("refused", "confirmed"), ("never left", "never left")] {
+                let board = Board::new(1000).await;
+                board.transport.lock().answer_names = Some(board.temps[named].clone());
+                board.pass(Duration::from_secs(2)).await;
+                board.expect(COLUMNS.map(|column| match column {
+                    "in flight" => "waiting",
+                    _ if column == named => becomes,
+                    _ => column,
+                }));
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn an_answer_with_a_message_another_send_has() {
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            let store = started(&transport, options()).await;
+            store.send("a", "one", None);
+            until("the first", || store.pending_sends() == 0).await;
+            let first = store.state().messages["a"][0].clone();
+            transport.lock().answer_guid = Some(first.guid.clone());
+            store.send("a", "two", None);
+            until("the second", || transport.lock().send_calls.len() == 2).await;
+            settle(&store).await;
+            assert_eq!(store.pending_sends(), 1);
+            assert!(matches!(store.inner.private.lock().outbox[0].state, SendState::Attempted { .. }));
+            assert_eq!(store.state().messages["a"][0], first);
+            assert_eq!(texts(&store, "a"), ["one", "two"]);
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn the_connection_comes_back() {
+            let board = Board::idle().await;
+            board.emit(connection(ConnectionStatus::Online)).await;
+            until("the send", || board.item("queued").is_none()).await;
+            board.expect(["confirmed", "confirmed", "waiting", "unconfirmed", "refused", "never left"]);
+            assert_eq!(board.sent(), ["queued"]);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn retries_start_over_with_a_new_connection_and_only_with_one() {
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            let store = started(&transport, options()).await;
+            transport.lock().send_failures = VecDeque::from([Failure::Refused; 9]);
+            store.send("a", "ok", None);
+            settle(&store).await;
+            tokio::time::advance(Duration::from_millis(SEND_RETRY_MS + 1)).await;
+            settle(&store).await;
+            let waits = || {
+                let private = store.inner.private.lock();
+                (private.outbox[0].unsent, private.outbox[0].due)
+            };
+            let before = waits();
+            assert_eq!((transport.lock().send_calls.len(), before.0), (2, 2));
+            transport.emit(connection(ConnectionStatus::Online));
+            settle(&store).await;
+            assert_eq!(waits(), before);
+            assert_eq!(transport.lock().send_calls.len(), 2);
+
+            transport.emit(connection(ConnectionStatus::Offline));
+            settle(&store).await;
+            assert_eq!(waits(), before);
+            transport.emit(connection(ConnectionStatus::Online));
+            settle(&store).await;
+            assert_eq!((transport.lock().send_calls.len(), waits().0), (3, 1));
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn another_mac_or_account_or_none_that_says_so() {
+            for (here, queued) in [(mac("you"), "never left"), (ServerInfo { computer: Some("studio".into()), ..mac("me") }, "never left"), (ServerInfo { computer: None, ..mac("me") }, "queued")] {
+                let board = Board::new(HOUR_MS).await;
+                board.transport.lock().server_info = here.clone();
+                board.emit(TransportEvent::Server(here.clone())).await;
+                board.expect(COLUMNS);
+
+                let board = Board::idle().await;
+                board.transport.lock().server_info = here;
+                board.emit(connection(ConnectionStatus::Online)).await;
+                until("the question", || board.item("queued").unwrap().state != SendState::Queued || board.item("queued").unwrap().unsent == 1).await;
+                board.expect([queued, "confirmed", "waiting", "unconfirmed", "refused", "never left"]);
+                // Not so long that the one that waits runs out of time.
+                for _ in 0..SEND_ATTEMPTS {
+                    let asked = board.transport.lock().identity_calls;
+                    board.pass(Duration::from_secs(7)).await;
+                    until("another question", || board.state("queued") == "never left" || board.transport.lock().identity_calls > asked).await;
+                    settle(&board.store).await;
+                }
+                board.expect(["never left", "confirmed", "waiting", "unconfirmed", "refused", "never left"]);
+                assert!(board.sent().is_empty());
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn the_deadline() {
+            let board = Board::new(HOUR_MS).await;
+            for _ in 0..SEND_TEXT_TIMEOUT.as_secs() / 5 + 2 {
+                board.pass(Duration::from_secs(5)).await;
+            }
+            board.expect(["queued", "in flight", "unconfirmed", "unconfirmed", "refused", "never left"]);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_clock_that_was_turned() {
+            for (left, waiting) in [(-1, "unconfirmed"), (24 * HOUR_MS as Millis, "waiting")] {
+                let board = Board::new(HOUR_MS).await;
+                let shifted = SendState::Attempted { deadline: now_ms() + left };
+                board.store.inner.private.lock().outbox.iter_mut().find(|item| item.temp_guid == board.temps["waiting"]).unwrap().state = shifted;
+                board.pass(SEND_POLL).await;
+                board.expect(["queued", "in flight", waiting, "unconfirmed", "refused", "never left"]);
+                if let Some(SendState::Attempted { deadline }) = board.item("waiting").map(|item| item.state) {
+                    assert!(deadline <= now_ms() + SEND_TEXT_TIMEOUT.as_millis() as Millis);
+                }
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_disk_that_refuses_what_became_of_a_send_gets_it_later() {
+            let board = Board::idle().await;
+            let writing = board.store.inner.options.cache.as_ref().unwrap().hold().await;
+            let kept = std::fs::read(board.file()).unwrap();
+            std::fs::remove_dir_all(board.dir.join("cache")).unwrap();
+            std::fs::write(board.dir.join("cache"), b"in the way").unwrap();
+            drop(writing);
+            let temp_guid = Some(board.temps["waiting"].clone());
+            board.emit(TransportEvent::Message(Message { temp_guid, ..message("waiting", "echo", now_ms(), true) })).await;
+            for column in ["unconfirmed", "refused", "never left"] {
+                board.store.discard(column, &board.temps[column]);
+            }
+            board.expect(["queued", "confirmed", "confirmed", "gone", "gone", "gone"]);
+            assert!(board.store.inner.save().await.is_err());
+            settle(&board.store).await;
+            let writing = board.store.inner.options.cache.as_ref().unwrap().hold().await;
+            std::fs::remove_file(board.dir.join("cache")).unwrap();
+            std::fs::create_dir(board.dir.join("cache")).unwrap();
+            std::fs::write(board.file(), kept).unwrap();
+            drop(writing);
+            board.pass(Duration::from_secs(3)).await;
+            until("the disk", || {
+                let state: CachedState = serde_json::from_slice(&std::fs::read(board.file()).unwrap()).unwrap();
+                state.outbox.iter().map(|item| item.temp_guid.as_str()).eq([board.temps["queued"].as_str()])
+            })
+            .await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_crash_and_the_launch_after_it() {
+            let board = Board::new(HOUR_MS).await;
+            let left = std::fs::read(board.file()).unwrap();
+            board.store.stop().await;
+            std::fs::write(board.file(), left).unwrap();
+            let board = board.next().await;
+            board.expect(["queued", "waiting", "waiting", "unconfirmed", "refused", "never left"]);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_quit_and_the_launch_after_it() {
+            for (answer_ms, in_flight) in [(STOP_GRACE.as_millis() as u64 / 2, "gone"), (HOUR_MS, "waiting")] {
+                let board = Board::new(answer_ms).await.relaunch().await;
+                board.expect(["queued", in_flight, "waiting", "unconfirmed", "refused", "never left"]);
+                board.store.send("queued", "typed since", None);
+                board.transport.lock().server_info = mac("me");
+                board.emit(connection(ConnectionStatus::Online)).await;
+                until("the sends", || board.sent().len() == 2).await;
+                assert_eq!(board.sent(), ["queued", "typed since"]);
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_launch_that_finds_the_message_among_the_cached_ones() {
+            let board = Board::new(HOUR_MS).await;
+            board.store.stop().await;
+            let mut state: CachedState = serde_json::from_slice(&std::fs::read(board.file()).unwrap()).unwrap();
+            for column in COLUMNS {
+                let named = Message { temp_guid: Some(board.temps[column].clone()), ..message(column, column, now_ms(), true) };
+                state.messages.insert(column.into(), vec![Arc::new(named)]);
+            }
+            std::fs::write(board.file(), serde_json::to_vec(&state).unwrap()).unwrap();
+            let board = board.next().await;
+            board.expect(["queued", "confirmed", "confirmed", "confirmed", "confirmed", "never left"]);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_state_file_that_is_damaged_around_the_sends() {
+            let board = Board::new(HOUR_MS).await;
+            board.store.stop().await;
+            let mut state: serde_json::Value = serde_json::from_slice(&std::fs::read(board.file()).unwrap()).unwrap();
+            state["messages"] = serde_json::json!("lost");
+            std::fs::write(board.file(), state.to_string()).unwrap();
+            let board = board.next().await;
+            board.expect(["queued", "waiting", "waiting", "unconfirmed", "refused", "never left"]);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn another_agent() {
+            let board = Board::new(HOUR_MS).await;
+            board.store.set_agent(Some(AgentConfig { url: "http://127.0.0.1:1".into(), token: "next".into() }));
+            settle(&board.store).await;
+            board.expect(COLUMNS);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn try_again_and_delete() {
+            for again in [true, false] {
+                let board = Board::new(HOUR_MS).await;
+                board.emit(TransportEvent::Server(mac("you"))).await;
+                for column in COLUMNS {
+                    if again { board.store.retry(column, &board.temps[column]) } else { board.store.discard(column, &board.temps[column]) }
+                }
+                board.expect(["queued", "in flight", "waiting", "gone", "gone", "gone"]);
+                assert_eq!(board.rows(), if again { [1; 6] } else { [1, 1, 1, 0, 0, 0] });
+                let private = board.store.inner.private.lock();
+                let new: Vec<_> = private.outbox.iter().skip_while(|item| item.temp_guid != board.temps["queued"]).skip(1).collect();
+                assert_eq!(new.len(), if again { 3 } else { 0 });
+                assert!(new.iter().all(|item| item.state == SendState::Queued && item.account == Some(mac("you").identity())));
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_chat_that_leaves_the_servers_list() {
+            let board = Board::new(HOUR_MS).await;
+            board.transport.lock().chats.clear();
+            board.store.refresh_chats().await.unwrap();
+            for column in COLUMNS {
+                board.emit(TransportEvent::ChatRemoved { chat_guid: column.into() }).await;
+            }
+            board.expect(COLUMNS);
+            assert_eq!(board.store.state().chats.len(), 6);
+        }
+
+        async fn delete_all(board: &Board) {
+            for column in COLUMNS {
+                let store = board.store.clone();
+                tokio::spawn(async move { store.delete_chat(column).await });
+            }
+            settle(&board.store).await;
+            until("the requests", || board.transport.lock().delete_calls.len() >= 6).await;
+            settle(&board.store).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_deleted_chat() {
+            for refused in [true, false] {
+                let board = Board::new(2000).await;
+                board.transport.lock().action_delay_ms = 1000;
+                board.transport.lock().delete_failure = refused.then(|| TransportError::Server { status: 500, message: "no".into() });
+                delete_all(&board).await;
+                board.expect(COLUMNS);
+                assert!(board.store.state().chats.is_empty());
+                board.pass(Duration::from_secs(1)).await;
+                until("the answers", || board.store.inner.private.lock().deleting.is_empty()).await;
+                board.expect(if refused { COLUMNS } else { ["gone"; 6] });
+                assert_eq!(board.store.state().chats.len(), if refused { 6 } else { 0 });
+                if refused {
+                    assert_eq!(board.rows(), [1; 6]);
+                    board.pass(Duration::from_secs(2)).await;
+                    board.expect(["queued", "confirmed", "waiting", "unconfirmed", "refused", "never left"]);
+                }
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_deletion_without_an_answer_and_the_launch_after_it() {
+            let board = Board::new(HOUR_MS).await;
+            board.transport.lock().delete_failure = Some(TransportError::Network("timed out".into()));
+            delete_all(&board).await;
+            board.expect(COLUMNS);
+            assert_eq!(board.store.inner.private.lock().deleting.len(), 6);
+
+            let board = board.relaunch().await;
+            board.expect(["queued", "waiting", "waiting", "unconfirmed", "refused", "never left"]);
+            assert!(board.store.state().chats.is_empty());
+            assert_eq!(board.rows(), [0; 6]);
+
+            // Refused by now, and by another account.
+            board.transport.lock().server_info = mac("you");
+            board.emit(connection(ConnectionStatus::Online)).await;
+            until("the refusals", || board.store.inner.private.lock().deleting.is_empty()).await;
+            until("the verdict", || board.state("queued") == "never left").await;
+            board.expect(["never left", "waiting", "waiting", "unconfirmed", "refused", "never left"]);
+            assert_eq!((board.rows(), board.sent().len()), ([1; 6], 0));
         }
     }
 
