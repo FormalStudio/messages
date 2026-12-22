@@ -202,6 +202,11 @@ impl ContactIndex {
         self.entries.is_empty()
     }
 
+    /// This index with the numbers contested that are so among the people in `chats`.
+    pub fn among<'a>(&self, chats: impl IntoIterator<Item = &'a Chat>) -> Self {
+        self.with_contested(self.contest(chats))
+    }
+
     /// What `contested` is with these chats.
     pub(crate) fn contest<'a>(&self, chats: impl IntoIterator<Item = &'a Chat>) -> HashSet<String> {
         let mut claims: HashMap<&str, HashSet<String>> = HashMap::new();
