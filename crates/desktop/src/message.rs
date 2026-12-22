@@ -14,9 +14,9 @@ use messages_core::{
     Attachment, Capabilities, DeliveryState, Message, MessagePart, RichRun, Service, TextEffect, delivery_state,
     handle_name,
 };
-use nd::components::media::BUBBLE;
+use nd::components::media::{BUBBLE, bubble_corners};
 use nd::prelude::*;
-use nd::theme::FillRole;
+use nd::theme::{FillRole, Preset};
 
 use crate::actions::*;
 use crate::rows::{MessageRowData, TapbackGroup, UNSEND_WINDOW_MS, can_edit, effect_name, tapback_groups};
@@ -477,6 +477,72 @@ fn reactions(groups: &[TapbackGroup]) -> Vec<Reaction> {
     groups.iter().map(|g| Reaction { glyph: g.glyph.clone().into(), count: g.count as u32, mine: g.mine }).collect()
 }
 
+/// `chat_bubble` as GNOME's apps draw one, which nd has only with its tail: the same corners,
+/// text and reactions on a plain rounded box.
+fn plain_bubble(
+    rich: RichText,
+    id: String,
+    position: RunPosition,
+    role: FillRole,
+    reactions: &[Reaction],
+    time: SharedString,
+    theme: &Theme,
+) -> AnyElement {
+    let (fill, ink) = theme.fill(role);
+    let side = if role == FillRole::Neutral { BubbleSide::Received } else { BubbleSide::Sent };
+    // On a coloured fill every run takes its ink, links and mentions too.
+    let on_fill = |mut span: Span| {
+        if role != FillRole::Neutral && span.style.color().is_some() {
+            span.style.underline = span.style.underlined();
+            span.style.color = Some(TextColor::Custom(ink));
+        }
+        span
+    };
+    let [top_left, top_right, bottom_right, bottom_left] = bubble_corners(side, position);
+    let body = label(String::new())
+        .rich(RichText::new(rich.spans().iter().cloned().map(on_fill)))
+        .id(id)
+        .tooltip(time)
+        .wraps()
+        .selectable()
+        .max_w(px(BUBBLE.max_width))
+        .px(px(BUBBLE.padding_x))
+        .py(px(BUBBLE.padding_y))
+        .text_color(ink);
+    let body = div()
+        .rounded_tl(px(top_left))
+        .rounded_tr(px(top_right))
+        .rounded_br(px(bottom_right))
+        .rounded_bl(px(bottom_left))
+        .bg(fill)
+        .child(body);
+    let pills = (!reactions.is_empty()).then(|| {
+        let row = h_flex().absolute().top(px(-BUBBLE.reaction_lift));
+        let row = if side == BubbleSide::Sent { row.left(px(-8.)) } else { row.right(px(-8.)) };
+        row.children(reactions.iter().take(3).enumerate().map(|(index, reaction)| {
+            let (fill, ink) = theme.fill(if reaction.mine { FillRole::Accent } else { FillRole::Neutral });
+            h_flex()
+                .when(index > 0, |pill| pill.ml(px(-6.)))
+                .h(px(BUBBLE.reaction))
+                .min_w(px(BUBBLE.reaction))
+                .px(px(5.))
+                .gap(px(2.))
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(fill)
+                .border_2()
+                .border_color(theme.surface.base)
+                .child(text(reaction.glyph.clone()).text_size(px(13.)))
+                .when(reaction.count > 1, |pill| {
+                    let count = text(reaction.count.to_string()).text_size(px(12.));
+                    pill.child(count.font_weight(FontWeight::SEMIBOLD).text_color(ink))
+                })
+        }))
+    });
+    div().relative().child(body).children(pills).into_any_element()
+}
+
 /// The tail of a block that ends a run, in the block's fill under its bottom outer corner: the
 /// lobe `chat_bubble` gives a text block, hanging `BUBBLE.tail_drop` below the block.
 fn with_tail(block: AnyElement, side: BubbleSide, fill: Hsla) -> AnyElement {
@@ -504,7 +570,6 @@ fn with_tail(block: AnyElement, side: BubbleSide, fill: Hsla) -> AnyElement {
 }
 
 fn attachment_tile(attachment: Option<&Attachment>, media: &Media, max_width: u32, theme: &Theme) -> Div {
-    use nd::theme::Preset;
     let (symbol, size, radius, weight) = match theme.preset {
         Preset::MacOs => (Icon::Download, 24., px(16.), FontWeight::SEMIBOLD),
         Preset::Fluent => (Icon::File, 20., theme.radius.md, FontWeight::SEMIBOLD),
@@ -921,7 +986,8 @@ pub fn render(data: &MessageRowData, props: &RowProps, media: &Media, theme: &Th
     let sms = from_me && message.service != Service::IMessage;
     let max_width = props.max_width;
     let last_block = blocks.len().saturating_sub(1);
-    let tail_here = |index: usize| index == last_block && data.position.ends_run();
+    let tails = theme.preset != Preset::Adwaita;
+    let tail_here = |index: usize| tails && index == last_block && data.position.ends_run();
 
     let menu_data = data.clone();
     let menu_props = props.clone();
@@ -936,7 +1002,7 @@ pub fn render(data: &MessageRowData, props: &RowProps, media: &Media, theme: &Th
                 .pl_2()
                 .mb_1()
                 .map(|quote| {
-                    if theme.preset == nd::theme::Preset::Adwaita {
+                    if theme.preset == Preset::Adwaita {
                         quote.pr_2().py_1().rounded(theme.radius.md).bg(theme.surface.raised)
                     } else {
                         quote.border_l_2().border_color(theme.border.strong)
@@ -1011,11 +1077,19 @@ pub fn render(data: &MessageRowData, props: &RowProps, media: &Media, theme: &Th
                         }
                         None => body.clone(),
                     };
-                    let mut bubble = chat_bubble(String::new(), side)
-                        .rich(rich)
-                        .id(format!("bubble-{}-{index}", data.key))
-                        .position(position)
-                        .time(time.clone());
+                    let id = format!("bubble-{}-{index}", data.key);
+                    if !tails {
+                        let role = match side {
+                            _ if sms => FillRole::Success,
+                            BubbleSide::Sent => FillRole::Accent,
+                            BubbleSide::Received => FillRole::Neutral,
+                        };
+                        let pills = if Some(index) == first_text { reactions(&groups) } else { Vec::new() };
+                        column.push(plain_bubble(rich, id, position, role, &pills, time.clone(), theme));
+                        continue;
+                    }
+                    let mut bubble =
+                        chat_bubble(String::new(), side).rich(rich).id(id).position(position).time(time.clone());
                     if Some(index) == first_text {
                         bubble = bubble.reactions(reactions(&groups));
                     }

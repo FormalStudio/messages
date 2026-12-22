@@ -140,6 +140,31 @@ fn resize_family(cx: &mut HeadlessAppContext, host: &GpuiHost, window: WindowId)
     assert!(centre(host, window, "details-close").is_some());
 }
 
+/// The corners of the bubble that ends a run are clear just above its bottom edge, where a tail
+/// would be.
+fn no_tail_at_the_end_of_a_run(cx: &mut HeadlessAppContext, host: &GpuiHost, window: WindowId, width: f32) {
+    let bubble = host.read(|app| {
+        let tree = app.semantic_window(window).unwrap();
+        let mut bubbles = tree.root.iter().filter(|n| n.test_id.as_deref().is_some_and(|id| id.starts_with("bubble-")));
+        let last = bubbles.find(|n| n.name.contains("the layout is broken")).expect("the last bubble I sent");
+        last.bounds.unwrap()
+    });
+    let image = cx.capture_screenshot(host.window_handle(window).unwrap()).unwrap();
+    let scale = image.width() as f32 / width;
+    let bottom = bubble.origin.y + bubble.size.height;
+    let at = |x: f32, y: f32| image.get_pixel((x * scale) as u32, (y * scale) as u32).0;
+    let (left, right) = (bubble.origin.x, bubble.origin.x + bubble.size.width);
+    let (behind, fill) = (at(left - 3., bottom - 1.), at(left + 5., bubble.origin.y + bubble.size.height / 2.));
+    let apart = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).map(|(a, b)| a.abs_diff(b) as u32).sum::<u32>();
+    assert!(apart(fill, behind) > 20, "{fill:?} on {behind:?}");
+    for inset in 1..9 {
+        for x in [left + inset as f32, right - inset as f32] {
+            let pixel = at(x, bottom - 1.);
+            assert!(apart(pixel, behind) * 2 < apart(fill, behind), "a tail {inset} in from the corner of {bubble:?}");
+        }
+    }
+}
+
 fn sync_photo(cx: &mut HeadlessAppContext, host: &GpuiHost, message: messages_core::Message) {
     cx.update(|gcx| {
         host.update(gcx, |app| {
@@ -419,6 +444,7 @@ fn main() {
                 std::fs::write(dir.join(format!("{prefix}-resolved.png")), &capture.png).unwrap();
             }
             if label == "split-chat" {
+                no_tail_at_the_end_of_a_run(&mut cx, &host, window, size.0);
                 let video = bounds(&host, window, "att-demo-video-1").unwrap();
                 assert!((260.0..=262.0).contains(&video.size.width), "initial video width: {video:?}");
             }
