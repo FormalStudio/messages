@@ -191,6 +191,31 @@ Tailscale in userspace mode the agent only has to listen on loopback:
 { "tokenFile": "/var/run/secrets/messages-agent", "port": 1236, "host": "127.0.0.1", "keepFindMyOpen": false }
 ```
 
+## MCP server for coding agents
+
+`messages-mcp` lets an agent (Claude Code, Codex) read your messages over the
+[Model Context Protocol](https://modelcontextprotocol.io), above all the code a login just
+sent you by SMS. It only reads: it has no way to send, delete or mark as read.
+
+```
+cargo build --release -p messages-mcp
+claude mcp add --scope user messages -- "$PWD/target/release/messages-mcp"
+codex mcp add messages -- "$PWD/target/release/messages-mcp"
+```
+
+| Tool | |
+|---|---|
+| `wait_for_code` | waits for a verification code that arrives after `since` (default now) and returns it |
+| `latest_codes` | the codes of the last `minutes` (default 10) |
+| `recent_messages` | the newest messages, in every chat or one |
+| `search_messages` | messages that contain a text |
+| `list_chats` | chats with their names and last activity |
+
+It takes the server and password from the app's configuration, or from `MESSAGES_SERVER_URL`
+and `MESSAGES_SERVER_PASSWORD`, and asks the server directly, so the app can be open or
+closed. Where the Mac is only reachable through a proxy, set `ALL_PROXY` in the server's
+`env` (`socks5h://127.0.0.1:1055` for Tailscale in userspace mode).
+
 ## Keyboard
 
 | | |
@@ -216,7 +241,7 @@ bun run agent                                     # the Mac agent
 
 `crates/core` is the store, transport and BlueBubbles client with no UI
 dependencies. `crates/desktop` is the window on NativeDesktop, checked out beside this repo
-(`../nativedesktop`). `CLAUDE.md` has the architecture notes, `docs/nd-parity.md` what the
+(`../nativedesktop`). `crates/mcp` is the MCP server. `CLAUDE.md` has the architecture notes, `docs/nd-parity.md` what the
 port keeps of the GPUI build.
 
 ## License

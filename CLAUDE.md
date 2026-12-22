@@ -21,6 +21,13 @@ Cargo workspace for the client, Bun for the Mac agent.
   `root.rs` is the window and every command, one file per screen beside it; `bridge.rs` is
   the only piece that turns store events into view notifies; `rt.rs` runs core futures on
   tokio and hands results back through `nd::system::spawn`.
+- `crates/mcp` (binary `messages-mcp`): an MCP server over stdio that lets agents read
+  messages and wait for a verification code. It may never change anything: `reader.rs` is its
+  only HTTP client and takes a closed list of queries (`Read`), it uses the core's types and
+  mapping but not its `Transport` or store, and it opens no file of the app's cache, since the
+  core's client writes photos there. `tests/stdio.rs` holds it to all of that, down to which
+  routes are in the binary. What counts as a code is `codes.rs`: add the message that was read
+  wrong to its table.
 - `apps/mac-agent` (`@messages/mac-agent`): TypeScript, runs on the Mac.
 
 The seam is `MessagesStore`: the UI calls its methods and reads state under a
@@ -296,6 +303,7 @@ reset to 1 or SQLite refuses a read-only open (`localstorage.ts`).
 ```
 cargo run --release -p messages                        # against ~/.config/messages/config.json
 MESSAGES_DEMO=1 cargo run --release -p messages        # fixtures, no Mac needed
+cargo test -p messages-mcp                             # the MCP server, against a scripted BlueBubbles server
 cargo test --workspace                                 # core tests, the desktop unit tests and the audit
 ND_REAL=1 cargo test -p messages --test thread         # tier 3: the real window on the demo data
 bun run agent                                          # the Mac agent, on the Mac
