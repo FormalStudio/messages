@@ -5,8 +5,9 @@
 use std::cell::RefCell;
 
 use messages_core::notify::notification_body;
-use messages_core::store::Incoming;
-use messages_core::{chat_title, conversations::conversation_chats};
+use messages_core::chat_title;
+use messages_core::conversations::{conversation_chats, conversation_unread};
+use messages_core::store::{AppState, Incoming};
 use nd::prelude::*;
 use nd::system::{Notification, SystemEvent, Tray, TrayIcon, TrayMenuItem};
 
@@ -14,14 +15,17 @@ use crate::bridge::{self, Bridge};
 
 const TRAY: &str = "messages";
 
-/// The unread conversations the tray lists, None without a tray, so it is only rebuilt when they change.
-#[derive(Default)]
+/// Guid and title of each unread conversation, None without a tray.
+type Unread = Option<Vec<(String, String)>>;
+
+/// What the tray lists, so it is only rebuilt when that changes.
 struct TrayState {
-    shown: RefCell<Option<Vec<(String, String)>>>,
+    shown: RefCell<Unread>,
+    draw: fn(Unread),
 }
 
 pub fn install(cx: &mut App) {
-    cx.set_global(TrayState::default());
+    cx.set_global(TrayState { shown: RefCell::default(), draw: draw_tray });
     Bridge::on_incoming(cx, post);
     nd::system::on_event(&nd::system::system(), event);
 }
@@ -96,18 +100,23 @@ fn post(incoming: &Incoming, cx: &mut App) {
     });
 }
 
-/// Keeps the tray item in step with the unread count; called whenever the chat list changes.
+fn unread_conversations(state: &AppState) -> Vec<(String, String)> {
+    conversation_chats(state).iter().filter(|c| conversation_unread(state, &c.guid)).map(|c| (c.guid.clone(), chat_title(c))).collect()
+}
+
+/// Keeps the tray item in step with the unread conversations; called whenever a chat or the list changes.
 pub fn sync_tray(cx: &mut App) {
     let enabled = crate::settings::get(cx).tray;
-    let unread: Option<Vec<(String, String)>> = bridge::store(cx).filter(|_| enabled).map(|store| {
-        let state = store.state();
-        conversation_chats(&state).iter().filter(|c| c.unread).map(|c| (c.guid.clone(), chat_title(c))).collect()
-    });
+    let unread: Unread = bridge::store(cx).filter(|_| enabled).map(|store| unread_conversations(&store.state()));
     let Some(state) = cx.try_global::<TrayState>() else { return };
     if *state.shown.borrow() == unread {
         return;
     }
     state.shown.replace(unread.clone());
+    (state.draw)(unread);
+}
+
+fn draw_tray(unread: Unread) {
     let count = unread.as_ref().map(Vec::len);
     let system = nd::system::system();
     let Some(unread) = unread else {
@@ -144,5 +153,46 @@ fn unread_count_label(count: Option<usize>) -> String {
     match count {
         Some(n) if n > 0 => n.to_string(),
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use messages_core::demo::DemoTransport;
+    use messages_core::store::{StoreEvent, StoreOptions};
+    use messages_core::{Chat, MessagesStore};
+    use nd::test::TestApp;
+
+    #[test]
+    fn a_conversation_is_unread_when_any_of_its_chats_is() {
+        let chat = |guid: &str, unread| Arc::new(Chat { guid: guid.into(), unread, ..Chat::default() });
+        let mut state = AppState::new(Default::default());
+        state.chats = vec![chat("phone", false), chat("mail", true), chat("other", false)];
+        state.grouping.merged.insert("phone".into(), vec!["phone".into(), "mail".into()]);
+        state.grouping.primary_of = [("phone".into(), "phone".into()), ("mail".into(), "phone".into())].into();
+        let guids: Vec<String> = unread_conversations(&state).into_iter().map(|(guid, _)| guid).collect();
+        assert_eq!(guids, ["phone"]);
+    }
+
+    #[test]
+    fn the_tray_follows_a_change_to_one_chat() {
+        let mut cx = TestApp::new();
+        let runtime = crate::rt::handle();
+        let options = StoreOptions { reconcile_every_ms: Some(0), warm_chats: Some(0), ..StoreOptions::default() };
+        let store = MessagesStore::new(Arc::new(DemoTransport::new()), options, runtime.clone());
+        runtime.block_on(store.start());
+        cx.set_global(TrayState { shown: RefCell::default(), draw: |_| {} });
+        cx.set_global(bridge::StoreHandle(Some(store.clone())));
+        let shown = |cx: &mut App, guid: &str| {
+            Bridge::deliver(cx, Ok(StoreEvent::Chat(guid.to_owned())));
+            cx.global::<TrayState>().shown.borrow().as_ref().unwrap().iter().any(|(unread, _)| unread == guid)
+        };
+        let guid = conversation_chats(&store.state()).iter().find(|chat| !chat.unread).unwrap().guid.clone();
+        assert!(!shown(&mut cx, &guid));
+        runtime.block_on(store.mark_unread(&guid));
+        assert!(shown(&mut cx, &guid));
     }
 }

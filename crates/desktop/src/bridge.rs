@@ -159,9 +159,15 @@ impl Bridge {
                 for topic in Self::topics_for(cx, &event) {
                     Self::dispatch(cx, &topic);
                 }
+                if matches!(event, StoreEvent::ChatList | StoreEvent::Chat(_)) {
+                    crate::notify::sync_tray(cx);
+                }
             }
             // A lagged receiver missed events: every registered view repaints once.
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Self::dispatch_all(cx),
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                Self::dispatch_all(cx);
+                crate::notify::sync_tray(cx);
+            }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
         }
     }
