@@ -125,7 +125,7 @@ struct CodeSource {
     #[serde(skip_serializing_if = "Option::is_none")]
     contact_name: Option<String>,
     /// The site on the autofill line, as it is written there. Absent when the message does not
-    /// end in one.
+    /// end in one, or when what it names is not a plain domain.
     #[serde(skip_serializing_if = "Option::is_none")]
     domain: Option<String>,
     text: String,
@@ -221,13 +221,13 @@ fn sender_of(message: &Message) -> String {
 impl Candidate {
     fn new(found: Found, timing: Timing) -> Self {
         let sender = found.address().to_owned();
-        let Found { code, message, card } = found;
+        let Found { code, domain, message, card } = found;
         let (contact, contact_name) = match card {
             Card::Named(name) => (ContactState::Resolved, Some(name)),
             Card::None => (ContactState::None, None),
             Card::Unresolved => (ContactState::Unresolved, None),
         };
-        Candidate { code: code.code, time: stamp(message.date), timing, contact, untrusted: CodeSource { sender, contact_name, domain: code.domain, text: message.text } }
+        Candidate { code, time: stamp(message.date), timing, contact, untrusted: CodeSource { sender, contact_name, domain, text: message.text } }
     }
 }
 

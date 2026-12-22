@@ -7,8 +7,8 @@ use rmcp::schemars::{self, JsonSchema};
 use serde::Serialize;
 use tokio::time::{Instant, timeout_at};
 
-use crate::codes::{self, Code};
-use crate::reader::{Card, Cursor, Reader, TOO_FAR};
+use crate::codes;
+use crate::reader::{Card, Cursor, Reader, Received, TOO_FAR};
 
 const POLL: Duration = Duration::from_secs(1);
 /// How far outside the wait a time can be and still fit it: networks round, and are slow.
@@ -18,7 +18,9 @@ pub const NO_ANSWER: &str = "The Messages server did not answer within the timeo
 
 #[derive(Debug)]
 pub struct Found {
-    pub code: Code,
+    pub code: String,
+    /// Of the site on the autofill line.
+    pub domain: Option<String>,
     pub message: Message,
     pub card: Card,
 }
@@ -44,11 +46,11 @@ pub async fn look_up(reader: &Reader, found: &mut [Found], deadline: Instant) {
 
 /// The codes in `messages`, in the same order. Mine are none: those are codes I passed on.
 /// Gives way after each message, so a deadline around it holds however many there are.
-pub async fn codes_in(messages: Vec<Message>) -> Vec<Found> {
+pub async fn codes_in(messages: Vec<Received>) -> Vec<Found> {
     let mut found = Vec::new();
-    for message in messages.into_iter().filter(|message| !message.from_me) {
+    for Received { message, written } in messages.into_iter().filter(|received| !received.message.from_me) {
         if let Some(code) = codes::find(&message.text) {
-            found.push(Found { code, message, card: Card::Unresolved });
+            found.push(Found { code, domain: codes::site(&written), message, card: Card::Unresolved });
         }
         tokio::task::yield_now().await;
     }
@@ -95,7 +97,7 @@ pub async fn wait_for_code(reader: &Reader, cursor: Cursor, deadline: Instant) -
     loop {
         let missed = match answer {
             Ok(arrived) => {
-                let received = arrived.messages.iter().filter(|message| !message.from_me).count();
+                let received = arrived.messages.iter().filter(|received| !received.message.from_me).count();
                 let Ok(mut found) = timeout_at(deadline, codes_in(arrived.messages)).await else {
                     return Err("The timeout passed before all the messages were read. Call again with a longer one.".into());
                 };
@@ -133,7 +135,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_deadline_holds_while_codes_are_looked_for() {
-        let messages = (0..20_000).map(|n| Message { guid: n.to_string(), text: "the code of 1234 and 5678 again ".repeat(40), ..Message::default() }).collect();
+        let message = Message { text: "the code of 1234 and 5678 again ".repeat(40), ..Message::default() };
+        let messages = (0..20_000).map(|_| Received { message: message.clone(), written: String::new() }).collect();
         assert!(tokio::time::timeout(Duration::from_millis(50), codes_in(messages)).await.is_err());
     }
 

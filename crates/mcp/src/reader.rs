@@ -174,10 +174,17 @@ impl std::str::FromStr for Cursor {
     }
 }
 
+/// A message as it was first sent.
+pub struct Received {
+    pub message: Message,
+    /// Its text before the core took characters out of it.
+    pub written: String,
+}
+
 /// What the Mac got after a cursor.
 pub struct Arrived {
-    /// The messages as they were first sent, the last to arrive first.
-    pub messages: Vec<Message>,
+    /// The last to arrive first.
+    pub messages: Vec<Received>,
     /// The last row there was, whatever it was.
     pub end: Cursor,
 }
@@ -234,6 +241,10 @@ fn last(rows: &[RawMessage], row: i64) -> Result<i64, String> {
         return Err("The Messages server gave a message without its row number, so there is no telling which messages are new.".into());
     }
     Ok(rows.iter().map(|row| row.original_rowid).max().unwrap_or(row).max(row))
+}
+
+fn received(rows: &[RawMessage]) -> Vec<Received> {
+    rows.iter().filter(|row| original(row)).map(|row| Received { message: plain(row), written: row.text.clone().unwrap_or_default() }).collect()
 }
 
 fn name(messages: Vec<Message>, names: &ContactIndex) -> Vec<Message> {
@@ -334,7 +345,7 @@ impl Reader {
     }
 
     /// Every message as it was first sent, dated from `after` on, newest first.
-    pub async fn since(&self, after: Millis) -> Result<Vec<Message>, String> {
+    pub async fn since(&self, after: Millis) -> Result<Vec<Received>, String> {
         let mut rows: Vec<RawMessage> = Vec::new();
         loop {
             let (page, _) = self.page(json!({ "after": after }), MESSAGE_LIMIT, rows.len()).await?;
@@ -347,7 +358,7 @@ impl Reader {
         // One that arrives between two pages moves the rest down, so the next page repeats a row.
         let mut seen = HashSet::new();
         rows.retain(|row| seen.insert(row.guid.clone()));
-        Ok(rows.iter().filter(|row| original(row)).map(plain).collect())
+        Ok(received(&rows))
     }
 
     /// The rows after `row`, at most a full answer of them, and what time the server had. Asks for
@@ -387,7 +398,7 @@ impl Reader {
             }
         }
         rows.sort_by_key(|row| std::cmp::Reverse(row.original_rowid));
-        Ok(Arrived { messages: rows.iter().filter(|row| original(row)).map(plain).collect(), end: Cursor { row: end, time } })
+        Ok(Arrived { messages: received(&rows), end: Cursor { row: end, time } })
     }
 
     /// The last row there is. The server cannot be asked for it, so this takes the last of the

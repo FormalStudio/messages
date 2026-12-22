@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 use messages_core::config::ServerConfig;
 use messages_core::{Handle, Message, Service};
 use messages_mcp::reader::{Card, ROUTES, Reader};
-use messages_mcp::codes::Code;
 use messages_mcp::wait::{Found, look_up, wait_for_code};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -790,6 +789,20 @@ async fn a_candidate_comes_with_who_sent_it_and_the_site_as_they_are() {
     assert_eq!(counts(&found), [6, 0]);
 }
 
+/// The core takes the mark for an attachment out of a text, and what is left can be the domain of
+/// another site.
+#[tokio::test]
+async fn a_site_that_is_not_written_as_a_plain_domain_is_not_told() {
+    for (domain, told) in [("example.com", Some("example.com")), ("exam\u{fffc}ple.com", None), ("example.com\u{fffc}", None), ("example.com:80", None), ("ex\u{e4}mple.com", None)] {
+        let (_server, table, mut agent) = fixture(Vec::new()).await;
+        let cursor = agent.place().await;
+        table.lock().push(message("1", GROUP, "Example", &format!("{}\n@{domain} #111111", code("111111")), 0));
+        let found = agent.ask("wait_for_code", after(cursor, 20)).await;
+        assert_eq!((codes(&found), timings(&found)), (vec!["111111"], vec!["plausible"]), "{domain:?}");
+        assert_eq!(facts(&found), [("none", "Example", None, told)], "{domain:?}");
+    }
+}
+
 /// Without the address book anyone can be a contact, and that is not the same as being none.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sender_that_could_not_be_looked_up_is_unresolved() {
@@ -890,7 +903,7 @@ async fn a_name_from_an_earlier_read_does_not_say_who_sent_a_code() {
 
 fn found_from(address: String) -> Found {
     let sender = Some(Handle { address, service: Service::Sms, name: None, avatar: None });
-    Found { code: Code { code: "111111".into(), domain: None }, message: Message { sender, ..Message::default() }, card: Card::Unresolved }
+    Found { code: "111111".into(), domain: None, message: Message { sender, ..Message::default() }, card: Card::Unresolved }
 }
 
 /// More senders than there is time for: those after the deadline were not looked up, and are not

@@ -387,7 +387,7 @@ fn a_code_is_found_only_where_the_message_says_it_is_one() {
     let (mut cases, mut wrong) = (0, Vec::new());
     for (text, code) in expected {
         cases += 1;
-        let found = find(text).map(|found| found.code);
+        let found = find(text);
         if found.as_deref() != code {
             wrong.push(format!("{found:?} and not {code:?} in {text:?}"));
         }
@@ -419,6 +419,6 @@ fn an_autofill_line_counts_only_as_the_last_one_and_with_a_code_on_it() {
         ("Your code is 654321.\n@example.com #------", Some("654321")),
         ("See @example.com #123456", None),
     ] {
-        assert_eq!(find(text).map(|found| found.code).as_deref(), code, "{text:?}");
+        assert_eq!(find(text).as_deref(), code, "{text:?}");
     }
 }

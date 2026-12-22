@@ -8,14 +8,6 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Code {
-    /// As it goes in the login field: `123-456` is `123456`, and `G-123456` is too.
-    pub code: String,
-    /// The site named by an autofill line, `@apple.com #123456`, as it is written there.
-    pub domain: Option<String>,
-}
-
 fn re(pattern: &str) -> Regex {
     Regex::new(pattern).expect("a valid pattern")
 }
@@ -29,9 +21,9 @@ macro_rules! pattern {
 // The line iOS and Safari fill a code in from, which is the last one of the message:
 // https://wicg.github.io/sms-one-time-codes/
 pattern!(AUTOFILL, r"(?:^|\n)@[A-Za-z0-9.-]+\.[A-Za-z]{2,} #([A-Za-z0-9-]+)(?: [@%]\S+)?\s*$");
-// The site on a last line like that. Wider than what a code is taken from, so a site that is
-// written in an odd way is still told.
+// Where that line names its site.
 pattern!(SITE, r"(?:^|\n)[ \t]*@(\S+)[ \t]+#\S+(?:[ \t]+[@%]\S+)*\s*$");
+pattern!(DOMAIN, r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z](?:[A-Za-z0-9-]*[A-Za-z0-9])$");
 // The same anywhere else is an example of one.
 pattern!(LIKE_AUTOFILL, r"(?m)^\s*@\S+\s+#.*$");
 
@@ -309,16 +301,24 @@ fn for_something_else(text: &str, one: &Candidate) -> bool {
 /// Longer than any text message a service sends. More is someone's story, and slow to read.
 const LONGEST: usize = 2000;
 
-/// The code `text` was sent for, if it says that it was sent for one.
-pub fn find(text: &str) -> Option<Code> {
+/// The site named by the autofill line that `written` ends in, `@apple.com #123456`. None when
+/// that is not a domain and nothing else. `written` is the text as it was sent: with characters
+/// taken out, what is left can be the domain of another site.
+pub fn site(written: &str) -> Option<String> {
+    let line = SITE.captures(written)?;
+    DOMAIN.is_match(&line[1]).then(|| line[1].to_owned())
+}
+
+/// The code `text` was sent for, if it says that it was sent for one. As it goes in the login
+/// field: `123-456` is `123456`, and `G-123456` is too.
+pub fn find(text: &str) -> Option<String> {
     if text.len() > LONGEST || TAPBACK_TEXT.is_match(text) {
         return None;
     }
-    let domain = SITE.captures(text).map(|line| line[1].to_owned());
     if let Some(line) = AUTOFILL.captures(text)
         && let Some(code) = token(&line[1])
     {
-        return Some(Code { code, domain });
+        return Some(code);
     }
     let text = blank(&blank(&blank(text, &LIKE_AUTOFILL), &LINK), &OTHER_CODE);
     let offer = OFFER.is_match(&text);
@@ -332,7 +332,7 @@ pub fn find(text: &str) -> Option<Code> {
     let mut best = tied.into_iter().filter(|(tie, _)| *tie == surest).map(|(_, one)| one.code);
     let code = best.next()?;
     // "Code 1234, code 5678": nothing here can tell which one counts.
-    best.all(|other| other == code).then_some(Code { code, domain })
+    best.all(|other| other == code).then_some(code)
 }
 
 #[cfg(test)]
@@ -341,18 +341,33 @@ mod tests {
 
     #[test]
     fn names_the_site_of_an_autofill_line() {
-        let found = find("Your Apple Account code is: 123456.\n\n@apple.com #123456 %apple.com").unwrap();
-        assert_eq!(found, Code { code: "123456".into(), domain: Some("apple.com".into()) });
         for (line, domain) in [
             ("", None),
+            ("@apple.com #123456", Some("apple.com")),
             ("@Example-Login.co.uk #123456", Some("Example-Login.co.uk")),
             ("@idmsa.apple.com #123456 %apple.com", Some("idmsa.apple.com")),
+            ("@xn--exmple-cua.com #123456", Some("xn--exmple-cua.com")),
             ("@example.com #------", Some("example.com")),
-            ("@ex\u{e4}mple.com #123456", Some("ex\u{e4}mple.com")),
-            ("@example.com:8080  #123456 ", Some("example.com:8080")),
+            ("@example.com  #123456 \n", Some("example.com")),
             ("@example.com #123456\nThat was an example.", None),
+            // Not a domain, or not only one.
+            ("@ex\u{e4}mple.com #123456", None),
+            ("@exam\u{fffc}ple.com #123456", None),
+            ("@example.com\u{fffc} #123456", None),
+            ("\u{fffc}@example.com #123456", None),
+            ("@exam\u{200b}ple.com #123456", None),
+            ("@exam\u{fffd}ple.com #123456", None),
+            ("@example.com:8080 #123456", None),
+            ("@example.com/login #123456", None),
+            ("@example.com%apple.com #123456", None),
+            ("@ana@example.com #123456", None),
+            ("@example.com. #123456", None),
+            ("@.example.com #123456", None),
+            ("@-example.com #123456", None),
+            ("@example #123456", None),
+            ("@192.168.1.1 #123456", None),
         ] {
-            assert_eq!(find(&format!("Your code is 123456\n{line}")).unwrap().domain.as_deref(), domain, "{line}");
+            assert_eq!(site(&format!("Your code is 123456\n{line}")).as_deref(), domain, "{line:?}");
         }
     }
 
