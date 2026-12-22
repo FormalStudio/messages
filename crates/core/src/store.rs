@@ -366,6 +366,9 @@ const SEND_POLL: Duration = Duration::from_secs(10);
 /// How long `stop` waits for the answer to a send that is on its way. Past it the
 /// next store finds the send as one whose fate is not known.
 const STOP_GRACE: Duration = Duration::from_secs(5);
+const DELETED_ELSEWHERE: &str = "Not deleted: this conversation was deleted while another Mac or Apple Account was connected.";
+const DELETED_NOWHERE: &str = "Not deleted: the server does not say which Mac it is.";
+const DELETED_TOO_EARLY: &str = "Not deleted: there are new messages in this conversation.";
 const SEND_FOR_ANOTHER: &str = "Not sent: this message was written for another Mac or Apple Account. Try again to send it from this one.";
 const SEND_FOR_UNKNOWN: &str = "Not sent: this message does not say which Mac it was written for. Try again to send it from this one.";
 const SEND_UNPREPARED: &str = "Not sent: the file took too long to read. Try again, or delete it.";
@@ -689,6 +692,21 @@ impl OutboxItem {
     }
 }
 
+/// A chat deleted here that the server has not agreed to yet. It is out of the list, and
+/// its sends are held in the outbox until they go with it or come back.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PendingDeletion {
+    chat: Arc<Chat>,
+    /// The newest message there was to delete.
+    newest: Millis,
+    /// Where it was deleted.
+    account: Option<ServerIdentity>,
+    /// Its request is under way.
+    #[serde(skip)]
+    asking: bool,
+}
+
 /// What `flush_outbox` does next.
 enum Turn {
     /// Has its file made ready, beside the queue.
@@ -871,6 +889,7 @@ struct Private {
     outbox: VecDeque<OutboxItem>,
     /// By temp guid, for the oldest send of a chat at most.
     preparations: HashMap<String, Preparation>,
+    deleting: Vec<PendingDeletion>,
     flushing: bool,
     /// `watch_deadlines` runs.
     watching: bool,
@@ -892,6 +911,17 @@ struct Private {
     barrier: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
     batch_depth: usize,
     batched: Vec<StoreEvent>,
+}
+
+impl Private {
+    fn deleted(&self, chat_guid: &str) -> bool {
+        self.deleting.iter().any(|deletion| deletion.chat.guid == chat_guid)
+    }
+
+    /// Whether `item` is to go out as soon as it can.
+    fn waiting(&self, item: &OutboxItem) -> bool {
+        item.state == SendState::Queued && !self.deleted(&item.chat_guid)
+    }
 }
 
 impl MessagesStore {
@@ -1165,6 +1195,7 @@ impl MessagesStore {
             private.announced.before = before;
             private.read_locally = std::mem::take(&mut cached.read_at);
             private.account = cached.account.take();
+            private.deleting = std::mem::take(&mut cached.deleting);
         }
         *self.inner.directory.write() = Arc::new(ContactIndex::new(&contacts));
         self.inner.update(|state, events| {
@@ -1561,6 +1592,7 @@ impl MessagesStore {
                 if status == ConnectionStatus::Online {
                     let store = self.clone();
                     self.spawn(async move { store.flush_outbox().await });
+                    self.resolve_deletions();
                 }
                 if status == ConnectionStatus::Online && was_offline {
                     self.inner.wake.notify_waiters();
@@ -1670,6 +1702,7 @@ impl MessagesStore {
         self.note_reconcile(outcome.is_ok());
         self.inner.private.lock().reconciling = false;
         self.trim_messages();
+        self.resolve_deletions();
         let store = self.clone();
         self.spawn(async move { store.warm_threads().await });
         let store = self.clone();
@@ -2541,7 +2574,8 @@ impl MessagesStore {
 
     /// Port of `pendingSends`: sends still waiting for the server.
     pub fn pending_sends(&self) -> usize {
-        self.inner.private.lock().outbox.iter().filter(|item| !item.state.over()).count()
+        let private = self.inner.private.lock();
+        private.outbox.iter().filter(|item| if item.state == SendState::Queued { private.waiting(item) } else { !item.state.over() }).count()
     }
 
     /// One send at a time, in order. A send whose fate is not known holds back only its
@@ -2578,8 +2612,8 @@ impl MessagesStore {
         let state = self.inner.state.read();
         let mut guard = self.inner.private.lock();
         let private = &mut *guard;
-        let queued: HashSet<&str> = private.outbox.iter().filter(|item| item.state == SendState::Queued).map(|item| item.temp_guid.as_str()).collect();
-        private.preparations.retain(|temp_guid, _| queued.contains(temp_guid.as_str()));
+        let queued: HashSet<String> = private.outbox.iter().filter(|item| private.waiting(item)).map(|item| item.temp_guid.clone()).collect();
+        private.preparations.retain(|temp_guid, _| queued.contains(temp_guid));
         let queued = !queued.is_empty();
         if self.stopped() || state.status != ConnectionStatus::Online || !queued {
             private.flushing = false;
@@ -2588,7 +2622,7 @@ impl MessagesStore {
         let mut chats = HashSet::new();
         let oldest = private.outbox.iter().filter(|item| !item.state.over() && chats.insert(item.chat_guid.as_str()));
         let mut soonest: Option<tokio::time::Instant> = None;
-        for item in oldest.filter(|item| item.state == SendState::Queued) {
+        for item in oldest.filter(|item| private.waiting(item)) {
             if let Some(due) = item.due.filter(|due| *due > now) {
                 soonest = Some(soonest.map_or(due, |soonest| soonest.min(due)));
                 continue;
@@ -2623,7 +2657,10 @@ impl MessagesStore {
         };
         let here = answer.map(|info| info.identity()).unwrap_or_default();
         let now = tokio::time::Instant::now();
-        let queued: Vec<OutboxItem> = self.inner.private.lock().outbox.iter().filter(|item| item.state == SendState::Queued).cloned().collect();
+        let queued: Vec<OutboxItem> = {
+            let private = self.inner.private.lock();
+            private.outbox.iter().filter(|item| private.waiting(item)).cloned().collect()
+        };
         let mut same = false;
         for queued in &queued {
             let error = match queued.account.as_ref().map_or(Likeness::Untold, |meant| meant.compare(&here)) {
@@ -2727,7 +2764,7 @@ impl MessagesStore {
             let state = self.inner.state.read();
             let mut private = self.inner.private.lock();
             let same = private.account.as_ref().zip(begun.account.as_ref()).is_some_and(|(here, meant)| meant.compare(here) == Likeness::Same);
-            let still = same && !self.stopped() && state.status == ConnectionStatus::Online && private.link == link;
+            let still = same && !self.stopped() && state.status == ConnectionStatus::Online && private.link == link && !private.deleted(&begun.chat_guid);
             let mut queued = private.outbox.iter_mut().find(|queued| queued.temp_guid == begun.temp_guid);
             if let Some(queued) = &mut queued {
                 queued.writing = false;
@@ -2829,6 +2866,9 @@ impl MessagesStore {
             let Some(queued) = private.outbox.iter_mut().find(|queued| queued.temp_guid == item.temp_guid && queued.state == item.state) else { return };
             queued.state = end;
             let row = queued.row();
+            if private.deleted(&row.chat_guid) {
+                return;
+            }
             drop(private);
             self.inner.apply_message(state, events, row, Arrival::Local);
         });
@@ -3217,10 +3257,17 @@ impl MessagesStore {
         }
     }
 
-    /// Port of `deleteChat`. The row goes at once and comes back with an error if the server refuses.
+    /// Port of `deleteChat`. The row goes at once, with what waits in it, and comes back
+    /// with an error if the server refuses. Until it has answered the deletion is on disk.
     pub async fn delete_chat(&self, chat_guid: &str) {
-        let target = self.inner.update(|state, events| {
-            let target = state.chat(chat_guid).cloned()?;
+        let deleted = self.inner.update(|state, events| {
+            let Some(chat) = state.chat(chat_guid).cloned() else { return false };
+            let newest = state.messages.get(chat_guid).and_then(|rows| rows.iter().rev().find(|row| !row.local())).map_or(chat.last_activity, |row| row.date);
+            {
+                let mut private = self.inner.private.lock();
+                let account = private.account.clone();
+                private.deleting.push(PendingDeletion { chat, newest, account, asking: false });
+            }
             let next: Vec<Arc<Chat>> = state.chats.iter().filter(|chat| chat.guid != chat_guid).cloned().collect();
             if state.selected_chat.as_deref() == Some(chat_guid) {
                 state.selected_chat = next.first().map(|chat| chat.guid.clone());
@@ -3241,40 +3288,109 @@ impl MessagesStore {
                 push_event(events, StoreEvent::ComposerMode(chat_guid.to_owned()));
             }
             push_event(events, StoreEvent::Thread(chat_guid.to_owned()));
-            Some(target)
+            true
         });
-        let Some(target) = target else { return };
-        // What never left goes with the chat. The rest waits for the server to agree.
-        let withdrawn: Vec<OutboxItem> = {
+        if !deleted {
+            return;
+        }
+        self.inner.outbox_changed.notify_one();
+        match self.inner.save().await {
+            Ok(()) => self.resolve_deletion(chat_guid, false).await,
+            Err(error) => self.end_deletion(chat_guid, Err(format!("Not deleted: {error}"))).await,
+        }
+    }
+
+    /// Asks again about every chat whose deletion got no answer.
+    fn resolve_deletions(&self) {
+        let deleted: Vec<String> = self.inner.private.lock().deleting.iter().map(|deletion| deletion.chat.guid.clone()).collect();
+        for chat_guid in deleted {
+            let store = self.clone();
+            self.spawn(async move { store.resolve_deletion(&chat_guid, true).await });
+        }
+    }
+
+    async fn resolve_deletion(&self, chat_guid: &str, again: bool) {
+        let deletion = {
             let mut private = self.inner.private.lock();
-            let gone = |item: &OutboxItem| item.chat_guid == chat_guid && item.state == SendState::Queued;
-            let withdrawn = private.outbox.iter().filter(|item| gone(item)).cloned().collect();
-            private.outbox.retain(|item| !gone(item));
-            withdrawn
+            let Some(deletion) = private.deleting.iter_mut().find(|deletion| deletion.chat.guid == chat_guid && !deletion.asking) else { return };
+            deletion.asking = true;
+            deletion.clone()
         };
-        let answer = self.inner.transport.delete_chat(chat_guid).await;
-        if answer.is_ok() {
-            self.inner.private.lock().outbox.retain(|item| item.chat_guid != chat_guid);
+        let answer = tokio::select! {
+            biased;
+            () = self.until_stopped() => None,
+            answer = self.ask_deletion(&deletion, again) => answer,
+        };
+        match answer {
+            Some(answer) => self.end_deletion(chat_guid, answer).await,
+            None => {
+                let mut private = self.inner.private.lock();
+                private.deleting.iter_mut().filter(|deletion| deletion.chat.guid == chat_guid).for_each(|deletion| deletion.asking = false);
+            }
         }
-        if let Err(error) = answer {
-            self.inner.update(|state, events| {
-                let sends: Vec<OutboxItem> = {
-                    let mut private = self.inner.private.lock();
-                    private.outbox.extend(withdrawn);
-                    private.outbox.iter().filter(|item| item.chat_guid == chat_guid).cloned().collect()
-                };
-                if state.chat(chat_guid).is_none() {
-                    let mut next = state.chats.clone();
-                    next.push(target);
-                    self.inner.set_chats(state, events, next);
-                }
-                for item in sends {
-                    self.inner.apply_message(state, events, item.row(), Arrival::Local);
-                }
-                state.error = Some(error.to_string());
-                push_event(events, StoreEvent::Error);
-            });
+    }
+
+    /// None when there is still no saying. The request can have worked without an answer, so
+    /// one that is made `again` spares a chat that somebody has written in since.
+    async fn ask_deletion(&self, deletion: &PendingDeletion, again: bool) -> Option<Result<(), String>> {
+        let transport = &self.inner.transport;
+        let chat_guid = &deletion.chat.guid;
+        let unanswered = |error: TransportError| tracing::warn!("deletion: {error}");
+        let gone = |error: &TransportError| matches!(error, TransportError::Server { status: 404, .. });
+        let here = transport.server_info().await.map_err(unanswered).ok()?.identity();
+        match deletion.account.as_ref().map_or(Likeness::Untold, |meant| meant.compare(&here)) {
+            Likeness::Same => {}
+            Likeness::Silent => return Some(Err(DELETED_NOWHERE.to_owned())),
+            Likeness::Other | Likeness::Untold => return Some(Err(DELETED_ELSEWHERE.to_owned())),
         }
+        if again {
+            match transport.load_messages(chat_guid, LoadMessagesOptions { limit: PAGE, before: None, offset: 0 }).await {
+                Ok(page) if page.items.iter().any(|row| !row.from_me && row.date > deletion.newest) => return Some(Err(DELETED_TOO_EARLY.to_owned())),
+                Ok(_) => {}
+                Err(error) if gone(&error) => return Some(Ok(())),
+                Err(error) => {
+                    unanswered(error);
+                    return None;
+                }
+            }
+        }
+        match transport.delete_chat(chat_guid).await {
+            Ok(()) => Some(Ok(())),
+            Err(error) if gone(&error) => Some(Ok(())),
+            Err(error @ TransportError::Server { .. }) => Some(Err(error.to_string())),
+            Err(error) => {
+                unanswered(error);
+                None
+            }
+        }
+    }
+
+    /// Takes the sends of the chat along, or puts them back in it.
+    async fn end_deletion(&self, chat_guid: &str, answer: Result<(), String>) {
+        self.inner.update(|state, events| {
+            let (deletion, sends) = {
+                let mut private = self.inner.private.lock();
+                let Some(at) = private.deleting.iter().position(|deletion| deletion.chat.guid == chat_guid) else { return };
+                let deletion = private.deleting.remove(at);
+                if answer.is_ok() {
+                    private.outbox.retain(|item| item.chat_guid != chat_guid);
+                }
+                (deletion, private.outbox.iter().filter(|item| item.chat_guid == chat_guid).cloned().collect::<Vec<_>>())
+            };
+            let Err(error) = answer else {
+                state.messages.remove(chat_guid);
+                state.reach.remove(chat_guid);
+                return;
+            };
+            let mut next = state.chats.clone();
+            next.push(self.inner.with_prefs_arc(&deletion.chat));
+            self.inner.set_chats(state, events, next);
+            for item in sends {
+                self.inner.apply_message(state, events, item.row(), Arrival::Local);
+            }
+            state.error = Some(error);
+            push_event(events, StoreEvent::Error);
+        });
         self.inner.save_or_retry().await;
         let store = self.clone();
         self.spawn(async move { store.flush_outbox().await });
@@ -3333,6 +3449,7 @@ impl MessagesStore {
             }
         };
         let guid = chat.guid.clone();
+        self.inner.private.lock().deleting.retain(|deletion| deletion.chat.guid != guid);
         self.upsert_chat(chat);
         self.select_chat(Some(&guid)).await;
         Ok(())
@@ -3629,7 +3746,7 @@ impl Inner {
             let unplaced: HashSet<&str> = private.unplaced.iter().map(|(message, _)| message.guid.as_str()).collect();
             let announced = private.announced.order.iter().filter(|guid| !unplaced.contains(guid.as_str())).cloned().collect();
             let kept = snapshot_for_cache(&state, private.outbox.iter().cloned().collect(), private.read_locally.clone());
-            CachedState { account: private.account.clone(), announced, ..kept }
+            CachedState { account: private.account.clone(), announced, deleting: private.deleting.clone(), ..kept }
         }))
     }
 
@@ -3689,7 +3806,9 @@ impl Inner {
                 continue;
             }
             item.clamp_deadline(now_ms());
-            self.apply_message(state, events, item.row(), Arrival::Local);
+            if !self.private.lock().deleted(&item.chat_guid) {
+                self.apply_message(state, events, item.row(), Arrival::Local);
+            }
             self.private.lock().outbox.push_back(item);
         }
     }
@@ -3812,9 +3931,13 @@ impl Inner {
         }
     }
 
-    /// Replaces the whole list: sorts it, reports rows whose Arc changed and
-    /// whether membership or order did, then regroups.
+    /// Replaces the whole list, without what was deleted here: sorts it, reports rows
+    /// whose Arc changed and whether membership or order did, then regroups.
     fn set_chats(&self, state: &mut AppState, events: &mut Vec<StoreEvent>, mut next: Vec<Arc<Chat>>) {
+        {
+            let private = self.private.lock();
+            next.retain(|chat| !private.deleted(&chat.guid));
+        }
         sort_chats(&mut next);
         let same_order = next.len() == state.chats.len() && next.iter().zip(&state.chats).all(|(a, b)| a.guid == b.guid);
         if same_order {
@@ -4299,6 +4422,7 @@ mod tests {
         hanging_files: Vec<PathBuf>,
         mark_read_calls: Vec<String>,
         delete_failure: Option<TransportError>,
+        delete_calls: Vec<String>,
         rename_failure: Option<TransportError>,
         cancel_failure: Option<TransportError>,
         /// Holds a delete, a rename or the chat list open, so a test can look at the state in between.
@@ -4374,6 +4498,7 @@ mod tests {
                 hanging_files: Vec::new(),
                 mark_read_calls: Vec::new(),
                 delete_failure: None,
+                delete_calls: Vec::new(),
                 rename_failure: None,
                 cancel_failure: None,
                 action_delay_ms: 0,
@@ -4604,8 +4729,8 @@ mod tests {
             Ok(PathBuf::from(fake.attachment_source.clone().unwrap_or_else(|| format!("/cache/{attachment_guid}.jpg"))))
         }
 
-        async fn create_chat(&self, _addresses: &[String], _first_message: &str, _service: Option<Service>) -> TransportResult<Chat> {
-            unsupported()
+        async fn create_chat(&self, addresses: &[String], _first_message: &str, _service: Option<Service>) -> TransportResult<Chat> {
+            Ok(chat(&addresses[0], now_ms()))
         }
 
         async fn mark_read(&self, chat_guid: &str) -> TransportResult<()> {
@@ -4613,9 +4738,15 @@ mod tests {
             Ok(())
         }
 
-        async fn delete_chat(&self, _chat_guid: &str) -> TransportResult<()> {
+        async fn delete_chat(&self, chat_guid: &str) -> TransportResult<()> {
+            self.lock().delete_calls.push(chat_guid.to_owned());
             self.delay().await;
-            self.lock().delete_failure.clone().map_or(Ok(()), Err)
+            let mut fake = self.lock();
+            if let Some(failure) = fake.delete_failure.clone() {
+                return Err(failure);
+            }
+            fake.chats.retain(|chat| chat.guid != chat_guid);
+            Ok(())
         }
 
         async fn schedule_text(&self, chat_guid: &str, text: &str, send_at: Millis) -> TransportResult<ScheduledMessage> {
@@ -5545,6 +5676,262 @@ mod tests {
                 assert_eq!((transport.lock().send_calls.len(), store.pending_sends()), (1, 0));
             }
             assert_eq!(transport.lock().send_calls, ["waiting"]);
+            store.stop().await;
+        }
+
+        fn refusal() -> Option<TransportError> {
+            Some(TransportError::Server { status: 500, message: "chat.db is locked".into() })
+        }
+
+        fn listed(store: &MessagesStore, chat_guid: &str) -> bool {
+            store.state().chat(chat_guid).is_some()
+        }
+
+        /// Chat `a` with a refused and a queued send, deleted, with the answer still to come.
+        async fn deleting(transport: &Arc<FakeTransport>, dir: &crate::dedupe::tests::TestDir) -> (MessagesStore, tokio::task::JoinHandle<()>) {
+            let cache = Some(Arc::new(StateCache::new(&dir.join("cache"))));
+            let store = started(transport, StoreOptions { cache, warm_chats: Some(0), ..options() }).await;
+            transport.lock().send_failures = VecDeque::from([Failure::Server]);
+            store.send("a", "refused", None);
+            until("the refusal", || store.pending_sends() == 0).await;
+            offline(transport);
+            settle(&store).await;
+            store.send("a", "waiting", None);
+            transport.lock().action_delay_ms = 3_600_000;
+            let answer = tokio::spawn({
+                let store = store.clone();
+                async move { store.delete_chat("a").await }
+            });
+            until("the request", || transport.lock().delete_calls.len() == 1).await;
+            (store, answer)
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_deletion_without_an_answer_at_quit_is_asked_again_by_whoever_comes_next() {
+            for (refused, takes_over) in [(true, false), (false, false), (true, true), (false, true)] {
+                let dir = crate::dedupe::tests::TestDir::new("deleting");
+                let transport = FakeTransport::new(vec![chat("a", 1000), chat("b", 900)]);
+                let (store, answer) = deleting(&transport, &dir).await;
+                let kept = std::fs::read_to_string(dir.join("cache/state.json")).unwrap();
+                assert!(kept.contains("\"deleting\":[{") && kept.contains("waiting") && kept.contains("\"refused\""), "{kept}");
+
+                transport.lock().action_delay_ms = 0;
+                transport.lock().delete_failure = if refused { refusal() } else { None };
+                let cache = Some(Arc::new(StateCache::new(&dir.join("cache"))));
+                let next = StoreOptions { cache, warm_chats: Some(0), after: takes_over.then(|| store.clone()), ..options() };
+                if !takes_over {
+                    store.stop().await;
+                    // A launch that finds no server leaves it all as it is.
+                    let cache = Some(Arc::new(StateCache::new(&dir.join("cache"))));
+                    let unconnected = store_with(&transport, StoreOptions { cache, ..options() });
+                    unconnected.restore().await;
+                    assert!(!listed(&unconnected, "a") && !unconnected.state().messages.contains_key("a"));
+                    assert_eq!((unconnected.pending_sends(), temps(&unconnected).len()), (0, 2));
+                    unconnected.stop().await;
+                }
+                let store = started(&transport, next).await;
+                tokio::time::timeout(Duration::from_secs(60), answer).await.expect("the deletion to end with its store").unwrap();
+                until("the answer", || store.inner.private.lock().deleting.is_empty()).await;
+                until("the sends", || store.pending_sends() == 0).await;
+                settle(&store).await;
+                assert_eq!(transport.lock().delete_calls, ["a", "a"]);
+                assert_eq!(listed(&store, "a"), refused);
+                if refused {
+                    assert_eq!(transport.lock().send_calls, ["refused", "waiting"]);
+                    assert_eq!(errors(&store, "a").iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>(), ["refused"]);
+                    assert_eq!(store.state().error.as_deref(), Some("chat.db is locked"));
+                } else {
+                    assert_eq!(transport.lock().send_calls, ["refused"]);
+                    assert!(temps(&store).is_empty() && !store.state().messages.contains_key("a"));
+                }
+                store.stop().await;
+                let left = StateCache::new(&dir.join("cache")).load().await.unwrap();
+                assert!(left.deleting.is_empty());
+                assert_eq!(left.outbox.len(), usize::from(refused));
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_deletion_that_gets_no_answer_stands_until_one_comes() {
+            let dir = crate::dedupe::tests::TestDir::new("unanswered");
+            let transport = FakeTransport::new(vec![chat("a", 1000), chat("b", 900)]);
+            transport.lock().messages = vec![message("a", "hello", 1000, false)];
+            let (store, answer) = deleting(&transport, &dir).await;
+            transport.lock().action_delay_ms = 0;
+            transport.lock().delete_failure = Some(TransportError::Network("timed out".into()));
+            tokio::time::advance(Duration::from_secs(3600)).await;
+            answer.await.unwrap();
+            store.refresh_chats().await.unwrap();
+            transport.emit(TransportEvent::Chat(chat("a", 1000)));
+            settle(&store).await;
+            assert!(!listed(&store, "a"));
+            assert_eq!((store.pending_sends(), temps(&store).len()), (0, 2));
+
+            online(&transport);
+            until("another request", || transport.lock().delete_calls.len() > 1).await;
+            settle(&store).await;
+            assert!(!listed(&store, "a") && transport.lock().send_calls == ["refused"]);
+
+            // This one had worked after all.
+            transport.lock().delete_failure = Some(TransportError::Server { status: 404, message: "Chat does not exist!".into() });
+            store.reconcile().await;
+            until("the answer", || store.inner.private.lock().deleting.is_empty()).await;
+            settle(&store).await;
+            assert_eq!((temps(&store).len(), transport.lock().send_calls.len(), store.state().error.clone()), (0, 1, None));
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn the_only_chat_there_is_goes_once_the_connection_is_back() {
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            let store = started(&transport, StoreOptions { warm_chats: Some(0), ..options() }).await;
+            offline(&transport);
+            settle(&store).await;
+            transport.lock().delete_failure = Some(TransportError::Unsent("connection refused".into()));
+            store.delete_chat("a").await;
+            assert!(store.state().chats.is_empty() && store.state().error.is_none());
+            transport.lock().delete_failure = None;
+            online(&transport);
+            until("the answer", || store.inner.private.lock().deleting.is_empty()).await;
+            assert_eq!(transport.lock().delete_calls.len(), 2);
+            assert!(transport.lock().chats.is_empty());
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_deletion_is_not_repeated_where_it_would_take_something_else() {
+            for (case, error) in [("written in", DELETED_TOO_EARLY), ("other mac", DELETED_ELSEWHERE), ("no name", DELETED_NOWHERE)] {
+                let dir = crate::dedupe::tests::TestDir::new("not-again");
+                let transport = FakeTransport::new(vec![chat("a", 1000), chat("b", 900)]);
+                transport.lock().messages = vec![message("a", "hello", 1000, false)];
+                let (store, answer) = deleting(&transport, &dir).await;
+                store.stop().await;
+                answer.await.unwrap();
+                transport.lock().action_delay_ms = 0;
+                match case {
+                    "written in" => transport.lock().messages.push(message("a", "are you there", 2000, false)),
+                    "other mac" => transport.lock().server_info = mac("me", "studio"),
+                    _ => transport.lock().server_info.computer = None,
+                }
+                let cache = Some(Arc::new(StateCache::new(&dir.join("cache"))));
+                let store = started(&transport, StoreOptions { cache, warm_chats: Some(0), ..options() }).await;
+                until("the chat", || listed(&store, "a")).await;
+                assert_eq!((transport.lock().delete_calls.len(), store.state().error.as_deref()), (1, Some(error)), "{case}");
+                assert_eq!(errors(&store, "a")[0].0, "refused", "{case}");
+                store.stop().await;
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_send_put_back_by_a_refused_deletion_stays_here_when_the_account_changed_meanwhile() {
+            let dir = crate::dedupe::tests::TestDir::new("deleting-account");
+            let transport = FakeTransport::new(vec![chat("a", 1000), chat("b", 900)]);
+            transport.lock().server_info = mac("me", "mac");
+            let (store, answer) = deleting(&transport, &dir).await;
+            transport.lock().server_info = mac("you", "mac");
+            transport.emit(TransportEvent::Server(mac("you", "mac")));
+            online(&transport);
+            settle(&store).await;
+            store.send("b", "from the new account", None);
+            until("the send", || store.pending_sends() == 0).await;
+            transport.lock().delete_failure = refusal();
+            tokio::time::advance(Duration::from_secs(3600)).await;
+            answer.await.unwrap();
+            until("the verdict", || store.pending_sends() == 0).await;
+            settle(&store).await;
+            assert_eq!(transport.lock().send_calls, ["refused", "from the new account"]);
+            assert!(errors(&store, "a").contains(&("waiting".to_owned(), SEND_FOR_ANOTHER.to_owned())));
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_chat_deleted_while_its_send_is_written_down_holds_the_send() {
+            let dir = crate::dedupe::tests::TestDir::new("deleting-attempt");
+            let transport = FakeTransport::new(vec![chat("a", 1000), chat("b", 900)]);
+            let cache = Some(Arc::new(StateCache::new(&dir.join("cache"))));
+            let store = started(&transport, StoreOptions { cache, warm_chats: Some(0), ..options() }).await;
+            offline(&transport);
+            settle(&store).await;
+            store.send("a", "careful", None);
+            until("the disk", || std::fs::read_to_string(dir.join("cache/state.json")).is_ok_and(|state| state.contains("careful"))).await;
+            let busy = store.inner.options.cache.as_ref().unwrap().hold().await;
+            online(&transport);
+            settle(&store).await;
+            assert!(matches!(store.inner.private.lock().outbox[0].state, SendState::Attempted { .. }));
+            transport.lock().delete_failure = refusal();
+            transport.lock().action_delay_ms = 1000;
+            let deleting = store.delete_chat("a");
+            tokio::pin!(deleting);
+            assert!(futures_util::poll!(deleting.as_mut()).is_pending());
+            drop(busy);
+            until("the request", || {
+                assert!(futures_util::FutureExt::now_or_never(deleting.as_mut()).is_none());
+                transport.lock().delete_calls.len() == 1
+            })
+            .await;
+            assert_eq!((transport.lock().send_calls.len(), store.inner.private.lock().outbox[0].state.clone()), (0, SendState::Queued));
+            deleting.await;
+            until("the send", || store.pending_sends() == 0).await;
+            assert_eq!(transport.lock().send_calls, ["careful"]);
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_send_that_runs_out_of_time_in_a_deleted_chat_says_so_once_the_chat_is_back() {
+            let dir = crate::dedupe::tests::TestDir::new("deleting-expired");
+            let transport = FakeTransport::new(vec![chat("a", 1000), chat("b", 900)]);
+            let cache = Some(Arc::new(StateCache::new(&dir.join("cache"))));
+            let store = started(&transport, StoreOptions { cache, warm_chats: Some(0), ..options() }).await;
+            transport.lock().send_failures = VecDeque::from([Failure::LostReply]);
+            store.send("a", "lost", None);
+            until("the attempt", || transport.lock().send_calls.len() == 1).await;
+            settle(&store).await;
+            transport.lock().delete_failure = refusal();
+            transport.lock().action_delay_ms = 3_600_000;
+            let deleting = tokio::spawn({
+                let store = store.clone();
+                async move { store.delete_chat("a").await }
+            });
+            until("the request", || transport.lock().delete_calls.len() == 1).await;
+            run_out(&store).await;
+            assert!(!store.state().messages.contains_key("a"));
+            tokio::time::advance(Duration::from_secs(3600)).await;
+            deleting.await.unwrap();
+            assert_eq!(errors(&store, "a"), [("lost".to_owned(), SEND_UNCONFIRMED.to_owned())]);
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_deletion_the_disk_refuses_does_not_happen() {
+            let dir = crate::dedupe::tests::TestDir::new("deleting-disk");
+            let transport = FakeTransport::new(vec![chat("a", 1000), chat("b", 900)]);
+            let cache = Some(Arc::new(StateCache::new(&dir.join("cache"))));
+            let store = started(&transport, StoreOptions { cache, warm_chats: Some(0), ..options() }).await;
+            store.inner.save().await.unwrap();
+            std::fs::remove_dir_all(dir.join("cache")).unwrap();
+            std::fs::write(dir.join("cache"), b"").unwrap();
+            store.delete_chat("a").await;
+            assert!(listed(&store, "a") && transport.lock().delete_calls.is_empty());
+            assert!(store.state().error.as_deref().is_some_and(|error| error.starts_with("Not deleted")));
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_chat_started_again_is_no_longer_to_be_deleted() {
+            let dir = crate::dedupe::tests::TestDir::new("deleting-again");
+            let transport = FakeTransport::new(vec![chat("a", 1000), chat("b", 900)]);
+            transport.lock().messages = vec![message("a", "hello", 1000, false)];
+            let (store, answer) = deleting(&transport, &dir).await;
+            transport.lock().action_delay_ms = 0;
+            transport.lock().delete_failure = Some(TransportError::Network("timed out".into()));
+            tokio::time::advance(Duration::from_secs(3600)).await;
+            answer.await.unwrap();
+            store.create_chat(&["a".into()], "hello again").await.unwrap();
+            assert!(listed(&store, "a"));
+            online(&transport);
+            until("the send", || store.pending_sends() == 0).await;
+            settle(&store).await;
+            assert_eq!((listed(&store, "a"), transport.lock().delete_calls.len()), (true, 1));
             store.stop().await;
         }
 

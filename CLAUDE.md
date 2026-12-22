@@ -133,8 +133,17 @@ What happens in every state (`-` is nothing, "waits" is `Attempted` until its de
 | Another agent url or token | - | - | - | - | - |
 | Try Again | not offered | not offered | not offered | a new send for the server there is now | same |
 | Delete | not offered | not offered | not offered | gone | gone |
-| Its chat is deleted here | gone, back when the server refuses | gone once the server agrees | same | same | same |
+| Its chat is deleted here | held, out of sight: gone once the server agrees or has no such chat, back when it refuses | goes on, out of sight; then the same | same | same | same |
+| The deletion gets no answer | held; the server is asked again on every Online and every pass | goes on | goes on | same | same |
+| Quit, another server or a crash before the deletion is answered | held, and so is the chat; the next launch asks again | waits | waits | same | same |
+| The deletion is refused after another account was seen | back, then Failed, never left | - | back, goes on | back | back |
 | Its chat is gone from the server's list | the chat stays while it holds the send | same | same | same | same |
+
+A deleted chat stays on disk with the identity it was deleted under (`PendingDeletion`,
+beside the outbox) until the server has answered, and `set_chats` keeps it out of the list
+meanwhile. A lost answer can be to a deletion that worked, so a second request goes only to
+the same Mac and account, and only while nobody has written in the chat since; otherwise
+the chat comes back and says why. So it does when the disk refuses to write the deletion down.
 
 `Unsent` is the one error that proves nothing left, so it is only what a request on a
 connection of its own says when that connection was not made: sends have a client that

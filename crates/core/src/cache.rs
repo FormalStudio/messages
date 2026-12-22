@@ -42,7 +42,10 @@ pub struct CachedState {
     pub contacts: Arc<Vec<Contact>>,
     /// Sends that had not reached the server when the snapshot was taken.
     #[serde(default)]
-    pub outbox: Vec<crate::store::OutboxItem>,
+    pub(crate) outbox: Vec<crate::store::OutboxItem>,
+    /// Chats deleted here while the server has not agreed yet. They are not among `chats`.
+    #[serde(default)]
+    pub(crate) deleting: Vec<crate::store::PendingDeletion>,
     /// Chats read here and the newest message date that read covered.
     #[serde(default)]
     pub read_at: HashMap<String, Millis>,
@@ -176,7 +179,7 @@ async fn flush(shared: &Arc<Shared>) {
     }
 }
 
-/// A write with sends in it always waits for the disk: a rename that lands before the
+/// A write with sends or deletions in it always waits for the disk: a rename that lands before the
 /// data does would leave an empty file after a power cut.
 async fn write_out(shared: &Shared, snapshot: Snapshot, sync: bool) -> std::io::Result<()> {
     let writing = shared.writing.clone().lock_owned().await;
@@ -186,7 +189,7 @@ async fn write_out(shared: &Shared, snapshot: Snapshot, sync: bool) -> std::io::
     let state = snapshot();
     let file = shared.file.clone();
     let temp = shared.temp.clone();
-    let sync = sync || !state.outbox.is_empty();
+    let sync = sync || !state.outbox.is_empty() || !state.deleting.is_empty();
     let write = move || {
         let _writing = writing;
         write(&file, &temp, &state, sync)
@@ -226,7 +229,7 @@ fn write(file: &Path, temp: &Path, state: &CachedState, sync: bool) -> std::io::
 /// Keeps the last 100 settled messages per paged chat, without gaps between them
 /// (rows of any other came off the socket one by one); sends still in flight travel
 /// in `outbox` instead, so they come back as queued rows and not as ghosts.
-pub fn snapshot_for_cache(state: &AppState, outbox: Vec<crate::store::OutboxItem>, read_at: HashMap<String, Millis>) -> CachedState {
+pub(crate) fn snapshot_for_cache(state: &AppState, outbox: Vec<crate::store::OutboxItem>, read_at: HashMap<String, Millis>) -> CachedState {
     let mut messages = HashMap::with_capacity(state.messages.len());
     for (guid, list) in &state.messages {
         let Some(reach) = state.reach.get(guid) else { continue };
@@ -250,6 +253,7 @@ pub fn snapshot_for_cache(state: &AppState, outbox: Vec<crate::store::OutboxItem
         messages,
         contacts: state.contacts.clone(),
         outbox,
+        deleting: Vec::new(),
         read_at,
         account: None,
         announced: Vec::new(),
@@ -308,7 +312,7 @@ mod tests {
         let dir = temp_dir("debounce");
         let cache = StateCache::new(&dir);
         let snapshot = |n: i64| -> Snapshot {
-            Box::new(move || CachedState { version: VERSION, synced_at: n, cursor: None, selected_chat: None, chats: vec![], messages: HashMap::new(), contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new(), account: None, announced: vec![] })
+            Box::new(move || CachedState { version: VERSION, synced_at: n, cursor: None, selected_chat: None, chats: vec![], messages: HashMap::new(), contacts: Arc::new(vec![]), outbox: vec![], deleting: vec![], read_at: HashMap::new(), account: None, announced: vec![] })
         };
         cache.schedule(snapshot(1));
         cache.schedule(snapshot(2));
@@ -378,7 +382,7 @@ mod tests {
                 .collect();
             messages.insert(chat.guid.clone(), rows);
         }
-        let state = CachedState { version: VERSION, synced_at: 0, cursor: None, selected_chat: None, chats, messages, contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new(), account: None, announced: vec![] };
+        let state = CachedState { version: VERSION, synced_at: 0, cursor: None, selected_chat: None, chats, messages, contacts: Arc::new(vec![]), outbox: vec![], deleting: vec![], read_at: HashMap::new(), account: None, announced: vec![] };
         let bytes = serde_json::to_vec(&state).unwrap();
         let started = std::time::Instant::now();
         let runs = 20;
