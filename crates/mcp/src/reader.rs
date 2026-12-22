@@ -5,6 +5,7 @@
 //! it allows. The core's transport is not used for the same reason, and because it saves
 //! photos into the app's cache.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,7 +30,7 @@ const PAGE: u32 = 100;
 /// How far `messages` reads on when most of a page is tapbacks.
 const PAGES: u32 = 10;
 /// The most the server gives in one answer.
-pub const MESSAGE_LIMIT: u32 = 1000;
+const MESSAGE_LIMIT: u32 = 1000;
 
 macro_rules! routes {
     ($($name:ident: $method:ident $path:literal,)+) => {
@@ -226,9 +227,19 @@ impl Reader {
         Ok(Look { messages: raw.iter().map(|raw| to_message(raw, None, &MapOptions::default())).collect(), skew })
     }
 
-    /// Everything dated from `after` on by the server's clock, newest first, up to `MESSAGE_LIMIT`.
+    /// Everything dated from `after` on by the server's clock, newest first.
     pub async fn since(&self, after: Millis) -> Result<Look, String> {
-        let look = self.page(None, &SearchFilters { after: Some(after), ..SearchFilters::default() }, MESSAGE_LIMIT, 0).await?;
+        let filters = SearchFilters { after: Some(after), ..SearchFilters::default() };
+        let mut look = self.page(None, &filters, MESSAGE_LIMIT, 0).await?;
+        let mut last = look.messages.len();
+        while last == MESSAGE_LIMIT as usize {
+            let page = self.page(None, &filters, MESSAGE_LIMIT, look.messages.len() as u32).await?;
+            last = page.messages.len();
+            look.messages.extend(page.messages);
+        }
+        // One that arrives between two pages moves the rest down, so the next page repeats a row.
+        let mut seen = HashSet::new();
+        look.messages.retain(|message| seen.insert(message.guid.clone()));
         if look.skew.abs() > MAX_SKEW {
             let side = if look.skew > 0 { "ahead of" } else { "behind" };
             return Err(format!("The clock of the Mac is {} minutes {side} the one here, so what is new cannot be told. Set the wrong one right.", look.skew.abs() / 60_000));

@@ -377,6 +377,18 @@ async fn a_clock_that_is_hours_off_is_an_error() {
 }
 
 #[tokio::test]
+async fn a_code_under_a_full_page_is_found() {
+    for newer in [999, 1000, 1001] {
+        let mut rows: Vec<Value> = (0..newer).map(|n| message(&format!("talk{n}"), GROUP, "+34600000002", "hello", 1000)).collect();
+        rows.push(message("code", APPLE, "Apple", &code("111111"), 3000));
+        let (_server, _, mut agent) = fixture(rows).await;
+        let found = agent.ask("wait_for_code", json!({ "since": now() - 8000, "timeout_seconds": 3 })).await;
+        assert_eq!(codes(&found), ["111111"], "under {newer}");
+        assert_eq!(codes(&agent.ask("latest_codes", json!({})).await), ["111111"], "under {newer}");
+    }
+}
+
+#[tokio::test]
 async fn a_code_of_another_service_is_passed_over() {
     let (_server, _, mut agent) = fixture(vec![
         message("1", APPLE, "+34600000009", &code("111111"), 3000),
