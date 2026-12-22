@@ -372,9 +372,8 @@ impl Sidebar {
         } else {
             PINNED_LIST_PICTURE
         };
-        // The list's selection on the sidebar: libadwaita's tenth of the text colour, WinUI's
-        // subtle fill, which on Fluent carries its accent pill under the name.
         let list_selection = theme.hover(theme.surface.sidebar);
+        let native = cx.backend().retains_frames();
         let cell = |chat: &Arc<Chat>| {
             let unread = store.as_ref().is_some_and(|s| conversation_unread(&s.state(), &chat.guid));
             let selected = self.selected.as_deref() == Some(chat.guid.as_str());
@@ -387,7 +386,7 @@ impl Sidebar {
             let guid = chat.guid.clone();
             let menu_chat = chat.clone();
             let name_color = match look {
-                ui::Look::Mac if selected => theme.accent_container.fg,
+                ui::Look::Mac if selected && native => theme.accent_container.fg,
                 ui::Look::Mac => theme.text.secondary,
                 _ => theme.text.primary,
             };
@@ -403,7 +402,8 @@ impl Sidebar {
                 .relative()
                 .rounded(if look == ui::Look::Mac { px(12.) } else { theme.radius.md })
                 .when(look == ui::Look::Adwaita && !selected, |cell| cell.hover(|style| style.bg(list_selection)))
-                .when(selected, |cell| cell.bg(if look == ui::Look::Mac { theme.accent } else { list_selection }))
+                .when(selected && native, |cell| cell.bg(theme.accent))
+                .when(selected && !native, |cell| cell.child(list_selection_target()))
                 .on_tap(move |_, window, cx| Self::open(&guid, window, cx))
                 .context_menu(move |menu, _, _| chat_menu(menu, &menu_chat, true))
                 .child(div().relative().child(ui::chat_avatar(chat, picture)).when(unread, |cell| {
@@ -435,13 +435,6 @@ impl Sidebar {
                         .max_w_full()
                         .text_color(name_color)
                         .into_any_element()
-                })
-                .when(selected && look == ui::Look::Fluent, |cell| {
-                    cell.child(
-                        h_flex().absolute().bottom(px(2.)).left_0().right_0().justify_center().child(
-                            div().w(px(16.)).h(px(3.)).rounded_full().bg(theme.accent),
-                        ),
-                    )
                 })
                 .into_any_element()
         };
@@ -813,13 +806,14 @@ impl Render for Sidebar {
             rows.push((Item::Note, hasher.finish()));
         }
         self.list.set_items_versioned(rows, cx);
-        if self.selected != selected {
-            self.selected = selected.clone();
-            match selected {
-                Some(guid) => self.list.set_selected(vec![Item::Chat(guid)], cx),
-                None => self.list.set_selected(Vec::new(), cx),
+        self.selected = selected;
+        let active = self.selected.as_ref().map(|guid| {
+            if !cx.backend().retains_frames() && self.pinned.iter().any(|chat| chat.guid == *guid) {
+                Item::Pinned
+            } else {
+                Item::Chat(guid.clone())
             }
-        }
+        });
 
         let theme = cx.theme().clone();
         let show_tips = look != ui::Look::Adwaita
@@ -895,8 +889,8 @@ impl Render for Sidebar {
                 list("chats", &self.list, cx.processor(Self::row))
                     .inset()
                     .estimated_row_height(px(if look == ui::Look::Mac { ROW_HEIGHT } else { LIST_ROW }))
-                    .selection(Selection::single())
-                    // The pinned grid is no row to select: its cells open their chats.
+                    .selected_opt(active)
+                    // Only the individual tiles can open a pinned chat.
                     .selectable(|item, _| !matches!(item, Item::Pinned | Item::ResultsHeader | Item::Note))
                     .on_select(cx.listener(|_, e: &SelectEvent<Item>, window, cx| match &e.key {
                         Item::Chat(guid) => Self::open(guid, window, cx),
