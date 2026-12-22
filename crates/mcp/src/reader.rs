@@ -31,6 +31,10 @@ const PAGE: u32 = 100;
 const PAGES: u32 = 10;
 /// The most the server gives in one answer.
 const MESSAGE_LIMIT: u32 = 1000;
+/// How many row numbers a wait reads on from its cursor. Numbers can be missing by the thousands,
+/// so without a limit a few messages could take more requests than a wait has time for.
+const MAX_SPAN: i64 = 5000;
+pub const TOO_FAR: &str = "That `cursor` is too far back: the last message is more than 5000 row numbers past it. Call `now` again, and have the service send a new code after that.";
 
 macro_rules! routes {
     ($($name:ident: $method:ident $path:literal,)+) => {
@@ -293,14 +297,16 @@ impl Reader {
     /// later is after `end`. An answer that is not full is all there is at one moment. The server
     /// only sorts by date, and rows that come in between two pages of that can push one across the
     /// edge unseen. So more than one answer is read by row number, in ranges that fit in one.
+    /// `TOO_FAR` when that is more than `MAX_SPAN` numbers.
     pub async fn beyond(&self, row: i64) -> Result<Arrived, String> {
         let full = |rows: &[RawMessage]| rows.len() >= MESSAGE_LIMIT as usize;
+        let near = |end: i64| if end - row > MAX_SPAN { Err(TOO_FAR.to_owned()) } else { Ok(end) };
         let (mut rows, time) = self.after(row).await?;
-        let mut end = last(&rows, row)?;
+        let mut end = near(last(&rows, row)?)?;
         if full(&rows) {
             loop {
                 let (newer, _) = self.after(end).await?;
-                end = last(&newer, end)?;
+                end = near(last(&newer, end)?)?;
                 if !full(&newer) {
                     break;
                 }
@@ -326,7 +332,7 @@ impl Reader {
         let (rows, time) = self.page(json!({}), PAGE, 0).await?;
         let mut row = last(&rows, 0)?;
         loop {
-            let end = self.beyond(row).await?.end.row;
+            let end = last(&self.after(row).await?.0, row)?;
             if end == row {
                 return Ok(Cursor { row, time });
             }

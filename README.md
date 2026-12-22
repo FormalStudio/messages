@@ -246,7 +246,8 @@ from a sender whose clock is off.
 
 `wait_for_code` looks once a second, and each look is one `POST /api/v1/message/query` for the
 rows after the cursor. When there are 1000 or more, it finds the last one first and then reads up
-to it, 1000 row numbers to a request. A code that is found costs one
+to it, 1000 row numbers to a request. A cursor more than 5000 row numbers back is refused, with
+the advice to call `now` again, so a look is never more than 11 requests. A code that is found costs one
 `GET /api/v1/contact` when the address book is more than 10 minutes old. A wait of 50 seconds without
 a code is about 50 requests. `now` is two, and one more for every 1000 messages that were
 synced late.

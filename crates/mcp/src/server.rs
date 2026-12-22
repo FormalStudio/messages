@@ -292,7 +292,8 @@ struct LatestCodes {
 #[serde(deny_unknown_fields)]
 struct WaitForCode {
     /// What `now` gave right before you made the service send the code, or the `cursor` of the
-    /// last answer. Only messages the Mac got after it are looked at.
+    /// last answer. Only messages the Mac got after it are looked at. One that is more than 5000
+    /// row numbers back is refused: call `now` again.
     cursor: String,
     /// 1 to 300. Defaults to 50. After a timeout call again with the `cursor` of the answer.
     timeout_seconds: Option<u64>,

@@ -8,7 +8,7 @@ use serde::Serialize;
 use tokio::time::{Instant, timeout_at};
 
 use crate::codes::{self, Code};
-use crate::reader::{Card, Cursor, Reader};
+use crate::reader::{Card, Cursor, Reader, TOO_FAR};
 
 const POLL: Duration = Duration::from_secs(1);
 /// How far outside the wait a time can be and still fit it: networks round, and are slow.
@@ -107,6 +107,8 @@ pub async fn wait_for_code(reader: &Reader, cursor: Cursor, deadline: Instant) -
                 }
                 None
             }
+            // Waiting does not bring it nearer.
+            Err(error) if error == TOO_FAR => return Err(error),
             Err(error) => Some(error),
         };
         // From the same row each time: the text of a row can follow the row.

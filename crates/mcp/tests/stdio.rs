@@ -586,6 +586,60 @@ async fn a_code_under_a_full_page_is_found() {
     }
 }
 
+/// chat.db can miss numbers by the thousands, so a few rows can be far apart.
+#[tokio::test]
+async fn a_cursor_too_far_back_is_refused_after_a_few_requests() {
+    let at = |row: i64, mut message: Value| {
+        message["originalROWID"] = json!(row);
+        message
+    };
+    let last = |row: i64| at(row, message("code", APPLE, "Apple", &code("111111"), 1000));
+    // A full answer of rows, with gaps, and then the last one.
+    let sparse = |step: i64, end: i64| (1..=1200).map(|n| at(n * step, message(&format!("talk{n}"), GROUP, "+34600000002", "hello", 60_000))).chain([last(end)]).collect::<Vec<_>>();
+    for (what, rows, near) in [
+        ("one row at the limit", vec![last(5007)], true),
+        ("one row past it", vec![last(5008)], false),
+        ("one row far away", vec![last(900_000)], false),
+        ("many rows up to the limit", sparse(4, 5007), true),
+        ("many rows and one past it", sparse(4, 5008), false),
+        ("many rows far apart", sparse(700, 900_000), false),
+    ] {
+        let (server, table, mut agent) = fixture(rows).await;
+        if near {
+            assert_eq!(codes(&agent.ask("wait_for_code", after("c7.0", 15)).await), ["111111"], "{what}");
+        } else {
+            let started = Instant::now();
+            let result = agent.call("wait_for_code", after("c7.0", 15)).await;
+            assert_eq!(result["isError"], true, "{what}: {result}");
+            let error = result.to_string();
+            assert!(error.contains("`now`") && !error.contains("111111") && !error.contains("structuredContent"), "{what}: {error}");
+            assert!(started.elapsed() < Duration::from_secs(10), "{what}");
+        }
+        let asked = server.requests.lock().iter().filter(|request| request.path() == "/api/v1/message/query").count();
+        assert!(asked <= 11, "{what}: {asked} requests");
+        // `now` is not held to it, and what comes after it is found.
+        let cursor = agent.place().await;
+        let next = table.lock().iter().filter_map(|row| row["originalROWID"].as_i64()).max().unwrap() + 1;
+        table.lock().push(at(next, message("new", APPLE, "Apple", &code("222222"), 0)));
+        assert_eq!(codes(&agent.ask("wait_for_code", after(cursor, 15)).await), ["222222"], "{what}");
+    }
+}
+
+/// The rest of the wait is no use then.
+#[tokio::test]
+async fn a_cursor_that_falls_too_far_back_ends_the_wait() {
+    let (_server, table, mut agent) = fixture(Vec::new()).await;
+    let started = Instant::now();
+    let id = agent.send("tools/call", json!({ "name": "wait_for_code", "arguments": after(START, 18) })).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let mut row = message("far", APPLE, "Apple", &code("111111"), 0);
+    row["originalROWID"] = json!(5001);
+    table.lock().push(row);
+    let answer = agent.read().await;
+    assert_eq!((&answer["id"], &answer["result"]["isError"]), (&json!(id), &json!(true)));
+    assert!(started.elapsed() < Duration::from_secs(12), "{:?}", started.elapsed());
+}
+
 /// The server sorts by date. A code that comes in after an answer goes on a page that was already
 /// read, and an old message synced after the code on one that was not.
 #[tokio::test]
