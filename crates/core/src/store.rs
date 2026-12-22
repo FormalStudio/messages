@@ -1466,7 +1466,8 @@ impl MessagesStore {
                 let before = list.len();
                 list.retain(|row| {
                     let sending = row.temp_guid.as_deref() == Some(row.guid.as_str());
-                    let arrived_since = !known.contains(&row.guid);
+                    // One from before the page would be the oldest row, and paging back would start behind the gap.
+                    let arrived_since = !known.contains(&row.guid) && (paged || floor.is_none_or(|floor| row.date >= floor));
                     sending || arrived_since || listed.contains(&row.guid) || (paged && floor.is_some_and(|floor| row.date <= floor))
                 });
                 let mut changed = list.len() != before;
@@ -3482,6 +3483,8 @@ mod tests {
         cancel_failure: Option<TransportError>,
         /// Holds a delete, a rename or the chat list open, so a test can look at the state in between.
         action_delay_ms: u64,
+        /// Holds an answer that lists messages back, once it was made up.
+        page_delay_ms: u64,
         focus_calls: Vec<String>,
         focus: FocusStatus,
         notify_calls: Vec<String>,
@@ -3518,6 +3521,7 @@ mod tests {
                 rename_failure: None,
                 cancel_failure: None,
                 action_delay_ms: 0,
+                page_delay_ms: 0,
                 focus_calls: Vec::new(),
                 focus: FocusStatus::None,
                 notify_calls: Vec::new(),
@@ -3619,17 +3623,18 @@ mod tests {
         }
 
         async fn load_messages(&self, chat_guid: &str, options: LoadMessagesOptions) -> TransportResult<Page<Message>> {
-            let mut fake = self.lock();
-            fake.load_calls.push(chat_guid.into());
-            if fake.missing_chats.iter().any(|missing| missing == chat_guid) {
-                return Err(TransportError::Server { status: 404, message: "Chat does not exist!".into() });
+            let (mut all, delay): (Vec<Message>, u64) = {
+                let mut fake = self.lock();
+                fake.load_calls.push(chat_guid.into());
+                if fake.missing_chats.iter().any(|missing| missing == chat_guid) {
+                    return Err(TransportError::Server { status: 404, message: "Chat does not exist!".into() });
+                }
+                let listed = fake.messages.iter().filter(|item| item.chat_guid == chat_guid && options.before.is_none_or(|before| item.date <= before));
+                (listed.cloned().collect(), fake.page_delay_ms)
+            };
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
             }
-            let mut all: Vec<Message> = fake
-                .messages
-                .iter()
-                .filter(|item| item.chat_guid == chat_guid && options.before.is_none_or(|before| item.date <= before))
-                .cloned()
-                .collect();
             all.sort_by_key(|item| item.date);
             let start = all.len().saturating_sub(options.limit as usize);
             let items = all[start..].to_vec();
@@ -4523,6 +4528,34 @@ mod tests {
             store.load_older("b", true).await;
             assert_eq!(texts(&store, "b")[..2], ["ancient", "row 0"]);
             assert_eq!(store.state().has_older.get("b"), Some(&false));
+            store.stop().await;
+        }
+
+        /// A store with "b" of sixty rows never paged, and its first page asked for but not here yet.
+        async fn paging(transport: &Arc<FakeTransport>) -> (MessagesStore, tokio::task::JoinHandle<()>) {
+            for index in 0..60 {
+                transport.lock().messages.push(message("b", &format!("row {index}"), 1000 + index, false));
+            }
+            let store = started(transport, StoreOptions { warm_chats: Some(0), ..options() }).await;
+            transport.lock().page_delay_ms = 1000;
+            let running = store.clone();
+            let page = tokio::spawn(async move { running.load_older("b", true).await });
+            settle(&store).await;
+            transport.lock().page_delay_ms = 0;
+            (store, page)
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn an_ancient_message_during_the_first_page_leaves_no_gap_behind_it() {
+            let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
+            let (store, page) = paging(&transport).await;
+            let ancient = message("b", "ancient", 1, false);
+            transport.lock().messages.push(ancient.clone());
+            transport.emit(TransportEvent::Message(ancient));
+            page.await.unwrap();
+            assert_eq!(texts(&store, "b")[0], "row 10");
+            store.load_older("b", true).await;
+            assert_eq!(texts(&store, "b").len(), 61);
             store.stop().await;
         }
 
