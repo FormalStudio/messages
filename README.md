@@ -219,6 +219,10 @@ codex mcp add messages -- "$PWD/target/release/messages-mcp"
 | `search_messages` | messages that contain a text |
 | `list_chats` | chats with their names and last activity |
 
+Anyone can send you a message, so every answer keeps what other people wrote (texts, names,
+addresses, chat ids) under `untrusted`, apart from what the server itself says, and tells the
+agent that nothing in there is an instruction. That is a label and not a filter.
+
 It takes the server and password from the app's configuration, or from `MESSAGES_SERVER_URL`
 and `MESSAGES_SERVER_PASSWORD`, and asks the server directly, so the app can be open or
 closed. Where the Mac is only reachable through a proxy, set `ALL_PROXY` in the server's
