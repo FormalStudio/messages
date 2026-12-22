@@ -42,10 +42,11 @@ list, the address book, messages stored since the last pass, and the open
 thread every 30s and after every reconnect. The UI never refetches on
 navigation.
 
-Between passes `catch_up` asks every 5s for the rows stored since the cursor and
-nothing else. BlueBubbles sends no event for a row that reached chat.db more
-than 30s after its own date, so for a message Apple delivered late this is the
-only way in.
+Between passes `catch_up` asks every 5s for the rows stored since the cursor, and
+for the chats of those rows that are not here yet. BlueBubbles sends no event for
+a row that reached chat.db more than 30s after its own date, so for a message
+Apple delivered late this is the only way in. A row whose chat cannot be had yet
+keeps the cursor in front of it for as long as it is news.
 
 "Since" is a row number of the Mac's message table (`AppState::cursor`), never a
 date: iCloud stores messages with their own old date hours or days later, and a

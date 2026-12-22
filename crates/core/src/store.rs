@@ -820,6 +820,13 @@ pub enum Arrival {
     History,
 }
 
+/// News from a chat that is not here yet.
+struct Unplaced {
+    message: Arc<Message>,
+    target: Option<Arc<Message>>,
+    arrival: Arrival,
+}
+
 /// The messages last announced, by this run or one before it. A thread can let go of a
 /// row and read it again, and the server sends some twice, so the rows cannot say what
 /// was news before.
@@ -894,7 +901,7 @@ struct Private {
     focus_checked_at: HashMap<String, Millis>,
     announced: Announced,
     /// News from chats that are not here yet.
-    unplaced: VecDeque<(Arc<Message>, Option<Arc<Message>>)>,
+    unplaced: VecDeque<Unplaced>,
     /// Every change up to here, by the Mac's clock, was left to paging the threads
     /// again, and so was every change dated later than that moment. From then on a date
     /// that is still to come is not asked for until it has: what a clock that runs ahead
@@ -1910,12 +1917,16 @@ impl MessagesStore {
         let Some(start) = self.inner.state.read().cursor.as_ref().map(|cursor| cursor.row) else { return Ok(true) };
         let mut from = start;
         let mut asked = HashSet::new();
+        let mut held = false;
         while left > 0 {
             if self.stopped() || !self.online() {
                 return Ok(false);
             }
             // Deleted messages leave holes; one this wide is not worth walking.
             if from - start > REPAGE_ROWS as i64 * 2 {
+                if held {
+                    break;
+                }
                 let latest = self.inner.transport.latest_row().await?;
                 self.follow_from(latest);
                 break;
@@ -1924,11 +1935,23 @@ impl MessagesStore {
             let page = self.inner.transport.load_rows(from, through).await?;
             left = left.saturating_sub(page.len() as u64);
             from = through;
-            let Some(last) = page.last().map(|last| RowCursor { row: last.row, guid: Some(last.message.guid.clone()) }) else { continue };
+            if page.is_empty() {
+                continue;
+            }
+            let rows: Vec<RowCursor> = page.iter().map(|stored| RowCursor { row: stored.row, guid: Some(stored.message.guid.clone()) }).collect();
             self.fetch_unknown_chats(&page, &mut asked).await;
             self.apply_swept(page.into_iter().map(|stored| stored.message).collect(), Arrival::CatchUp);
-            self.inner.state.write().cursor = Some(last);
-            self.inner.schedule_cache();
+            if held {
+                continue;
+            }
+            // News that waits for its chat is only in memory: the next look, or the next launch, has to find its row again.
+            let waiting = self.inner.waiting_for_chat();
+            let settled = rows.iter().position(|row| row.guid.as_ref().is_some_and(|guid| waiting.contains(guid)));
+            held = settled.is_some();
+            if let Some(last) = rows.into_iter().take(settled.unwrap_or(usize::MAX)).next_back() {
+                self.inner.state.write().cursor = Some(last);
+                self.inner.schedule_cache();
+            }
         }
         Ok(true)
     }
@@ -3685,7 +3708,7 @@ impl Inner {
         Some(Box::new(move || {
             let state = me.state.read();
             let private = me.private.lock();
-            let unplaced: HashSet<&str> = private.unplaced.iter().map(|(message, _)| message.guid.as_str()).collect();
+            let unplaced: HashSet<&str> = private.unplaced.iter().map(|waiting| waiting.message.guid.as_str()).collect();
             let announced = private.announced.order.iter().filter(|guid| !unplaced.contains(guid.as_str())).cloned().collect();
             let kept = snapshot_for_cache(&state, private.outbox.iter().filter(|item| !item.discarded).cloned().collect(), private.read_locally.clone());
             CachedState { server_account: private.account.clone(), announced, ..kept }
@@ -3867,7 +3890,7 @@ impl Inner {
             }
             // Its row comes with a page, which is not where news comes from.
             if is_news(&self.private.lock(), &message, arrival, true, false) {
-                self.announce(state, events, Arc::new(self.named_message(message.clone())), None);
+                self.announce(state, events, Arc::new(self.named_message(message.clone())), None, arrival);
             }
             if let Some((_, held)) = self.private.lock().paging.get_mut(&message.chat_guid) {
                 held.push(message);
@@ -4030,7 +4053,7 @@ impl Inner {
         let target = state.find_message(&message.chat_guid, &reaction.target_guid).cloned();
         let sender = self.reaction_sender(state, message);
         if arrival == Arrival::Socket && !message.from_me && !reaction.removed {
-            self.announce(state, events, Arc::new(Message { sender: sender.clone(), ..message.clone() }), target.clone());
+            self.announce(state, events, Arc::new(Message { sender: sender.clone(), ..message.clone() }), target.clone(), arrival);
         }
         match target {
             Some(target) => {
@@ -4056,7 +4079,7 @@ impl Inner {
     }
 
     /// Every message is news once, also when nobody was to be told because its chat is muted.
-    fn announce(&self, state: &AppState, events: &mut Vec<StoreEvent>, message: Arc<Message>, target: Option<Arc<Message>>) {
+    fn announce(&self, state: &AppState, events: &mut Vec<StoreEvent>, message: Arc<Message>, target: Option<Arc<Message>>, arrival: Arrival) {
         let mut private = self.private.lock();
         if !private.announced.insert(&message.guid) {
             return;
@@ -4065,12 +4088,18 @@ impl Inner {
             Some(chat) if !chat.muted => events.push(StoreEvent::Incoming(Incoming { chat: chat.clone(), message, target })),
             Some(_) => {}
             None => {
-                private.unplaced.push_back((message, target));
+                private.unplaced.push_back(Unplaced { message, target, arrival });
                 if private.unplaced.len() > ANNOUNCED {
                     private.unplaced.pop_front();
                 }
             }
         }
+    }
+
+    /// What is still news once its chat comes. A chat that never does holds nothing up for longer than that.
+    fn waiting_for_chat(&self) -> HashSet<String> {
+        let private = self.private.lock();
+        private.unplaced.iter().filter(|waiting| is_young(&waiting.message)).map(|waiting| waiting.message.guid.clone()).collect()
     }
 
     /// Announces what came in for a chat before the chat itself did, unless it is
@@ -4081,10 +4110,14 @@ impl Inner {
         if private.unplaced.is_empty() {
             return;
         }
-        let (placed, unplaced) = std::mem::take(&mut private.unplaced).into_iter().partition(|(message, _)| state.chat(&message.chat_guid).is_some());
+        let (placed, unplaced) = std::mem::take(&mut private.unplaced).into_iter().partition(|waiting| state.chat(&waiting.message.chat_guid).is_some());
         private.unplaced = unplaced;
         let placed: VecDeque<_> = placed;
-        for (message, target) in placed {
+        for Unplaced { message, target, arrival } in placed {
+            // It was young when it was found, which can be a while ago.
+            if arrival == Arrival::CatchUp && !is_young(&message) {
+                continue;
+            }
             let last = state.chat(&message.chat_guid).and_then(|chat| chat.last_message.as_ref());
             let read = state.find_message(&message.chat_guid, &message.guid).is_some_and(|row| row.date_read.is_some())
                 || last.is_some_and(|last| last.date >= message.date && (last.from_me || last.date_read.is_some()))
@@ -4227,7 +4260,7 @@ impl Inner {
                 // A re-read that brings back what is already here must not touch state at all.
                 if *existing == merged {
                     if is_news(&self.private.lock(), &existing, arrival, false, false) {
-                        self.announce(state, events, existing, None);
+                        self.announce(state, events, existing, None, arrival);
                     }
                     return followup;
                 }
@@ -4267,7 +4300,7 @@ impl Inner {
             _ => {}
         }
         if news {
-            self.announce(state, events, message.clone(), None);
+            self.announce(state, events, message.clone(), None, arrival);
         }
         if is_new && !message.from_me {
             for member in conversation_members(&state.grouping, &chat_guid) {
@@ -8003,6 +8036,51 @@ mod tests {
             transport.lock().messages.push(message("b", "written on the phone", now_ms() - 40_000, true));
             store.catch_up().await;
             assert_eq!(store.state().chat("b").unwrap().last_message.as_ref().unwrap().text, "written on the phone");
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn news_that_waits_for_its_chat_survives_a_relaunch() {
+            let dir = crate::dedupe::tests::TestDir::new("waits");
+            let cache = || StoreOptions { cache: Some(Arc::new(StateCache::new(&dir.join("cache")))), warm_chats: Some(0), ..options() };
+            let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
+            let store = started(&transport, cache()).await;
+            let mut events = store.events();
+            let late = now_ms() - 60_000;
+            transport.lock().messages.extend([message("b", "before", late, false), message("new", "waits", late, false), message("b", "after", late + 1, false)]);
+            for _ in 0..2 {
+                store.catch_up().await;
+                settle(&store).await;
+            }
+            assert_eq!(announced(&mut events), ["before", "after"]);
+            assert_eq!(store.inner.state.read().cursor.as_ref().unwrap().row, 1);
+            store.stop().await;
+
+            transport.lock().chats.push(chat("new", 0));
+            let store = store_with(&transport, cache());
+            let mut events = store.events();
+            store.start().await;
+            store.reconcile().await;
+            settle(&store).await;
+            assert_eq!(announced(&mut events), ["waits"]);
+            assert_eq!(store.inner.state.read().cursor.as_ref().unwrap().row, 3);
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn what_waited_for_its_chat_too_long_is_no_news_and_holds_nothing_up() {
+            let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
+            let store = started(&transport, StoreOptions { warm_chats: Some(0), ..options() }).await;
+            let mut events = store.events();
+            transport.lock().messages.push(message("new", "nearly old", now_ms() - 105_000, false));
+            store.catch_up().await;
+            assert_eq!(store.inner.state.read().cursor.as_ref().unwrap().row, 0);
+            tokio::time::sleep(Duration::from_secs(16)).await;
+            store.catch_up().await;
+            assert_eq!(store.inner.state.read().cursor.as_ref().unwrap().row, 1);
+            transport.emit(TransportEvent::Chat(chat("new", 0)));
+            settle(&store).await;
+            assert_eq!(announced(&mut events), [""; 0]);
             store.stop().await;
         }
 
