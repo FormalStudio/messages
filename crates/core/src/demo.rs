@@ -811,7 +811,7 @@ impl Transport for DemoTransport {
             private_api: true,
             helper_connected: true,
             icloud_account: Some("you@icloud.com".into()),
-            ..ServerInfo::default()
+            computer: Some("you@demo".into()),
         })
     }
 

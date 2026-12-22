@@ -944,7 +944,7 @@ pub fn to_chat(raw: &RawChat, options: &MapOptions<'_>) -> Chat {
     }
 }
 
-pub fn to_server_info(raw: &RawServerInfo, origin: String) -> ServerInfo {
+pub fn to_server_info(raw: &RawServerInfo) -> ServerInfo {
     ServerInfo {
         version: raw.server_version.clone(),
         macos_version: Some(raw.os_version.clone()),
@@ -952,7 +952,6 @@ pub fn to_server_info(raw: &RawServerInfo, origin: String) -> ServerInfo {
         helper_connected: raw.helper_connected,
         icloud_account: raw.detected_icloud.clone().filter(|account| !account.is_empty()),
         computer: raw.computer_id.clone().filter(|computer| !computer.is_empty()),
-        origin,
     }
 }
 
@@ -1235,7 +1234,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            to_server_info(&raw, "http://mac:1234".into()),
+            to_server_info(&raw),
             ServerInfo {
                 version: "1.9.4".into(),
                 macos_version: Some("14.5".into()),
@@ -1243,7 +1242,6 @@ mod tests {
                 helper_connected: true,
                 icloud_account: Some("user@icloud.com".into()),
                 computer: Some("user@mac.local".into()),
-                origin: "http://mac:1234".into(),
             }
         );
     }
@@ -1254,7 +1252,7 @@ mod tests {
             "os_version": "14.5", "server_version": "1.9.4", "private_api": false, "helper_connected": false, "detected_icloud": "",
         }))
         .unwrap();
-        assert_eq!(to_server_info(&raw, String::new()).icloud_account, None);
+        assert_eq!(to_server_info(&raw).icloud_account, None);
     }
 
     // toHandle

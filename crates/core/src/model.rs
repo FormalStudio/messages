@@ -364,40 +364,59 @@ pub struct ServerInfo {
     /// User and host name of the Mac.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub computer: Option<String>,
-    /// Scheme, host and port it answered at.
-    #[serde(default)]
-    pub origin: String,
 }
 
 impl ServerInfo {
     pub fn identity(&self) -> ServerIdentity {
-        ServerIdentity { account: self.icloud_account.clone(), computer: self.computer.clone(), origin: self.origin.clone() }
+        ServerIdentity { account: self.icloud_account.clone(), computer: self.computer.clone() }
     }
 }
 
-/// Whose messages a server sends.
+/// Whose messages a server sends: an account on a Mac. Its address is no part of that,
+/// since a tunnel can lead to another Mac tomorrow.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerIdentity {
     #[serde(default)]
     pub account: Option<String>,
     #[serde(default)]
     pub computer: Option<String>,
-    pub origin: String,
+}
+
+/// How the server there is now compares to the one something was meant for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Likeness {
+    Same,
+    Other,
+    /// Nobody wrote down enough about the one it was meant for.
+    Untold,
+    /// The one there is now does not say enough.
+    Silent,
 }
 
 impl ServerIdentity {
-    /// Whether both are one account on one Mac. The Mac can change its address, and its
-    /// name with the network it is on, but not both; and only where a server does
-    /// not say who it is does the address alone count.
-    pub fn is_same(&self, other: &Self) -> bool {
-        let both = |a: &Option<String>, b: &Option<String>| a.as_ref().zip(b.as_ref()).map(|(a, b)| a == b);
-        let (account, computer) = (both(&self.account, &other.account), both(&self.computer, &other.computer));
-        match account {
-            Some(false) => false,
-            Some(true) => computer == Some(true) || self.origin == other.origin,
-            None => computer.unwrap_or(self.origin == other.origin),
+    /// `here` against this one, for which both have to name the Mac.
+    pub fn compare(&self, here: &Self) -> Likeness {
+        let mac = |identity: &Self| identity.computer.as_deref().map(mac_name);
+        match (mac(self), mac(here)) {
+            (None, _) => Likeness::Untold,
+            (_, None) => Likeness::Silent,
+            (Some(then), Some(now)) if then != now => Likeness::Other,
+            _ => match (&self.account, &here.account) {
+                (then, now) if then == now => Likeness::Same,
+                (None, _) => Likeness::Untold,
+                (_, None) => Likeness::Silent,
+                _ => Likeness::Other,
+            },
         }
     }
+}
+
+/// The server puts `user@host` together from what macOS says at that moment, and there the
+/// network the Mac is on decides what follows the first dot.
+fn mac_name(computer: &str) -> String {
+    let (user, host) = computer.rsplit_once('@').unwrap_or(("", computer));
+    let name = if host.parse::<std::net::IpAddr>().is_ok() { host } else { host.split('.').next().unwrap_or(host) };
+    format!("{user}@{}", name.to_lowercase())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -524,21 +543,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_server_is_the_same_by_account_and_mac_and_by_address_only_when_it_says_neither() {
-        let server = |account: &str, computer: &str, origin: &str| {
+    fn a_server_is_the_same_by_account_and_mac_and_never_by_address() {
+        let server = |account: &str, computer: &str| {
             let known = |value: &str| (!value.is_empty()).then(|| value.to_owned());
-            ServerIdentity { account: known(account), computer: known(computer), origin: origin.into() }
+            ServerIdentity { account: known(account), computer: known(computer) }
         };
-        let mine = server("me", "me@mac", "http://mac");
-        assert!(mine.is_same(&mine));
-        assert!(mine.is_same(&server("me", "me@mac", "http://tunnel")), "it moved");
-        assert!(mine.is_same(&server("me", "me@mac.lan", "http://mac")), "its name moved");
-        assert!(mine.is_same(&server("", "me@mac", "http://tunnel")));
-        assert!(mine.is_same(&server("", "", "http://mac")));
-        assert!(!mine.is_same(&server("you", "me@mac", "http://mac")));
-        assert!(!mine.is_same(&server("me", "me@studio", "http://studio")));
-        assert!(!mine.is_same(&server("", "me@studio", "http://mac")));
-        assert!(!mine.is_same(&server("", "", "http://studio")));
+        let mine = server("me", "me@mac.local");
+        for (here, expected) in [
+            (server("me", "me@mac.local"), Likeness::Same),
+            (server("me", "me@Mac.office.lan"), Likeness::Same),
+            (server("me", "me@studio.local"), Likeness::Other),
+            (server("me", "you@mac.local"), Likeness::Other),
+            (server("you", "me@mac.local"), Likeness::Other),
+            (server("", "me@studio.local"), Likeness::Other),
+            (server("", "me@mac.local"), Likeness::Silent),
+            (server("me", ""), Likeness::Silent),
+            (server("", ""), Likeness::Silent),
+        ] {
+            assert_eq!(mine.compare(&here), expected, "{here:?}");
+        }
+        assert_eq!(server("", "me@mac").compare(&server("", "me@mac")), Likeness::Same);
+        assert_eq!(server("", "me@mac").compare(&mine), Likeness::Untold);
+        assert_eq!(server("me", "").compare(&mine), Likeness::Untold);
+        assert_eq!(server("me", "me@10.0.0.1").compare(&server("me", "me@10.0.0.2")), Likeness::Other);
     }
 
     fn info(macos: &str, private_api: bool, helper_connected: bool) -> ServerInfo {

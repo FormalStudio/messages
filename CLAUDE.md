@@ -117,8 +117,10 @@ What happens in every state (`-` is nothing, "waits" is `Attempted` until its de
 | Online | who the server is, then sent; retries start over | - | - | - | - |
 | Offline | stays | goes on, the request ends itself | goes on, the deadline stands | - | - |
 | Server is another Mac or account, or the send does not say whose it is | Failed, never left | - | goes on | - | - |
+| Another account signs in on the Mac, and the connection stays | asked before each send: Failed, never left | - | goes on | - | - |
+| The same Mac at another address, restarted, updated, or with another password | sent | - | goes on | - | - |
 | Server does not say who it is | as `Unsent` | - | - | - | - |
-| Connection changes while the attempt is written down | stays Queued | - | - | - | - |
+| Connection or account changes while the attempt is written down | stays Queued | - | - | - | - |
 | Deadline | - | the request's own time limit comes first | Unconfirmed | - | - |
 | Clock turned back or forward | - | - | at most the full time again; ends early | - | - |
 | The disk refuses the write | Failed, never left | - | tried again later | tried again later | tried again later |
@@ -137,8 +139,12 @@ follows no redirect, reuses no connection and repeats nothing (`sending_client`)
 Nothing in a thread tells mine from another device's, so there is no lookup after a lost
 answer. `flush_outbox` sends and runs only while there is a connection;
 `watch_deadlines` ends what ran out of time and needs none. A send carries the
-`ServerIdentity` it was written for (iCloud account, name of the Mac, address), and
-once per connection `verify` asks the server who it is before anything queued leaves.
+`ServerIdentity` it was written for, the iCloud account and the name of the Mac, and
+`verify` asks the server who it is right before each send: neither a tunnel that leads
+to another Mac nor another account on the same one drops the connection. The address
+says nothing, and of the name only what precedes the first dot counts, since the network
+the Mac is on decides the rest. A server that leaves out its Mac, or an account it named
+before, gets nothing (`Likeness::Silent`).
 An entry without a state is from an older build and counts as attempted, one without an
 identity is left to the user. The rows of the table are tests in `store.rs`, `mod
 sending` (against a fake transport) and `mod outbox` (over HTTP, with a cache on disk).

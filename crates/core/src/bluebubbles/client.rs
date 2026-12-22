@@ -424,7 +424,7 @@ impl Inner {
 
     async fn fetch_server_info(&self) -> TransportResult<ServerInfo> {
         let raw: RawServerInfo = self.data(reqwest::Method::GET, "/server/info", &[], Body::None).await?;
-        Ok(to_server_info(&raw, self.base.origin().ascii_serialization()))
+        Ok(to_server_info(&raw))
     }
 
     fn send_method(&self) -> &'static str {
