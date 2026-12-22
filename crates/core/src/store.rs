@@ -835,6 +835,8 @@ struct Private {
     /// Focus key to when it was last asked about, so a poll and the background pass do not ask twice.
     focus_checked_at: HashMap<String, Millis>,
     announced: Announced,
+    /// News from chats that are not here yet.
+    unplaced: VecDeque<(Arc<Message>, Option<Arc<Message>>)>,
     /// Every change up to here, by the Mac's clock, was left to paging the threads again.
     changes_repaged: Millis,
     /// How often each message without its attachment was asked for again, and when last.
@@ -3488,6 +3490,7 @@ impl Inner {
         }
         state.chats = next;
         self.regroup(state, events);
+        self.announce_placed(state, events);
     }
 
     /// Patches one row in place. Moves it only when its sort key changed, and
@@ -3625,9 +3628,36 @@ impl Inner {
 
     /// Every message is news once, also when nobody was to be told because its chat is muted.
     fn announce(&self, state: &AppState, events: &mut Vec<StoreEvent>, message: Arc<Message>, target: Option<Arc<Message>>) {
-        let Some(chat) = state.chat(&message.chat_guid) else { return };
-        if self.private.lock().announced.insert(&message.guid) && !chat.muted {
-            events.push(StoreEvent::Incoming(Incoming { chat: chat.clone(), message, target }));
+        let mut private = self.private.lock();
+        if !private.announced.insert(&message.guid) {
+            return;
+        }
+        match state.chat(&message.chat_guid) {
+            Some(chat) if !chat.muted => events.push(StoreEvent::Incoming(Incoming { chat: chat.clone(), message, target })),
+            Some(_) => {}
+            None => {
+                private.unplaced.push_back((message, target));
+                if private.unplaced.len() > ANNOUNCED {
+                    private.unplaced.pop_front();
+                }
+            }
+        }
+    }
+
+    /// Announces what came in for a chat before the chat itself did, unless it is muted or was read since.
+    fn announce_placed(&self, state: &AppState, events: &mut Vec<StoreEvent>) {
+        let mut private = self.private.lock();
+        if private.unplaced.is_empty() {
+            return;
+        }
+        let (placed, unplaced) = std::mem::take(&mut private.unplaced).into_iter().partition(|(message, _)| state.chat(&message.chat_guid).is_some());
+        private.unplaced = unplaced;
+        let placed: VecDeque<_> = placed;
+        for (message, target) in placed {
+            let read = state.find_message(&message.chat_guid, &message.guid).is_some_and(|row| row.date_read.is_some()) || read_here(&private, &message);
+            if let Some(chat) = state.chat(&message.chat_guid).filter(|chat| !chat.muted && !read) {
+                events.push(StoreEvent::Incoming(Incoming { chat: chat.clone(), message, target }));
+            }
         }
     }
 
@@ -5658,6 +5688,33 @@ mod tests {
             assert!(announced(&mut events).is_empty());
             store.stop().await;
             std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn the_first_message_of_a_chat_waits_for_the_chat_to_be_announced() {
+            let prefs = HashMap::from([("quiet".to_owned(), ChatPrefs { muted: Some(true), ..ChatPrefs::default() })]);
+            let transport = FakeTransport::new(vec![chat("a", 2000)]);
+            let store = started(&transport, StoreOptions { prefs, ..options() }).await;
+            let mut events = store.events();
+            let say = |guid: &str, text: &str| TransportEvent::Message(message(guid, text, now_ms(), false));
+            let hello = say("late", "hello");
+            for event in [hello.clone(), hello, say("late", "anyone?"), say("quiet", "psst"), say("read", "never mind")] {
+                transport.emit(event);
+            }
+            settle(&store).await;
+            assert!(announced(&mut events).is_empty());
+
+            let TransportEvent::Message(read) = say("read", "") else { unreachable!() };
+            let guid = store.state().messages["read"][0].guid.clone();
+            transport.emit(TransportEvent::Message(Message { guid, text: "never mind".into(), date_read: Some(now_ms()), ..read }));
+            settle(&store).await;
+            transport.lock().chats.extend([chat("late", 3000), chat("quiet", 3000), chat("read", 3000)]);
+            store.reconcile().await;
+            settle(&store).await;
+            assert_eq!(announced(&mut events), ["hello", "anyone?"]);
+            store.reconcile().await;
+            assert!(announced(&mut events).is_empty());
+            store.stop().await;
         }
 
         #[tokio::test(start_paused = true)]
