@@ -34,7 +34,7 @@ for core items and `apps/desktop/src/ui/` for UI items at that commit
 - [x] Sends go one at a time, in order (store.ts:1169-1205)
 - [x] Queue waits while offline and flushes on reconnect (store.ts:1177, 587)
 - [x] A server refusal (`TransportError::Server`) fails the message at once (store.ts:1194-1196; transport.ts:272-284)
-- [x] A connection that was never made retries up to 4 attempts, waiting 2 s x attempt; any other network failure may have arrived and is never repeated (store.ts:129-130, 1197-1199)
+- [x] A connection that was never made fails the message, which only the user sends again; any other network failure may have arrived and is never repeated either (store.ts:129-130, 1197-1199)
 - [x] A send whose socket echo already replaced the optimistic row counts as done even if the HTTP reply was lost (store.ts:1179-1183, 1189-1192, 1207-1210)
 - [x] Optimistic row with temp guid `temp-<ms>-<n>` appears immediately (store.ts:135-139, 1083-1098)
 - [x] Attachment send: optimistic row carries the local path, mime and size; the sent row keeps the local path (store.ts:1130-1157)
@@ -100,7 +100,7 @@ for core items and `apps/desktop/src/ui/` for UI items at that commit
 - [x] With a cache: go online, reconcile, then page the open thread if it was never paged (store.ts:391-395)
 - [x] Writes debounced 2 s, those for the outbox at once and synced, snapshot taken when the timer fires, atomic temp file per instance, dir 0700, file 0600 (cache.ts:132-203)
 - [x] In-flight sends are never cached (cache.ts:226-227)
-- [x] Corrupt file is set aside as `state.json.unreadable`; what waited to be sent or deleted is taken out of it, or the user is told it is lost; a null mime reads back as `application/octet-stream` (cache.ts:156-173, 205-221)
+- [x] Corrupt file is kept as `state.json.unreadable` and replaced by the next write; what waited to be sent is taken out of it, or the user is told it is lost; a null mime reads back as `application/octet-stream` (cache.ts:156-173, 205-221)
 - [x] `stop` flushes so the file is complete (store.ts:430; cache.ts:185-196)
 - [x] Cached messages keep `local_path`; the client re-resolves cached files for every mapped message so nothing downloads twice (bluebubbles/client.ts:609-621)
 
@@ -142,7 +142,7 @@ for core items and `apps/desktop/src/ui/` for UI items at that commit
 - [x] Schedule time parser: `HH:MM`, `tomorrow HH:MM`, `YYYY-MM-DD HH:MM`, 24-hour, rejects past times, error strings verbatim (format.ts:76-129)
 
 ### Chats and groups
-- [x] Delete is optimistic, selects the first remaining chat, forgets drafts and flags, restores when the server refuses; without an answer it is on disk and asked again (store.ts:1409-1441)
+- [x] Delete asks the server once and drops the chat when it says so, selects the first remaining chat, forgets drafts and flags; refused offline and while a message in it is not sent; without an answer the chat stays (store.ts:1409-1441)
 - [x] Create chat `POST /chat/new` then select it; failure toasts and keeps the screen open (store.ts:1461-1471; bluebubbles/client.ts:356-361)
 - [x] Rename, add participant, remove participant optimistic with rollback (store.ts:1473-1508)
 - [x] Group events refetch the chat after the event message (bluebubbles/client.ts:673-683)
