@@ -5,6 +5,8 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Mutex;
+use std::time::Duration;
 
 use messages_core::config::Config;
 use messages_core::conversations::conversation_guid;
@@ -55,6 +57,8 @@ impl Bridge {
     pub fn install(cx: &mut App) {
         cx.set_global(Bridge::default());
         cx.set_global(StoreHandle(None));
+        #[cfg(unix)]
+        stop_store_at_exit();
     }
 
     fn get(cx: &mut App) -> std::cell::RefMut<'_, State> {
@@ -174,7 +178,7 @@ impl Bridge {
 
     /// Makes `store` current and pumps its broadcast channel into views for as long as it is.
     pub fn drain(cx: &mut App, store: MessagesStore) {
-        cx.set_global(StoreHandle(Some(store.clone())));
+        set_store(cx, store.clone());
         let epoch = {
             let mut state = Self::get(cx);
             state.epoch += 1;
@@ -203,6 +207,41 @@ impl Bridge {
 /// The current store, once a connection (or the demo) is configured.
 #[derive(Clone, Default)]
 pub struct StoreHandle(pub Option<MessagesStore>);
+
+/// The store in use, or the last one that was, for `stop_store`: at exit there is no `App`.
+static LAST: Mutex<Option<MessagesStore>> = Mutex::new(None);
+/// Longer than `MessagesStore::stop` takes when the store it follows still has to stop too.
+const QUIT_GRACE: Duration = Duration::from_secs(20);
+
+pub fn set_store(cx: &mut App, store: MessagesStore) {
+    *LAST.lock().unwrap() = Some(store.clone());
+    cx.set_global(StoreHandle(Some(store)));
+}
+
+/// Waits for the store to stop, and with that for what was just written to be on disk.
+pub fn stop_store() {
+    let Some(store) = LAST.lock().ok().and_then(|mut last| last.take()) else { return };
+    // Not `block_on`: at exit the thread's locals, tokio's among them, are gone.
+    let (done, stopped) = std::sync::mpsc::channel();
+    crate::rt::detach(async move {
+        store.stop().await;
+        let _ = done.send(());
+    });
+    let _ = stopped.recv_timeout(QUIT_GRACE);
+}
+
+/// AppKit ends the process inside `Application::run`, for Quit as for a logout.
+#[cfg(unix)]
+fn stop_store_at_exit() {
+    extern "C" fn at_exit() {
+        let _ = std::panic::catch_unwind(stop_store);
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    // SAFETY: `at_exit` is a plain function that never unwinds.
+    ONCE.call_once(|| unsafe {
+        libc::atexit(at_exit);
+    });
+}
 
 pub fn store(cx: &App) -> Option<MessagesStore> {
     cx.try_global::<StoreHandle>().and_then(|handle| handle.0.clone())

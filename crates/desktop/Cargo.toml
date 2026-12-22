@@ -21,6 +21,7 @@ nd-settings = { git = "https://github.com/FormalStudio/NativeDesktop", branch = 
 nd-ipc = { git = "https://github.com/FormalStudio/NativeDesktop", branch = "main" }
 
 [target.'cfg(unix)'.dependencies]
+libc = "0.2"
 rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]

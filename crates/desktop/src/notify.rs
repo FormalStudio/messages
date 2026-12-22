@@ -45,7 +45,7 @@ fn event(event: &SystemEvent, cx: &mut App) {
                 raise(cx);
                 crate::root::with_root(cx, |root, cx| root.start_new_chat(cx));
             }
-            Some("quit") => std::process::exit(0),
+            Some("quit") => cx.quit(),
             Some(other) => {
                 if let (Some(chat), Some(store)) = (other.strip_prefix("chat:").map(str::to_owned), bridge::store(cx)) {
                     raise(cx);
@@ -175,6 +175,36 @@ mod tests {
         state.grouping.primary_of = [("phone".into(), "phone".into()), ("mail".into(), "phone".into())].into();
         let guids: Vec<String> = unread_conversations(&state).into_iter().map(|(guid, _)| guid).collect();
         assert_eq!(guids, ["phone"]);
+    }
+
+    /// Runs itself again as the app that quits, with a store that writes nothing before it stops.
+    #[test]
+    fn quitting_from_the_tray_keeps_what_was_just_written() {
+        const DIR: &str = "MESSAGES_TEST_QUIT_DIR";
+        if let Some(dir) = std::env::var_os(DIR).map(std::path::PathBuf::from) {
+            let cache = Some(Arc::new(messages_core::cache::StateCache::new(&dir)));
+            let options = StoreOptions { cache, ..StoreOptions::default() };
+            let store = MessagesStore::new(Arc::new(DemoTransport::new()), options, crate::rt::handle());
+            let mut cx = TestApp::new();
+            Bridge::install(&mut cx);
+            bridge::set_store(&mut cx, store.clone());
+            store.send("chat", "one more thing", None);
+            event(&SystemEvent::Tray { tray: nd::system::TrayId(String::new()), item: Some("quit".into()) }, &mut cx);
+            // Where every quit ends, the window's and the menu's too.
+            std::process::exit(0);
+        }
+        let dir = std::env::temp_dir().join(format!("messages-quit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "notify::tests::quitting_from_the_tray_keeps_what_was_just_written"])
+            .env(DIR, &dir)
+            .output()
+            .unwrap();
+        assert!(app.status.success(), "{}", String::from_utf8_lossy(&app.stdout));
+        let state: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+        assert_eq!(state["outbox"][0]["send"]["text"], "one more thing");
+        assert_eq!(state["outbox"].as_array().unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

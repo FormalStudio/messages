@@ -90,11 +90,13 @@ pub fn run() -> nd::Result<()> {
     if matches!(instance, Some(rt::Claim::Forwarded)) {
         return Ok(());
     }
-    app().run(move |cx| {
+    let ended = app().run(move |cx| {
         init(cx);
         open(cx);
         if let Some(rt::Claim::Primary(primary)) = instance {
             rt::raise_on_launch(primary, cx);
         }
-    })
+    });
+    bridge::stop_store();
+    ended
 }
