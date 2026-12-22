@@ -1468,9 +1468,11 @@ impl MessagesStore {
             offset += SWEEP_PAGE;
             self.apply_swept(page.items);
             if !page.has_more {
-                break;
+                return Ok(true);
             }
         }
+        // More than is worth walking, and the next pass only asks for what changes after this one.
+        self.repage_all();
         Ok(true)
     }
 
@@ -4643,6 +4645,21 @@ mod tests {
             store.reconcile().await;
             page.await.unwrap();
             assert_eq!(texts(&store, "b").last().unwrap(), "just now");
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn pages_the_threads_again_when_more_changed_than_a_sweep_walks() {
+            let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
+            for index in 0..REPAGE_ROWS as i64 {
+                transport.lock().messages.push(message("a", "flood", 1000 + index, true));
+            }
+            transport.lock().messages.push(message("b", "seen?", 5000, true));
+            let store = paged(&transport).await;
+            transport.lock().messages.iter_mut().for_each(|item| item.date_read = Some(now_ms()));
+            store.reconcile().await;
+            store.select_chat(Some("b")).await;
+            assert!(store.state().messages["b"][0].date_read.is_some());
             store.stop().await;
         }
 
