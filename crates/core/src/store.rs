@@ -4017,6 +4017,37 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
+        async fn a_cache_from_before_pending_attachments_has_its_threads_paged_again() {
+            let dir = std::env::temp_dir().join(format!("messages-store-pending-{}-{}", std::process::id(), fastrand::u64(..)));
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            transport.lock().messages.extend((0..80).map(|index| message("a", &format!("row {index}"), index + 1, false)));
+            let cache = Arc::new(StateCache::new(&dir));
+            let store = started(&transport, StoreOptions { cache: Some(cache.clone()), warm_chats: Some(0), ..options() }).await;
+            store.load_older("a", true).await;
+            transport.emit(TransportEvent::Connection { status: ConnectionStatus::Offline, error: Some("transport close".into()) });
+            settle(&store).await;
+            store.send("a", "while away", None);
+            settle(&store).await;
+            cache.flush().await;
+            store.stop().await;
+            let mut old: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+            old["version"] = serde_json::json!(1);
+            std::fs::write(dir.join("state.json"), old.to_string()).unwrap();
+
+            transport.lock().messages[10].attachment_pending = true;
+            let restarted = started(&transport, StoreOptions { cache: Some(Arc::new(StateCache::new(&dir))), warm_chats: Some(0), ..options() }).await;
+            until("the send", || restarted.pending_sends() == 0).await;
+            assert_eq!(transport.lock().send_calls, ["while away"]);
+            restarted.load_older("a", true).await;
+            let state = restarted.state();
+            assert_eq!(state.messages["a"].len(), 81);
+            assert!(state.messages["a"][10].attachment_pending);
+            drop(state);
+            restarted.stop().await;
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[tokio::test(start_paused = true)]
         async fn folds_the_socket_echo_of_a_send_into_the_optimistic_row_when_the_echo_has_no_temp_guid() {
             let transport = FakeTransport::new(vec![chat("a", 1000)]);
             let store = started(&transport, options()).await;

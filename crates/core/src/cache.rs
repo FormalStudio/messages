@@ -15,6 +15,7 @@ use crate::model::{Chat, Contact, Message, Millis};
 use crate::store::AppState;
 use crate::transport::RowCursor;
 
+const VERSION: u32 = 2;
 const MESSAGES_PER_CHAT: usize = 100;
 const SAVE_DELAY: Duration = Duration::from_millis(2000);
 
@@ -24,7 +25,7 @@ const SAVE_DELAY: Duration = Duration::from_millis(2000);
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CachedState {
-    /// Always 1; anything else is ignored.
+    /// `VERSION`, or 1 for one whose messages do not say which attachments are still to come.
     pub version: u32,
     /// When the last pass over the server that completed began.
     #[serde(default)]
@@ -103,7 +104,9 @@ impl StateCache {
         };
         let parsed = tokio::task::spawn_blocking(move || serde_json::from_slice::<CachedState>(&bytes)).await.ok()?;
         match parsed {
-            Ok(state) if state.version == 1 => Some(state),
+            Ok(state) if state.version == VERSION => Some(state),
+            // Without a cursor the threads are paged again, and what waits to be sent stays.
+            Ok(state) if state.version == 1 => Some(CachedState { cursor: None, ..state }),
             Ok(_) => None,
             Err(error) => {
                 tracing::warn!("cache: ignoring {}: {error}", file.display());
@@ -191,7 +194,7 @@ pub fn snapshot_for_cache(state: &AppState, outbox: Vec<crate::store::OutboxItem
         messages.insert(guid.clone(), settled[start..].to_vec());
     }
     CachedState {
-        version: 1,
+        version: VERSION,
         synced_at: state.last_sync_at,
         cursor: state.cursor.clone(),
         selected_chat: state.selected_chat.clone(),
@@ -243,7 +246,7 @@ mod tests {
         assert!(cache.load().await.is_none());
         std::fs::write(cache.file(), b"{ not json").unwrap();
         assert!(cache.load().await.is_none());
-        std::fs::write(cache.file(), br#"{"version":2,"chats":[]}"#).unwrap();
+        std::fs::write(cache.file(), br#"{"version":3,"chats":[]}"#).unwrap();
         assert!(cache.load().await.is_none());
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -253,7 +256,7 @@ mod tests {
         let dir = temp_dir("debounce");
         let cache = StateCache::new(&dir);
         let snapshot = |n: i64| -> Snapshot {
-            Box::new(move || CachedState { version: 1, synced_at: n, cursor: None, selected_chat: None, chats: vec![], messages: HashMap::new(), contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new() })
+            Box::new(move || CachedState { version: VERSION, synced_at: n, cursor: None, selected_chat: None, chats: vec![], messages: HashMap::new(), contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new() })
         };
         cache.schedule(snapshot(1));
         cache.schedule(snapshot(2));
@@ -323,7 +326,7 @@ mod tests {
                 .collect();
             messages.insert(chat.guid.clone(), rows);
         }
-        let state = CachedState { version: 1, synced_at: 0, cursor: None, selected_chat: None, chats, messages, contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new() };
+        let state = CachedState { version: VERSION, synced_at: 0, cursor: None, selected_chat: None, chats, messages, contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new() };
         let bytes = serde_json::to_vec(&state).unwrap();
         let started = std::time::Instant::now();
         let runs = 20;
