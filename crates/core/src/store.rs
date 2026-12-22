@@ -6760,6 +6760,15 @@ mod tests {
         ));
         let options = StoreOptions { cache: Some(Arc::new(StateCache::new(&dir.join("cache")))), warm_chats: Some(0), ..options() };
         let store = MessagesStore::new(transport.clone(), options, tokio::runtime::Handle::current());
+        let announced = Arc::new(AtomicU64::new(0));
+        let (mut events, counter) = (store.events(), announced.clone());
+        tokio::spawn(async move {
+            while let Ok(event) = events.recv().await {
+                counter.fetch_add(u64::from(matches!(event, StoreEvent::Incoming(_))), Ordering::SeqCst);
+            }
+            // Behind on the events or not, the count is no longer one.
+            counter.fetch_add(1_000_000, Ordering::SeqCst);
+        });
         let began = std::time::Instant::now();
         store.start().await;
         store.reconcile().await;
@@ -6773,7 +6782,10 @@ mod tests {
             let handles: HashMap<&str, bool> =
                 state.chats.iter().flat_map(|chat| &chat.participants).map(|handle| (handle.address.as_str(), handle.name.is_some())).collect();
             println!("{} of {} people have a name", handles.values().filter(|named| **named).count(), handles.len());
+            println!("{} messages wait for their attachment", state.messages.values().flatten().filter(|row| row.attachment_pending).count());
         }
+        store.reconcile().await;
+        println!("announced on launch: {}", announced.load(Ordering::SeqCst));
         let (seen, lost) = missing(&store, &transport).await;
         println!("{seen} messages on the newest pages, {lost} missing here");
         assert_eq!(lost, 0);
