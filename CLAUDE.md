@@ -86,16 +86,15 @@ it. A confirmed send leaves the outbox, and only the server confirms one: in the
 answer to the POST or with our temp guid on a message from the socket. A message
 that says the same can be another device's, so it gets a row of its own and
 settles nothing.
-The attempt is on disk before the POST; when that write fails nothing is sent.
-It holds a deadline (when the server itself gives up on the last POST) and a
-baseline (the last row of the message table before the first one, so clocks do
-not matter). While it is open, `certainly_absent` reads everything I sent behind
-the baseline: only a complete answer with nothing that `could_be` the send allows
-another POST. A lookup that failed, a row that could be it, and "already queued"
-(`TransportError::Queued`) all wait, and at the deadline the send becomes
-`Unconfirmed`, never a second message. `TransportError::Unsent` is the one error
-that proves a request never left. An outbox entry without a state is from an
-older build and counts as attempted. The connection itself is retried with
+A POST goes out again by itself only after `TransportError::Unsent`, the one
+error that proves the request never left; a refusal (`TransportError::Server`)
+ends as `Failed`. After a lost answer or "already queued"
+(`TransportError::Queued`) the server can still be at it, and nothing in the
+thread tells mine from another device's, so there is no lookup: the send stays
+`Attempted` until the deadline (when the server itself gives up) and then becomes
+`Unconfirmed`, never a second message. The attempt and its deadline are on disk
+before the POST; when that write fails nothing is sent. An outbox entry without a
+state is from an older build and counts as attempted. The connection itself is retried with
 backoff until it comes up.
 The reconcile sweep asks for ten messages at a time and keeps paging, so a
 long absence catches up progressively instead of in one request that hangs.

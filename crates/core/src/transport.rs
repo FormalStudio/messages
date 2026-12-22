@@ -79,14 +79,6 @@ pub struct RowCursor {
     pub guid: Option<String>,
 }
 
-/// From where on to look for messages I sent.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SentSince {
-    Row(RowCursor),
-    /// By the Mac's clock, for when no row is known.
-    Date(Millis),
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct StoredMessage {
     pub row: i64,
@@ -198,10 +190,6 @@ pub trait Transport: Send + Sync + 'static {
     async fn rows_since(&self, cursor: &RowCursor) -> TransportResult<Option<u64>>;
     /// The messages in the rows after `after`, up to and including `through`, in row order.
     async fn load_rows(&self, after: i64, through: i64) -> TransportResult<Vec<StoredMessage>>;
-    /// What I sent since then, in any chat and from any of my devices, or None when
-    /// the table `since` names a row of is gone. All of it or an error: whoever asks
-    /// takes what is not in it for never sent.
-    async fn sent_since(&self, since: &SentSince) -> TransportResult<Option<Vec<Message>>>;
     /// Messages read, delivered, edited or unsent since `since`.
     async fn changed_messages(&self, since: Millis, limit: u32, offset: u32) -> TransportResult<Page<Message>>;
     /// Newest first.

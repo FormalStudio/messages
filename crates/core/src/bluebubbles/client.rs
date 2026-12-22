@@ -45,10 +45,6 @@ const ICONS_DOUBTED: &str = "chat-icons-doubted";
 const CONTACT_AVATARS: usize = 4;
 const THUMBNAIL_SIDE: u32 = 256;
 
-/// The server is slow per message with everything joined, so what I sent is asked for in small pages.
-const SENT_PAGE: u32 = 10;
-const SENT_LIMIT: u32 = 500;
-
 /// What a message query has to join for a message to map completely.
 const FULL_MESSAGE: [&str; 4] = ["chats", "attachments", "payloadData", "attributedBody"];
 
@@ -371,10 +367,7 @@ impl Inner {
 
     /// One `POST /message/query`, and how many messages match it beyond its limit.
     async fn query_messages(&self, clause: WhereClause, with: &[&str], sort: &str, limit: u32, offset: u32) -> TransportResult<(Vec<RawMessage>, u64)> {
-        self.query(json!({ "with": with, "where": [clause.to_json()], "sort": sort, "limit": limit, "offset": offset })).await
-    }
-
-    async fn query(&self, body: Value) -> TransportResult<(Vec<RawMessage>, u64)> {
+        let body = json!({ "with": with, "where": [clause.to_json()], "sort": sort, "limit": limit, "offset": offset });
         let envelope: Envelope<Vec<RawMessage>> = self.envelope(reqwest::Method::POST, "/message/query", &[], Body::Json(body), REQUEST_TIMEOUT).await?;
         let rows = envelope.data.unwrap_or_default();
         let total = envelope.metadata.as_ref().and_then(|metadata| metadata.get("total")).and_then(Value::as_u64);
@@ -964,17 +957,13 @@ fn changed_since(since: Millis, macos_major: u32) -> WhereClause {
     WhereClause::new(&format!("({statement})"), Some(json!({ "since": cocoa_nanos(since) })))
 }
 
-fn from_me() -> WhereClause {
-    WhereClause::new("message.is_from_me = :fromMe", Some(json!({ "fromMe": 1 })))
-}
-
 /// Search filters to where clauses. Dates stay in the top-level `after`/`before` fields (Cocoa epoch in chat.db).
 /// Column and alias names are the server's TypeORM ones (message, handle, chat, attachment);
 /// `chat` is joined because the search always asks for "chats".
 pub fn build_search_where(filters: &SearchFilters) -> Vec<WhereClause> {
     let mut clauses = Vec::new();
     if filters.from_me {
-        clauses.push(from_me());
+        clauses.push(WhereClause::new("message.is_from_me = :fromMe", Some(json!({ "fromMe": 1 }))));
     }
     if !filters.senders.is_empty() {
         clauses.push(WhereClause::new("handle.id IN (:...senders)", Some(json!({ "senders": filters.senders }))));
@@ -1162,38 +1151,6 @@ impl Transport for BlueBubblesTransport {
             self.inner.forget_chat_icon(&message.chat_guid).await;
         }
         Ok(raw.iter().zip(messages).map(|(raw, message)| StoredMessage { row: raw.original_rowid, message }).collect())
-    }
-
-    async fn sent_since(&self, since: &SentSince) -> TransportResult<Option<Vec<Message>>> {
-        let mut clauses = vec![from_me().to_json()];
-        let mut after = None;
-        match since {
-            SentSince::Row(cursor) => {
-                if cursor.guid.is_some() && self.inner.guid_at(cursor.row).await? != cursor.guid {
-                    return Ok(None);
-                }
-                clauses.push(WhereClause::new("message.ROWID > :row", Some(json!({ "row": cursor.row }))).to_json());
-            }
-            SentSince::Date(date) => after = Some(*date),
-        }
-        let mut found: Vec<RawMessage> = Vec::new();
-        for offset in (0..SENT_LIMIT).step_by(SENT_PAGE as usize) {
-            let body = object(vec![
-                ("with", Some(json!(FULL_MESSAGE))),
-                ("sort", Some(Value::from("DESC"))),
-                ("limit", Some(Value::from(SENT_PAGE))),
-                ("offset", Some(Value::from(offset))),
-                ("after", after.map(Value::from)),
-                ("where", Some(Value::Array(clauses.clone()))),
-            ]);
-            let (page, total) = self.inner.query(body).await?;
-            let last = page.is_empty() || u64::from(offset) + page.len() as u64 >= total;
-            found.extend(page);
-            if last {
-                return Ok(Some(self.inner.map_messages(&found, None).await));
-            }
-        }
-        Err(TransportError::Server { status: 200, message: "Too much was sent since to look through".into() })
     }
 
     async fn changed_messages(&self, since: Millis, limit: u32, offset: u32) -> TransportResult<Page<Message>> {

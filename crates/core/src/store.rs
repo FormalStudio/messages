@@ -41,7 +41,7 @@ use crate::model::{
 };
 use crate::transport::{
     AttachmentPathOptions, ConnectionStatus, EditOptions, FaceTimeStatus, ListChatsOptions, LoadMessagesOptions, Page, ReactOptions, RowCursor,
-    SEND_ATTACHMENT_TIMEOUT, SEND_TEXT_TIMEOUT, SendAttachmentOptions, SendTextOptions, SentSince, Transport, TransportError, TransportEvent, TransportKind,
+    SEND_ATTACHMENT_TIMEOUT, SEND_TEXT_TIMEOUT, SendAttachmentOptions, SendTextOptions, Transport, TransportError, TransportEvent, TransportKind,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -350,10 +350,8 @@ const CONNECT_RETRY_MS: u64 = 2000;
 const CONNECT_RETRY_MAX_MS: u64 = 30_000;
 const SEND_ATTEMPTS: u32 = 4;
 const SEND_RETRY_MS: u64 = 2000;
-/// How often the thread is asked again about a send whose fate is not known.
+/// How often the deadline of a send whose fate is not known is looked at: a machine that slept has the wall clock move on alone.
 const SEND_POLL: Duration = Duration::from_secs(10);
-/// How far off a Mac's clock can be with iMessage still working on it.
-const CLOCK_DOUBT_MS: Millis = 24 * 3_600_000;
 const SEND_UNCONFIRMED: &str = "The Mac did not confirm this message. Check the conversation before sending it again.";
 const DRAFT_SYNC_DEBOUNCE_MS: u64 = 2000;
 const EXPORT_MAX_MESSAGES: usize = 2000;
@@ -517,30 +515,6 @@ fn merge_attachments(existing: &[Attachment], incoming: &[Attachment]) -> Vec<At
         .collect()
 }
 
-/// What is left of words or a file name once everything Messages can rewrite on
-/// the way is gone: quotes, dashes, spacing, a file extension.
-fn letters(text: &str) -> String {
-    let letters: String = text.chars().filter(|c| c.is_alphanumeric()).collect();
-    if letters.is_empty() { text.chars().filter(|c| !c.is_whitespace()).collect() } else { letters }
-}
-
-/// Whether the two can name one file. macOS spells an accent as a character of its
-/// own, so names with one are not told apart.
-fn same_file(mine: &str, theirs: &str) -> bool {
-    let stem = |name: &str| Path::new(name).file_stem().map(|stem| letters(&stem.to_string_lossy())).unwrap_or_default();
-    !mine.is_ascii() || !theirs.is_ascii() || stem(mine) == stem(theirs)
-}
-
-/// The last part of a chat guid, which a chat keeps when its service changes.
-fn chat_identifier(guid: &str) -> &str {
-    guid.rsplit(';').next().unwrap_or(guid)
-}
-
-/// The Mac writes the picture and icon of a link beside the text as attachments of their own.
-fn generated(message: &Message, attachment: &Attachment) -> bool {
-    attachment.hidden || message.url_preview.is_some() || message.balloon_bundle_id.is_some()
-}
-
 /// One person holds one tapback per message. A reaction replaces the author's
 /// earlier one, and a copy the server sends again replaces itself by guid,
 /// keeping the sender the first copy carried when the new one has none. Two
@@ -599,15 +573,19 @@ impl Outgoing {
 
 /// Where a send stands. It is confirmed, and leaves the outbox, only when the
 /// server names it: in its answer, or by our temp guid on the message. A message
-/// that merely says the same can be another device's, so all it does is keep the
-/// send from going out twice.
+/// that merely says the same can be another device's and a thread without it can
+/// be one the Mac has yet to write to, so neither says anything.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 enum SendState {
     /// It never left.
     Queued,
-    /// The server may have it. On disk before the request leaves.
-    Attempted(Attempt),
+    /// The server may have it, so it is never sent again from here. On disk before the request leaves.
+    Attempted {
+        /// When the server has given up on it too, on this clock. 0 when nobody wrote it down.
+        #[serde(default)]
+        deadline: Millis,
+    },
     /// Its time is up and nothing said what became of it. Only the user sends it again.
     Unconfirmed,
     /// Refused, or never able to leave.
@@ -617,7 +595,7 @@ enum SendState {
 impl SendState {
     /// Builds before this enum did not write down what they had tried.
     fn untold() -> Self {
-        SendState::Attempted(Attempt::default())
+        SendState::Attempted { deadline: 0 }
     }
 
     fn over(&self) -> bool {
@@ -634,23 +612,6 @@ impl SendState {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-struct Attempt {
-    /// When the server has given up on the last request too, on this clock. 0 when nobody wrote it down.
-    deadline: Millis,
-    /// A row of the message table from before the first request. What came of the
-    /// send lies behind it, however wrong the Mac's clock is.
-    baseline: Option<RowCursor>,
-    /// Messages of mine that were here before the first request.
-    seen: Vec<String>,
-    /// The server said it is at it, so not being in the thread yet means nothing.
-    held: bool,
-    /// Requests that failed without saying whether they got through.
-    failures: u32,
-    last_error: Option<String>,
-}
-
 /// A send that is not confirmed. Sends go out one at a time, in order within their
 /// chat, and wait for the connection to come back. The queue is written to the
 /// state cache with everything else, so a relaunch while offline picks the
@@ -661,8 +622,6 @@ pub(crate) struct OutboxItem {
     chat_guid: String,
     temp_guid: String,
     optimistic: Message,
-    /// The message that started the thread this replies in, which is what chat.db records.
-    reply_root: Option<String>,
     send: Outgoing,
     #[serde(default = "SendState::untold")]
     state: SendState,
@@ -672,32 +631,6 @@ pub(crate) struct OutboxItem {
     /// Not looked at again before this.
     #[serde(skip)]
     due: Option<tokio::time::Instant>,
-}
-
-impl OutboxItem {
-    /// Whether `theirs`, one of my messages in this chat, can be this send. A yes
-    /// costs a question to the user and a wrong no costs a second message, so
-    /// everything that is not certainly another message counts.
-    fn could_be(&self, theirs: &Message) -> bool {
-        if !theirs.from_me || theirs.reaction.is_some() || theirs.group_event.is_some() {
-            return false;
-        }
-        // An edit or an unsend took the words it went out with.
-        if theirs.date_edited.is_some() || theirs.date_retracted.is_some() {
-            return true;
-        }
-        let same_target = match (&self.optimistic.reply_to, &theirs.reply_to) {
-            (_, None) => true,
-            (None, Some(_)) => false,
-            (Some(mine), Some(target)) => mine == target || self.reply_root.as_ref().is_none_or(|root| root == target),
-        };
-        let mut files = theirs.attachments.iter().filter(|attachment| !generated(theirs, attachment)).peekable();
-        same_target
-            && match &self.send {
-                Outgoing::Text { text, .. } => files.peek().is_none() && letters(text) == letters(&theirs.text),
-                Outgoing::Attachment { name, .. } => theirs.attachment_pending || files.any(|file| same_file(name, &file.name)),
-            }
-    }
 }
 
 /// A page of `chat_guid` on its way.
@@ -1091,11 +1024,11 @@ impl MessagesStore {
             if confirmed {
                 continue;
             }
-            if let SendState::Attempted(attempt) = &mut item.state {
+            if let SendState::Attempted { deadline } = &mut item.state {
                 let latest = now_ms() + item.send.patience().as_millis() as Millis;
                 // Nobody wrote it down, or the clock was turned back since.
-                if attempt.deadline == 0 || attempt.deadline > latest {
-                    attempt.deadline = latest;
+                if *deadline == 0 || *deadline > latest {
+                    *deadline = latest;
                 }
             }
             self.apply_message(Message { error: item.state.error(), ..item.optimistic.clone() }, Arrival::Local);
@@ -2371,12 +2304,10 @@ impl MessagesStore {
     }
 
     fn enqueue(&self, optimistic: Message, send: Outgoing) {
-        let reply_root = optimistic.reply_to.as_deref().and_then(|target| self.find_message(&optimistic.chat_guid, target)?.reply_to.clone());
         self.inner.private.lock().outbox.push_back(OutboxItem {
             chat_guid: optimistic.chat_guid.clone(),
             temp_guid: optimistic.guid.clone(),
             optimistic,
-            reply_root,
             send,
             state: SendState::Queued,
             unsent: 0,
@@ -2443,55 +2374,30 @@ impl MessagesStore {
         soonest.map(Err)
     }
 
-    /// Sends `item`, unless it may have gone out before: then the messages I sent
-    /// since are read first, and only when it is certainly not among them does it go again.
+    /// Sends `item` unless the server may have it already: then its time runs out here.
     async fn take_turn(&self, item: OutboxItem) {
-        if let SendState::Attempted(attempt) = &item.state {
-            let absent = match self.certainly_absent(&item, attempt).await {
-                Ok(absent) => absent && !attempt.held,
-                // No answer is not a no.
-                Err(error) => {
-                    tracing::warn!("outbox: {error}");
-                    false
-                }
-            };
-            if !self.waits(&item) {
-                return;
-            }
-            let spent = attempt.failures >= SEND_ATTEMPTS;
-            if absent && spent && now_ms() >= attempt.deadline {
-                let error = attempt.last_error.clone().unwrap_or_else(|| SEND_UNCONFIRMED.to_owned());
-                return self.conclude(&item, SendState::Failed { error });
-            }
-            if !absent || spent {
-                return self.wait_or_expire(&item);
-            }
+        if item.state != SendState::Queued {
+            return self.wait_or_expire(&item);
         }
         let Some(begun) = self.begin_attempt(&item).await else { return };
         match self.run_send(&begun).await {
-            Ok(sent) if self.claimed(&begun, &sent) => self.wait_or_expire(&begun),
-            Ok(sent) => self.settle_send(&begun, sent),
-            Err(_) if !self.waits(&begun) => {}
-            Err(TransportError::Queued(_)) => {
-                self.note_attempt(&begun, |attempt| attempt.held = true);
+            // An answer that names another send is about that one.
+            Ok(sent) if sent.temp_guid.as_ref().is_some_and(|temp| *temp != begun.temp_guid) => {
+                self.apply_message(sent, Arrival::Local);
                 self.wait_or_expire(&begun);
             }
-            Err(TransportError::Unsent(error)) => {
-                if item.unsent + 1 >= SEND_ATTEMPTS && item.state == SendState::Queued {
-                    return self.conclude(&item, SendState::Failed { error });
-                }
-                let before = item.state.clone();
-                self.postpone(&item, Duration::from_millis(SEND_RETRY_MS * u64::from(item.unsent + 1)), |queued| {
-                    queued.state = before;
+            Ok(sent) if self.claimed(&begun, &sent) => self.wait_or_expire(&begun),
+            Ok(sent) => self.settle_send(&begun, sent),
+            Err(TransportError::Unsent(error)) if item.unsent + 1 >= SEND_ATTEMPTS => self.conclude(&begun, SendState::Failed { error }),
+            Err(TransportError::Unsent(_)) => {
+                self.postpone(&begun, Duration::from_millis(SEND_RETRY_MS * u64::from(item.unsent + 1)), |queued| {
+                    queued.state = SendState::Queued;
                     queued.unsent += 1;
                 });
             }
-            Err(TransportError::Network(error)) => {
-                let failures = self.note_attempt(&begun, |attempt| {
-                    attempt.failures += 1;
-                    attempt.last_error = Some(error);
-                });
-                self.postpone(&begun, Duration::from_millis(SEND_RETRY_MS * u64::from(failures.max(1))), |_| {});
+            Err(error @ (TransportError::Queued(_) | TransportError::Network(_))) => {
+                tracing::warn!("outbox: {error}");
+                self.wait_or_expire(&begun);
             }
             Err(error @ TransportError::Server { .. }) => self.conclude(&begun, SendState::Failed { error: error.to_string() }),
         }
@@ -2500,54 +2406,18 @@ impl MessagesStore {
     /// Notes on disk that `item` is about to leave. Without that note a relaunch
     /// would take it for one that never did, so a disk that refuses it keeps the send here.
     async fn begin_attempt(&self, item: &OutboxItem) -> Option<OutboxItem> {
-        let known = self.inner.state.read().cursor.clone();
-        let baseline = match (&item.state, known) {
-            (SendState::Queued, None) => self.inner.transport.latest_row().await.ok(),
-            (_, known) => known,
-        };
         let deadline = now_ms() + item.send.patience().as_millis() as Millis;
         let begun = {
-            let state = self.inner.state.read();
             let mut private = self.inner.private.lock();
             let queued = private.outbox.iter_mut().find(|queued| queued.temp_guid == item.temp_guid)?;
-            queued.state = SendState::Attempted(match &item.state {
-                SendState::Attempted(attempt) => Attempt { deadline, ..attempt.clone() },
-                _ => {
-                    let rows = state.messages.get(&item.chat_guid).into_iter().flatten();
-                    let seen = rows.filter(|row| row.guid != item.temp_guid && item.could_be(row)).map(|row| row.guid.clone()).collect();
-                    Attempt { deadline, baseline, seen, ..Attempt::default() }
-                }
-            });
+            queued.state = SendState::Attempted { deadline };
             queued.clone()
         };
         let (Some(cache), Some(snapshot)) = (&self.inner.options.cache, self.inner.snapshot()) else { return Some(begun) };
         let Err(error) = cache.save(snapshot).await else { return Some(begun) };
         tracing::warn!("outbox: {error}");
-        if item.state == SendState::Queued {
-            self.conclude(item, SendState::Failed { error: format!("Not sent: the message could not be saved first ({error})") });
-        } else {
-            self.postpone(item, Duration::ZERO, |queued| queued.state = item.state.clone());
-            self.wait_or_expire(item);
-        }
+        self.conclude(item, SendState::Failed { error: format!("Not sent: the message could not be saved first ({error})") });
         None
-    }
-
-    /// Whether none of the messages I sent since before the first attempt can be `item`.
-    async fn certainly_absent(&self, item: &OutboxItem, attempt: &Attempt) -> Result<bool, TransportError> {
-        let since = match &attempt.baseline {
-            Some(row) => SentSince::Row(row.clone()),
-            None => SentSince::Date(item.optimistic.date - CLOCK_DOUBT_MS),
-        };
-        let Some(sent) = self.inner.transport.sent_since(&since).await? else { return Ok(false) };
-        let chats = conversation_members(&self.inner.state.read().grouping, &item.chat_guid);
-        // A send that falls back to SMS can land in the other chat with the same person.
-        let here = |guid: &String| chats.contains(guid) || chat_identifier(guid) == chat_identifier(&item.chat_guid);
-        Ok(!sent.iter().any(|message| here(&message.chat_guid) && !attempt.seen.contains(&message.guid) && item.could_be(message)))
-    }
-
-    /// Whether `item` is still to be confirmed.
-    fn waits(&self, item: &OutboxItem) -> bool {
-        self.inner.private.lock().outbox.iter().any(|queued| queued.temp_guid == item.temp_guid && !queued.state.over())
     }
 
     /// Whether another send already has `sent` as its message.
@@ -2567,19 +2437,10 @@ impl MessagesStore {
         self.inner.schedule_cache();
     }
 
-    /// Changes what is known of the attempt under way, and returns how often it failed.
-    fn note_attempt(&self, item: &OutboxItem, note: impl FnOnce(&mut Attempt)) -> u32 {
-        let mut private = self.inner.private.lock();
-        let queued = private.outbox.iter_mut().find(|queued| queued.temp_guid == item.temp_guid);
-        let Some(SendState::Attempted(attempt)) = queued.map(|queued| &mut queued.state) else { return 0 };
-        note(attempt);
-        attempt.failures
-    }
-
-    /// Looks again later, until the server has given up on `item` too.
+    /// Holds the chat for `item` until the server has given up on it too.
     fn wait_or_expire(&self, item: &OutboxItem) {
-        let SendState::Attempted(attempt) = &item.state else { return };
-        let left = attempt.deadline - now_ms();
+        let SendState::Attempted { deadline } = item.state else { return };
+        let left = deadline - now_ms();
         if left <= 0 {
             return self.conclude(item, SendState::Unconfirmed);
         }
@@ -3908,6 +3769,8 @@ mod tests {
         Refused,
         /// The message goes out and the answer does not come back.
         LostReply,
+        /// The server is at it already.
+        Queued,
         Server,
     }
 
@@ -3922,6 +3785,8 @@ mod tests {
         /// The `reply_to` of each text send, in order.
         reply_calls: Vec<Option<String>>,
         send_failures: VecDeque<Failure>,
+        /// The temp guid the next answer to a send carries.
+        answer_names: Option<String>,
         list_failure: Option<TransportError>,
         /// The rows each `load_rows` asked for.
         row_calls: Vec<i64>,
@@ -3991,6 +3856,7 @@ mod tests {
                 send_calls: Vec::new(),
                 reply_calls: Vec::new(),
                 send_failures: VecDeque::new(),
+                answer_names: None,
                 list_failure: None,
                 row_calls: Vec::new(),
                 guid_calls: Vec::new(),
@@ -4161,15 +4027,6 @@ mod tests {
             Ok(fake.messages.iter().filter(|item| guids.contains(&item.guid)).cloned().collect())
         }
 
-        async fn sent_since(&self, since: &SentSince) -> TransportResult<Option<Vec<Message>>> {
-            let from = match since {
-                SentSince::Row(cursor) if self.rows_since(cursor).await?.is_none() => return Ok(None),
-                SentSince::Row(cursor) => cursor.row as usize,
-                SentSince::Date(_) => 0,
-            };
-            Ok(Some(self.lock().messages.iter().skip(from).filter(|item| item.from_me).cloned().collect()))
-        }
-
         async fn search_messages(&self, _query: &str, _filters: &SearchFilters) -> TransportResult<Vec<Message>> {
             unsupported()
         }
@@ -4189,12 +4046,13 @@ mod tests {
                     fake.messages.push(message(chat_guid, text, now_ms(), true));
                     return Err(TransportError::Network("connection reset".into()));
                 }
+                Some(Failure::Queued) => return Err(TransportError::Queued("already queued".into())),
                 Some(Failure::Server) => return Err(TransportError::Server { status: 400, message: "the server said no".into() }),
                 None => {}
             }
             let sent = message(chat_guid, text, now_ms(), true);
             fake.messages.push(sent.clone());
-            Ok(sent)
+            Ok(Message { temp_guid: fake.answer_names.take(), ..sent })
         }
 
         async fn send_attachment(&self, _chat_guid: &str, _path: &Path, _options: SendAttachmentOptions) -> TransportResult<Message> {
@@ -4501,19 +4359,9 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
-        async fn retries_a_send_the_network_dropped_and_fails_one_the_server_refused() {
+        async fn fails_a_send_the_server_refused_and_sends_it_again_when_told_to() {
             let transport = FakeTransport::new(vec![chat("a", 1000)]);
             let store = started(&transport, options()).await;
-            transport.lock().send_failures = VecDeque::from([Failure::Network]);
-            store.send("a", "flaky", None);
-            settle(&store).await;
-            assert_eq!(transport.lock().send_calls, ["flaky"]);
-            assert_eq!(store.state().messages["a"][0].error, None);
-            tokio::time::advance(Duration::from_millis(2000)).await;
-            settle(&store).await;
-            assert_eq!(transport.lock().send_calls, ["flaky", "flaky"]);
-            assert!(store.state().messages["a"][0].guid.starts_with("msg-"));
-
             transport.lock().send_failures = VecDeque::from([Failure::Server]);
             store.send("a", "refused", None);
             settle(&store).await;
@@ -4530,24 +4378,55 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
-        async fn does_not_send_again_what_went_out_without_an_answer() {
+        async fn a_send_that_may_have_arrived_is_never_sent_again_from_here() {
+            for failure in [Failure::Network, Failure::LostReply, Failure::Queued] {
+                let transport = FakeTransport::new(vec![chat("a", 1000)]);
+                let store = started(&transport, options()).await;
+                transport.lock().send_failures = VecDeque::from([failure]);
+                let began = now_ms();
+                store.send("a", "ok", None);
+                settle(&store).await;
+                while store.pending_sends() > 0 {
+                    assert!(store.state().messages["a"].iter().all(|row| row.error.is_none()));
+                    tokio::time::advance(Duration::from_secs(5)).await;
+                    settle(&store).await;
+                }
+                assert!(now_ms() - began >= SEND_TEXT_TIMEOUT.as_millis() as Millis);
+                assert_eq!(transport.lock().send_calls, ["ok"]);
+                store.reconcile().await;
+                let state = store.state();
+                let failed: Vec<&Arc<Message>> = state.messages["a"].iter().filter(|row| row.error.is_some()).collect();
+                assert_eq!(failed.iter().map(|row| row.error.as_deref().unwrap()).collect::<Vec<_>>(), [SEND_UNCONFIRMED]);
+                assert_eq!(state.messages["a"].len(), if failure == Failure::LostReply { 2 } else { 1 });
+                let failed = failed[0].guid.clone();
+                drop(state);
+                store.retry("a", &failed);
+                settle(&store).await;
+                assert_eq!(transport.lock().send_calls, ["ok", "ok"]);
+                store.stop().await;
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn an_answer_that_names_another_send_settles_that_one() {
             let transport = FakeTransport::new(vec![chat("a", 1000)]);
             let store = started(&transport, options()).await;
-            // An earlier message with the same words is not the one being sent.
-            transport.lock().messages.push(message("a", "ok", now_ms() - 3_600_000, true));
-            transport.lock().send_failures = VecDeque::from([Failure::LostReply]);
-            store.send("a", "ok", None);
-            for _ in 0..30 {
-                settle(&store).await;
-                tokio::time::advance(Duration::from_secs(10)).await;
-            }
+            transport.emit(TransportEvent::Connection { status: ConnectionStatus::Offline, error: None });
             settle(&store).await;
-            assert_eq!(transport.lock().send_calls, ["ok"]);
-            assert_eq!(store.pending_sends(), 0);
-            store.reconcile().await;
-            let rows: Vec<Option<String>> = store.state().messages["a"].iter().map(|item| item.error.clone()).collect();
-            assert_eq!(rows.iter().filter(|error| error.is_none()).count(), 2);
-            assert_eq!(rows.iter().flatten().collect::<Vec<_>>(), [SEND_UNCONFIRMED]);
+            store.send("a", "first", None);
+            store.send("a", "second", None);
+            let temps: Vec<String> = store.state().messages["a"].iter().map(|row| row.guid.clone()).collect();
+            transport.lock().answer_names = Some(temps[1].clone());
+            transport.emit(TransportEvent::Connection { status: ConnectionStatus::Online, error: None });
+            settle(&store).await;
+            assert_eq!(transport.lock().send_calls, ["first"]);
+            let waiting: Vec<String> = store.inner.private.lock().outbox.iter().map(|item| item.temp_guid.clone()).collect();
+            assert_eq!(waiting, temps[..1]);
+            let state = store.state();
+            let named = state.messages["a"].iter().find(|row| row.guid.starts_with("msg-")).unwrap();
+            assert_eq!(named.temp_guid.as_ref(), Some(&temps[1]));
+            assert!(state.messages["a"].iter().any(|row| row.guid == temps[0] && row.error.is_none()));
+            drop(state);
             store.stop().await;
         }
 
@@ -4679,59 +4558,13 @@ mod tests {
             working: Option<String>,
             next: VecDeque<Fate>,
             sends: Vec<String>,
-            lookups: usize,
-            lookups_fail: bool,
-            /// How far the Mac's clock is behind.
-            clock_behind: Millis,
         }
 
         impl Mac {
             fn deliver(&mut self, text: &str) {
                 self.working = None;
-                self.row(text, now_ms() - self.clock_behind);
-            }
-
-            fn row(&mut self, text: &str, date: Millis) {
                 let guid = format!("row-{}", self.rows.len());
-                self.rows.push(json!({ "guid": guid, "text": text, "dateCreated": date, "isFromMe": true, "chats": [{ "guid": "a" }] }));
-            }
-
-            /// What `latest_row` and `sent_since` ask: rows by number or by date, newest first.
-            fn query(&mut self, request: &Request) -> Response {
-                let body = request.json();
-                let clauses = body["where"].as_array().cloned().unwrap_or_default();
-                let row = |name: &str| clauses.iter().find(|clause| clause["statement"].as_str().unwrap().contains(name)).map(|clause| clause["args"]["row"].as_u64().unwrap());
-                if body.to_string().contains("is_from_me") {
-                    self.lookups += 1;
-                    if self.lookups_fail {
-                        return Response::json(500, json!({ "status": 500, "message": "Server Error" }));
-                    }
-                }
-                let after = body["after"].as_i64();
-                let mut rows: Vec<Value> = Vec::new();
-                for (index, found) in self.rows.iter().enumerate() {
-                    let number = index as u64 + 1;
-                    if row("ROWID >").is_none_or(|row| number > row) && row("ROWID =").is_none_or(|row| number == row) && after.is_none_or(|after| found["dateCreated"].as_i64().unwrap() >= after) {
-                        let mut found = found.clone();
-                        found["originalROWID"] = json!(number);
-                        rows.push(found);
-                    }
-                }
-                rows.sort_by_key(|row| -row["dateCreated"].as_i64().unwrap());
-                let total = rows.len();
-                let page: Vec<Value> = rows.into_iter().skip(body["offset"].as_u64().unwrap_or(0) as usize).take(body["limit"].as_u64().unwrap() as usize).collect();
-                Response::json(200, json!({ "status": 200, "message": "Success", "data": page, "metadata": { "total": total } }))
-            }
-
-            /// `before` counts in, as chat.db is asked for `date <= before`.
-            fn history(&mut self, target: &str) -> Response {
-                let url = url::Url::parse(&format!("http://mac{target}")).unwrap();
-                let number = |key: &str| url.query_pairs().find(|(name, _)| name == key).and_then(|(_, value)| value.parse::<i64>().ok());
-                let mut rows: Vec<Value> =
-                    self.rows.iter().filter(|row| number("before").is_none_or(|before| row["dateCreated"].as_i64().unwrap() <= before)).cloned().collect();
-                rows.sort_by_key(|row| -row["dateCreated"].as_i64().unwrap());
-                rows.truncate(number("limit").unwrap() as usize);
-                Response::json(200, json!({ "status": 200, "message": "Success", "data": rows }))
+                self.rows.push(json!({ "guid": guid, "text": text, "dateCreated": now_ms(), "isFromMe": true, "chats": [{ "guid": "a" }] }));
             }
 
             fn send(&mut self, request: &Request) -> Response {
@@ -4775,9 +4608,6 @@ mod tests {
                 let mac = Arc::new(Mutex::new(Mac { next: fates.into_iter().collect(), ..Mac::default() }));
                 let shared = mac.clone();
                 let server = serve(move |request| match request.path() {
-                    "/api/v1/chat/a/message" => shared.lock().history(&request.target),
-                    "/api/v1/message/query" => shared.lock().query(request),
-                    "/api/v1/server/statistics/totals" => Response::json(200, json!({ "status": 200, "data": { "messages": 0 } })),
                     "/api/v1/message/text" | "/api/v1/message/attachment" => shared.lock().send(request),
                     _ => Response::json(404, json!({ "status": 404, "message": "Not Found" })),
                 })
@@ -4845,27 +4675,27 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
-        async fn a_lookup_that_fails_is_not_a_no_and_ends_with_the_deadline() {
+        async fn a_send_the_server_is_still_at_goes_out_once_and_ends_with_its_deadline() {
             let fixture = Fixture::new([Fate::UnderWay]).await;
-            fixture.mac.lock().lookups_fail = true;
             let mut store = fixture.store().await;
+            let began = now_ms();
             store.send("a", "once", None);
             store.send("a", "after", None);
             turn(&store).await;
-            let began = now_ms();
             for _ in 0..8 {
                 next_turn(&store).await;
             }
-            assert_eq!(fixture.mac.lock().lookups, 8);
             assert_eq!((fixture.sends(), store.pending_sends(), error(&store)), (1, 2, None));
 
             // A relaunch does not start the clock again.
             store = relaunched(&fixture, store).await;
             turn(&store).await;
             while store.pending_sends() > 1 {
+                assert_eq!(fixture.sends(), 1);
                 next_turn(&store).await;
             }
-            assert!(now_ms() - began <= SEND_TEXT_TIMEOUT.as_millis() as Millis, "{}", now_ms() - began);
+            let took = Duration::from_millis((now_ms() - began) as u64);
+            assert!(took >= SEND_TEXT_TIMEOUT && took < SEND_TEXT_TIMEOUT + SEND_POLL, "{took:?}");
             assert_eq!(error(&store).as_deref(), Some(SEND_UNCONFIRMED));
             // The next one in the chat is free to go.
             until("the send after it", || store.pending_sends() == 0).await;
@@ -4884,35 +4714,18 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
-        async fn a_relaunch_does_not_repeat_a_send_behind_everything_said_since() {
+        async fn a_relaunch_does_not_repeat_a_send_whose_answer_was_lost() {
             let fixture = Fixture::new([Fate::AnswerLost]).await;
             let store = fixture.store().await;
             store.send("a", "once", None);
             turn(&store).await;
-            for n in 0..120 {
-                fixture.mac.lock().row(&format!("later {n}"), now_ms() + n);
-            }
             let store = relaunched(&fixture, store).await;
             run_out(&store).await;
             assert_eq!((fixture.sends(), error(&store).as_deref()), (1, Some(SEND_UNCONFIRMED)));
         }
 
         #[tokio::test(start_paused = true)]
-        async fn the_macs_clock_does_not_matter_to_whether_a_send_is_there() {
-            let fixture = Fixture::new([Fate::AnswerLost]).await;
-            fixture.mac.lock().clock_behind = 3 * 24 * 3_600_000;
-            fixture.mac.lock().row("before", 1000);
-            let store = fixture.store().await;
-            store.send("a", "once", None);
-            turn(&store).await;
-            next_turn(&store).await;
-            let store = relaunched(&fixture, store).await;
-            run_out(&store).await;
-            assert_eq!((fixture.sends(), error(&store).as_deref()), (1, Some(SEND_UNCONFIRMED)));
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn a_send_cut_off_by_a_crash_is_looked_up_first() {
+        async fn a_send_cut_off_by_a_crash_is_not_repeated() {
             let fixture = Fixture::new([Fate::UnderWay]).await;
             let store = fixture.store().await;
             store.send("a", "once", None);
@@ -4926,7 +4739,6 @@ mod tests {
 
             let store = fixture.store().await;
             turn(&store).await;
-            next_turn(&store).await;
             assert_eq!((fixture.sends(), store.pending_sends()), (1, 1));
             name_it(&store, "row-0");
             assert_eq!((store.pending_sends(), error(&store)), (0, None));
@@ -4950,25 +4762,16 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
-        async fn an_outbox_from_before_is_looked_up_before_anything_is_sent() {
-            for delivered in [true, false] {
-                let fixture = Fixture::new([]).await;
-                let store = fixture.store().await;
-                store.inner.schedule_cache();
-                store.stop().await;
-                from_before(&store, &fixture.dir.join("cache/state.json"));
-                if delivered {
-                    fixture.mac.lock().deliver("once");
-                }
-                let store = fixture.store().await;
-                run_out(&store).await;
-                assert!(fixture.mac.lock().lookups > 0);
-                if delivered {
-                    assert_eq!((fixture.sends(), error(&store).as_deref()), (0, Some(SEND_UNCONFIRMED)));
-                } else {
-                    assert_eq!((fixture.sends(), error(&store)), (1, None));
-                }
-            }
+        async fn an_outbox_that_does_not_say_what_was_tried_is_left_to_the_user() {
+            let fixture = Fixture::new([]).await;
+            let store = fixture.store().await;
+            store.inner.schedule_cache();
+            store.stop().await;
+            from_before(&store, &fixture.dir.join("cache/state.json"));
+            let store = fixture.store().await;
+            assert_eq!(store.pending_sends(), 1);
+            run_out(&store).await;
+            assert_eq!((fixture.sends(), error(&store).as_deref()), (0, Some(SEND_UNCONFIRMED)));
         }
 
         #[tokio::test(start_paused = true)]
@@ -4997,71 +4800,19 @@ mod tests {
             let store = fixture.store().await;
             store.send_attachment("a", &file, None);
             turn(&store).await;
-            next_turn(&store).await;
-            assert_eq!(fixture.sends(), 2);
             store.send("b", "meanwhile", None);
             until("the other chat", || store.pending_sends() == 1).await;
             // Eighteen minutes.
             for _ in 0..108 {
                 next_turn(&store).await;
             }
-            assert_eq!((fixture.sends(), store.pending_sends(), error(&store)), (3, 1, None));
+            assert_eq!((fixture.sends(), store.pending_sends(), error(&store)), (2, 1, None));
 
-            fixture.mac.lock().deliver("");
-            fixture.mac.lock().rows.last_mut().unwrap()["attachments"] = json!([{ "guid": "att", "transferName": "clip.mov" }]);
             let store = relaunched(&fixture, store).await;
             run_out(&store).await;
-            assert_eq!((fixture.sends(), error(&store).as_deref()), (3, Some(SEND_UNCONFIRMED)));
+            assert_eq!((fixture.sends(), error(&store).as_deref()), (2, Some(SEND_UNCONFIRMED)));
         }
 
-        #[tokio::test(start_paused = true)]
-        async fn fails_a_send_the_server_gave_up_on_without_repeating_it() {
-            let fixture = Fixture::new([Fate::UnderWay]).await;
-            let store = fixture.store().await;
-            store.send("a", "stuck", None);
-            turn(&store).await;
-            while store.pending_sends() > 0 {
-                next_turn(&store).await;
-            }
-            assert_eq!(fixture.sends(), 2);
-            assert_eq!(error(&store).as_deref(), Some(SEND_UNCONFIRMED));
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn what_can_be_a_send_keeps_it_from_going_twice() {
-            let mine = Message { reply_to: Some("reply".into()), ..message("a", "\"ok\"  https://example.org", now_ms(), true) };
-            let send = |send, optimistic: &Message| OutboxItem {
-                chat_guid: "a".into(),
-                temp_guid: optimistic.guid.clone(),
-                optimistic: optimistic.clone(),
-                reply_root: Some("root".into()),
-                send,
-                state: SendState::Queued,
-                unsent: 0,
-                due: None,
-            };
-            let text = send(Outgoing::Text { text: mine.text.clone(), reply_to: mine.reply_to.clone(), effect: None }, &mine);
-            let theirs = |reply_to: Option<&str>| Message { reply_to: reply_to.map(str::to_owned), ..message("a", "\u{201c}ok\u{201d} https://example.org", 1000, true) };
-            for target in [Some("root"), Some("reply"), None] {
-                assert!(text.could_be(&theirs(target)));
-            }
-            assert!(!text.could_be(&theirs(Some("another"))));
-            assert!(!text.could_be(&Message { from_me: false, ..theirs(None) }));
-            assert!(!text.could_be(&Message { text: "no".into(), ..theirs(None) }));
-            assert!(text.could_be(&Message { text: String::new(), date_retracted: Some(2000), ..theirs(None) }));
-
-            let file = |name: &str, hidden| Attachment { hidden, name: name.into(), ..media("a", "att", 1000, 1, "image/heic").attachments.remove(0) };
-            let with = |attachments: Vec<Attachment>| Message { attachments, ..theirs(None) };
-            // The preview the Mac makes for a link.
-            assert!(text.could_be(&with(vec![file("preview", true)])));
-            assert!(!text.could_be(&with(vec![file("photo.heic", false)])));
-
-            let photo = send(Outgoing::Attachment { path: "/p".into(), name: "photo 1.heic".into() }, &message("a", "", 1000, true));
-            assert!(photo.could_be(&with(vec![file("photo_1.jpeg", false)])));
-            assert!(same_file("Caf\u{e9}.heic", "Cafe\u{301}.heic"));
-            assert!(!photo.could_be(&with(vec![file("other.heic", false)])));
-            assert!(photo.could_be(&Message { attachment_pending: true, ..theirs(None) }));
-        }
     }
 
     mod reading {
