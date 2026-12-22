@@ -1058,6 +1058,9 @@ impl Transport for BlueBubblesTransport {
         if let Some(before) = options.before {
             query.push(("before", before.to_string()));
         }
+        if options.offset > 0 {
+            query.push(("offset", options.offset.to_string()));
+        }
         let raw: Vec<RawMessage> = self.inner.data(reqwest::Method::GET, &format!("/chat/{}/message", enc(chat_guid)), &query, Body::None).await?;
         let has_more = raw.len() == options.limit as usize;
         let mut items = self.inner.map_messages(&raw, Some(chat_guid)).await;
@@ -1737,7 +1740,7 @@ mod tests {
         println!("chats: {} (groups {groups}, icons {icons}), services {:?}", chats.items.len(), chats.items.iter().map(|chat| chat.service).collect::<Vec<_>>());
 
         let first = &chats.items[0];
-        let page = transport.load_messages(&first.guid, LoadMessagesOptions { limit: 10, before: None }).await.unwrap();
+        let page = transport.load_messages(&first.guid, LoadMessagesOptions { limit: 10, before: None, offset: 0 }).await.unwrap();
         let sorted = page.items.windows(2).all(|pair| pair[0].date <= pair[1].date);
         println!("page: {} messages, has_more {}, ascending {sorted}, with parts {}", page.items.len(), page.has_more, page.items.iter().filter(|m| m.parts.is_some()).count());
 

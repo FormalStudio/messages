@@ -840,9 +840,10 @@ impl Transport for DemoTransport {
             .get(chat_guid)
             .map(|list| list.iter().filter(|message| options.before.is_none_or(|before| message.date <= before)).collect())
             .unwrap_or_default();
-        let start = all.len().saturating_sub(options.limit as usize);
-        let items: Vec<Message> = all[start..].iter().map(|message| (*message).clone()).collect();
-        Ok(Page { has_more: items.len() < all.len(), items })
+        let end = all.len().saturating_sub(options.offset as usize);
+        let start = end.saturating_sub(options.limit as usize);
+        let items: Vec<Message> = all[start..end].iter().map(|message| (*message).clone()).collect();
+        Ok(Page { has_more: start > 0, items })
     }
 
     // The fixtures reach the store as events, so the table behind them never moves.
@@ -1204,7 +1205,7 @@ mod tests {
         let chats = demo.list_chats(ListChatsOptions::default()).await.unwrap().items;
         assert_eq!(chats.len(), 10);
         assert_eq!(chats[0].guid, "iMessage;-;+14155550134");
-        let alex = demo.load_messages("iMessage;-;+14155550134", LoadMessagesOptions { limit: 50, before: None }).await.unwrap();
+        let alex = demo.load_messages("iMessage;-;+14155550134", LoadMessagesOptions { limit: 50, before: None, offset: 0 }).await.unwrap();
         assert_eq!(alex.items.len(), 14);
         assert_eq!(alex.items[13].attachments[0].mime, "video/mp4");
         assert_eq!(alex.items[12].attachments[0].mime, "image/gif");

@@ -14,7 +14,7 @@
 //! task can await `recv()` directly.
 
 use std::cmp::Ordering as CmpOrdering;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -40,7 +40,7 @@ use crate::model::{
     capabilities_for, handle_name,
 };
 use crate::transport::{
-    AttachmentPathOptions, ConnectionStatus, EditOptions, FaceTimeStatus, ListChatsOptions, LoadMessagesOptions, PAGE_LIMIT, Page, ReactOptions, RowCursor,
+    AttachmentPathOptions, ConnectionStatus, EditOptions, FaceTimeStatus, ListChatsOptions, LoadMessagesOptions, Page, ReactOptions, RowCursor,
     SEND_ATTACHMENT_TIMEOUT, SEND_TEXT_TIMEOUT, SendAttachmentOptions, SendTextOptions, SentSince, Transport, TransportError, TransportEvent, TransportKind,
 };
 
@@ -90,7 +90,7 @@ pub struct AppState {
     /// Visible rows per chat guid, ascending by date. Reactions are folded into `tapbacks`.
     pub messages: HashMap<String, Vec<Arc<Message>>>,
     /// Absent means the chat was never paged, which `select_chat` and `warm_threads` rely on.
-    pub has_older: HashMap<String, bool>,
+    pub reach: HashMap<String, Reach>,
     pub loading: HashSet<String>,
     pub typing: HashSet<String>,
     pub selected_chat: Option<String>,
@@ -122,6 +122,24 @@ pub struct AppState {
 }
 
 
+/// How far back a paged thread holds what the server has. Paging goes on from
+/// here and not from the oldest row on screen: a send from long ago can stand far in front of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    Whole,
+    /// Everything from this date on, and there is more before it.
+    From(Millis),
+}
+
+impl Reach {
+    pub fn holds(self, date: Millis) -> bool {
+        match self {
+            Reach::Whole => true,
+            Reach::From(oldest) => date >= oldest,
+        }
+    }
+}
+
 impl AppState {
     pub fn new(gif_favorites: HashMap<String, GifFavorite>) -> Self {
         Self {
@@ -132,7 +150,7 @@ impl AppState {
             capabilities: capabilities_for(None),
             chats: Vec::new(),
             messages: HashMap::new(),
-            has_older: HashMap::new(),
+            reach: HashMap::new(),
             loading: HashSet::new(),
             typing: HashSet::new(),
             selected_chat: None,
@@ -162,8 +180,7 @@ impl AppState {
     /// A message in front of the rows its thread holds, where paging back will find it.
     fn before_window(&self, message: &Message) -> bool {
         message.reaction.is_none()
-            && self.has_older.get(&message.chat_guid) == Some(&true)
-            && self.messages.get(&message.chat_guid).and_then(|list| list.first()).is_some_and(|oldest| message.date < oldest.date)
+            && self.reach.get(&message.chat_guid).is_some_and(|reach| !reach.holds(message.date))
             && self.find_message(&message.chat_guid, &message.guid).is_none()
     }
 
@@ -197,7 +214,7 @@ pub enum StoreEvent {
     ChatList,
     /// One chat row changed in place: unread, pinned, muted, read receipts, last message, name, participants, icon.
     Chat(String),
-    /// Rows of this chat were added, removed or reordered, or `has_older` / `loading` changed.
+    /// Rows of this chat were added, removed or reordered, or `reach` / `loading` changed.
     Thread(String),
     /// One message changed in place without moving: tapbacks, local path, measured size, receipts, edit, unsend, error.
     Message { chat_guid: String, message_guid: String },
@@ -668,24 +685,42 @@ impl<'a> PageRequest<'a> {
         Self { store, chat_guid }
     }
 
-    fn epoch(&self) -> u64 {
-        self.store.inner.private.lock().paging_epoch
+    /// Puts a page asked for at `epoch` in its thread, whose rows and reach
+    /// `settle` then brings in line, and with it what the sweep held back for it.
+    /// All under one lock: the sweep finds the thread either before the page or after it.
+    /// False when the threads were reset in the meantime.
+    fn commit(&self, epoch: u64, page: Vec<Message>, settle: impl FnOnce(&mut AppState) -> Reach) -> bool {
+        let inner = &self.store.inner;
+        let followups = inner.update(|state, events| {
+            if inner.private.lock().paging_epoch != epoch {
+                return None;
+            }
+            let mut followups: Vec<Followup> = page.into_iter().map(|message| inner.apply_message(state, events, message, true, true)).collect();
+            let rows = |state: &AppState| state.messages.get(self.chat_guid).map_or(0, Vec::len);
+            let before = rows(state);
+            let reach = settle(state);
+            if state.reach.insert(self.chat_guid.to_owned(), reach) != Some(reach) || rows(state) != before {
+                push_event(events, StoreEvent::Thread(self.chat_guid.to_owned()));
+            }
+            let held = inner.private.lock().paging.get_mut(self.chat_guid).map(|(_, held)| std::mem::take(held)).unwrap_or_default();
+            followups.extend(inner.apply_swept(state, events, held));
+            Some(followups)
+        });
+        let committed = followups.is_some();
+        self.store.follow_up(followups.into_iter().flatten());
+        committed
     }
 }
 
 impl Drop for PageRequest<'_> {
     fn drop(&mut self) {
-        let held = {
-            let mut private = self.store.inner.private.lock();
-            let Some((pages, _)) = private.paging.get_mut(self.chat_guid) else { return };
+        let mut private = self.store.inner.private.lock();
+        if let Some((pages, _)) = private.paging.get_mut(self.chat_guid) {
             *pages -= 1;
-            if *pages > 0 {
-                return;
+            // What a page that never came was to bring, the next one brings.
+            if *pages == 0 {
+                private.paging.remove(self.chat_guid);
             }
-            private.paging.remove(self.chat_guid).map(|(_, held)| held).unwrap_or_default()
-        };
-        if !held.is_empty() {
-            self.store.apply_swept(held);
         }
     }
 }
@@ -878,7 +913,7 @@ impl MessagesStore {
             }
             let unpaged = {
                 let state = self.inner.state.read();
-                state.selected_chat.clone().filter(|selected| !state.has_older.contains_key(selected))
+                state.selected_chat.clone().filter(|selected| !state.reach.contains_key(selected))
             };
             if let Some(selected) = unpaged {
                 self.load_older(&selected, false).await;
@@ -949,7 +984,10 @@ impl MessagesStore {
                 .selected_chat
                 .filter(|selected| cached.chats.iter().any(|chat| &chat.guid == selected))
                 .or_else(|| cached.chats.first().map(|chat| chat.guid.clone()));
-            state.has_older = if cached.cursor.is_some() { cached.messages.keys().map(|guid| (guid.clone(), true)).collect() } else { HashMap::new() };
+            if cached.cursor.is_some() {
+                let oldest = cached.messages.iter().filter_map(|(guid, list)| Some((guid.clone(), Reach::From(list.first()?.date))));
+                state.reach = oldest.collect();
+            }
             state.cursor = cached.cursor;
             for guid in cached.messages.keys() {
                 push_event(events, StoreEvent::Thread(guid.clone()));
@@ -1323,8 +1361,13 @@ impl MessagesStore {
             }),
             TransportEvent::Contacts(contacts) => self.set_contacts(contacts),
             // iCloud stores messages from years ago on a new Mac, and the server announces them like any other.
-            TransportEvent::Message(message) if self.inner.state.read().before_window(&message) && !self.inner.awaits(&message) => {}
-            TransportEvent::Message(message) => self.apply_message(message, true, false),
+            TransportEvent::Message(message) => {
+                let followup = self.inner.update(|state, events| {
+                    let behind = state.before_window(&message) && !self.inner.awaits(&message);
+                    (!behind).then(|| self.inner.apply_message(state, events, message, true, false))
+                });
+                self.follow_up(followup);
+            }
             TransportEvent::Chat(chat) => self.upsert_chat(chat),
             TransportEvent::ChatRemoved { chat_guid } => self.inner.update(|state, events| {
                 let next: Vec<Arc<Chat>> = state.chats.iter().filter(|chat| chat.guid != chat_guid).cloned().collect();
@@ -1457,7 +1500,7 @@ impl MessagesStore {
             let state = self.inner.state.read();
             let selected = state.selected_chat.clone();
             let members = selected.as_deref().map(|selected| conversation_members(&state.grouping, selected)).unwrap_or_default();
-            members.into_iter().filter(|member| Some(member) == selected.as_ref() || !state.has_older.contains_key(member)).collect()
+            members.into_iter().filter(|member| Some(member) == selected.as_ref() || !state.reach.contains_key(member)).collect()
         };
         for chat_guid in open {
             match self.load_newest(&chat_guid).await {
@@ -1526,7 +1569,7 @@ impl MessagesStore {
     fn repage_all(&self) {
         self.inner.update(|state, events| {
             self.inner.private.lock().paging_epoch += 1;
-            for (chat_guid, _) in state.has_older.drain() {
+            for (chat_guid, _) in state.reach.drain() {
                 push_event(events, StoreEvent::Thread(chat_guid));
             }
         });
@@ -1578,23 +1621,9 @@ impl MessagesStore {
         Ok(true)
     }
 
-    /// Rows found out of thread order. One in front of what its thread holds, or
-    /// in a thread nobody paged, would leave a gap behind it; paging brings it,
-    /// unless the page was asked for before the row was there: then it waits for that page.
     fn apply_swept(&self, messages: Vec<Message>) {
-        self.inner.batch(|| {
-            for message in messages {
-                let wanted = {
-                    let state = self.inner.state.read();
-                    message.reaction.is_some() || (state.has_older.contains_key(&message.chat_guid) && !state.before_window(&message))
-                };
-                if wanted {
-                    self.apply_message(message, true, true);
-                } else if let Some((_, held)) = self.inner.private.lock().paging.get_mut(&message.chat_guid) {
-                    held.push(message);
-                }
-            }
-        });
+        let followups = self.inner.update(|state, events| self.inner.apply_swept(state, events, messages));
+        self.follow_up(followups);
     }
 
     /// Reads the newest page of a thread and makes the rows here match it: what
@@ -1606,38 +1635,30 @@ impl MessagesStore {
             state.messages.get(chat_guid).into_iter().flatten().map(|row| row.guid.clone()).collect()
         };
         let request = PageRequest::new(self, chat_guid);
-        let page = loop {
-            let epoch = request.epoch();
-            let page = self.inner.transport.load_messages(chat_guid, LoadMessagesOptions { limit: self.page_size(), before: None }).await?;
-            if request.epoch() == epoch {
-                break page;
-            }
-        };
-        let floor = page.items.first().map(|message| message.date).filter(|_| page.has_more);
-        let listed: HashSet<String> = page.items.iter().map(|message| message.guid.clone()).collect();
-        self.inner.batch(|| {
-            for message in page.items {
-                self.apply_message(message, true, true);
-            }
-            self.inner.update(|state, events| {
-                let paged = state.has_older.contains_key(chat_guid);
+        loop {
+            let epoch = self.inner.private.lock().paging_epoch;
+            let page = self.inner.transport.load_messages(chat_guid, LoadMessagesOptions { limit: self.page_size(), before: None, offset: 0 }).await?;
+            let floor = page.items.first().map(|message| message.date).filter(|_| page.has_more);
+            let listed: HashSet<String> = page.items.iter().map(|message| message.guid.clone()).collect();
+            let committed = request.commit(epoch, page.items, |state| {
+                let before = state.reach.get(chat_guid).copied();
                 let list = state.messages.entry(chat_guid.to_owned()).or_default();
-                let before = list.len();
                 list.retain(|row| {
-                    // One from before the page would be the oldest row, and paging back would start behind the gap.
-                    let arrived_since = !known.contains(&row.guid) && (paged || floor.is_none_or(|floor| row.date >= floor));
-                    row.local() || arrived_since || listed.contains(&row.guid) || (paged && floor.is_some_and(|floor| row.date <= floor))
+                    // One from before the page would stand in front of a gap.
+                    let arrived_since = !known.contains(&row.guid) && (before.is_some() || floor.is_none_or(|floor| row.date >= floor));
+                    row.local() || arrived_since || listed.contains(&row.guid) || (before.is_some() && floor.is_some_and(|floor| row.date <= floor))
                 });
-                let mut changed = list.len() != before;
-                if !paged || !page.has_more {
-                    changed |= state.has_older.insert(chat_guid.to_owned(), page.has_more) != Some(page.has_more);
-                }
-                if changed {
-                    push_event(events, StoreEvent::Thread(chat_guid.to_owned()));
+                match (before, floor) {
+                    (_, None) => Reach::Whole,
+                    (None, Some(floor)) => Reach::From(floor),
+                    (Some(Reach::From(oldest)), Some(floor)) => Reach::From(oldest.min(floor)),
+                    (Some(Reach::Whole), Some(_)) => Reach::Whole,
                 }
             });
-        });
-        Ok(())
+            if committed {
+                return Ok(());
+            }
+        }
     }
 
     /// Pages the threads nobody has opened yet, most recent conversation first,
@@ -1661,11 +1682,11 @@ impl MessagesStore {
             }
             // Never paged, or paged so thin that opening it would page again: the
             // sweep leaves a chat holding the two rows it happened to touch.
-            let (has_older, loaded) = {
+            let (reach, loaded) = {
                 let state = self.inner.state.read();
-                (state.has_older.get(guid).copied(), state.messages.get(guid).map_or(0, Vec::len))
+                (state.reach.get(guid).copied(), state.messages.get(guid).map_or(0, Vec::len))
             };
-            if has_older.is_none() || (has_older == Some(true) && loaded < WARM_MESSAGES) {
+            if reach.is_none() || (matches!(reach, Some(Reach::From(_))) && loaded < WARM_MESSAGES) {
                 self.load_older(guid, true).await;
                 self.pause(WARM_GAP_MS).await;
             }
@@ -1706,7 +1727,7 @@ impl MessagesStore {
     }
 
     /// Drops the oldest rows of every conversation but the open one. A chat that
-    /// loses rows gets `has_older` back, since paging into them again has to keep working.
+    /// loses rows reaches less far back, since paging into them again has to keep working.
     fn trim_messages(&self) {
         self.inner.update(|state, events| {
             let open: HashSet<String> =
@@ -1722,8 +1743,11 @@ impl MessagesStore {
                     spare = spare.saturating_sub(1);
                     kept
                 });
-                if let Some(has_older) = state.has_older.get_mut(guid) {
-                    *has_older = true;
+                if let Some(reach) = state.reach.get(guid).copied() {
+                    match list.iter().find(|row| !row.local() && reach.holds(row.date)) {
+                        Some(oldest) => state.reach.insert(guid.clone(), Reach::From(oldest.date)),
+                        None => state.reach.remove(guid),
+                    };
                 }
                 push_event(events, StoreEvent::Thread(guid.clone()));
             }
@@ -1845,7 +1869,7 @@ impl MessagesStore {
         // A chat the socket or the sweep touched holds a few recent rows and no page boundary yet; page it before showing it.
         let unpaged: Vec<String> = {
             let state = self.inner.state.read();
-            conversation_members(&state.grouping, &chat_guid).into_iter().filter(|member| !state.has_older.contains_key(member)).collect()
+            conversation_members(&state.grouping, &chat_guid).into_iter().filter(|member| !state.reach.contains_key(member)).collect()
         };
         futures_util::future::join_all(unpaged.iter().map(|member| self.load_older(member, false))).await;
     }
@@ -1858,22 +1882,22 @@ impl MessagesStore {
 
     /// Port of `loadOlder`. `quiet` keeps a failure out of `error`.
     pub async fn load_older(&self, chat_guid: &str, quiet: bool) {
-        let oldest = self.inner.update(|state, events| {
+        let reach = self.inner.update(|state, events| {
             if state.loading.contains(chat_guid) {
                 return None;
             }
-            if state.messages.contains_key(chat_guid) && state.has_older.get(chat_guid) == Some(&false) {
+            let reach = state.reach.get(chat_guid).copied();
+            if reach == Some(Reach::Whole) {
                 return None;
             }
             state.loading.insert(chat_guid.to_owned());
             push_event(events, StoreEvent::Thread(chat_guid.to_owned()));
-            let paged = state.has_older.contains_key(chat_guid);
-            Some(state.messages.get(chat_guid).and_then(|list| list.first()).map(|message| message.date).filter(|_| paged))
+            Some(reach)
         });
-        let Some(oldest) = oldest else { return };
-        let loaded = match oldest {
-            Some(oldest) => self.load_before(chat_guid, oldest).await,
-            None => self.load_newest(chat_guid).await,
+        let Some(reach) = reach else { return };
+        let loaded = match reach {
+            Some(Reach::From(oldest)) => self.load_before(chat_guid, oldest).await,
+            _ => self.load_newest(chat_guid).await,
         };
         // A background page that fails is retried by the next pass; it has no business in front of the user.
         if let Err(error) = loaded
@@ -1888,51 +1912,50 @@ impl MessagesStore {
     }
 
     /// The page behind `oldest`. It starts with that same millisecond, which can
-    /// hold more messages than the page before had room for.
+    /// hold more messages than fit in a page, and paging by date never gets past those.
     async fn page_before(&self, chat_guid: &str, oldest: Millis) -> Result<Page<Message>, TransportError> {
-        let here = self.inner.state.read().messages.get(chat_guid).map_or(0, |list| list.iter().filter(|row| (oldest..=oldest + 1).contains(&row.date)).count());
-        let mut limit = (self.page_size() + here as u32).min(PAGE_LIMIT);
+        let limit = self.page_size();
+        let mut items = Vec::new();
+        let mut offset = 0;
         loop {
-            let page = self.inner.transport.load_messages(chat_guid, LoadMessagesOptions { limit, before: Some(oldest + 1) }).await?;
-            if !page.has_more || page.items.first().is_some_and(|first| first.date < oldest) {
-                return Ok(page);
+            let mut page = self.inner.transport.load_messages(chat_guid, LoadMessagesOptions { limit, before: Some(oldest + 1), offset }).await?;
+            page.items.append(&mut items);
+            items = page.items;
+            if !page.has_more || items.first().is_some_and(|first| first.date < oldest) {
+                return Ok(Page { items, has_more: page.has_more });
             }
-            if limit >= PAGE_LIMIT {
-                return Err(TransportError::Network("More messages share one moment than the server lists".into()));
-            }
-            limit = (limit * 2).min(PAGE_LIMIT);
+            offset += limit;
         }
     }
 
     async fn load_before(&self, chat_guid: &str, oldest: Millis) -> Result<(), TransportError> {
         let request = PageRequest::new(self, chat_guid);
-        let epoch = request.epoch();
+        let epoch = self.inner.private.lock().paging_epoch;
         let page = self.page_before(chat_guid, oldest).await?;
-        // The thread is paged from its newest row again, and may not reach back to here.
-        if request.epoch() != epoch {
-            return Ok(());
-        }
-        self.inner.batch(|| {
-            for message in page.items {
-                self.apply_message(message, true, true);
-            }
-            self.inner.update(|state, events| {
-                if let Some(has_older) = state.has_older.get_mut(chat_guid) {
-                    *has_older = page.has_more;
-                }
-                push_event(events, StoreEvent::Thread(chat_guid.to_owned()));
-            });
-        });
+        let reach = match page.items.first() {
+            Some(first) if page.has_more => Reach::From(first.date.min(oldest)),
+            _ => Reach::Whole,
+        };
+        // Refused, the thread is paged from its newest row again and may not reach back to here.
+        request.commit(epoch, page.items, |_| reach);
         Ok(())
     }
 
     pub fn apply_message(&self, message: Message, from_server: bool, silent: bool) {
-        let followup = self.inner.update(|state, events| self.inner.apply_message(state, events, message, from_server, silent));
-        if let Some(chat_guid) = followup.read_receipt {
+        self.follow_up([self.inner.update(|state, events| self.inner.apply_message(state, events, message, from_server, silent))]);
+    }
+
+    fn follow_up(&self, followups: impl IntoIterator<Item = Followup>) {
+        let (mut read, mut fetch) = (BTreeSet::new(), BTreeSet::new());
+        for followup in followups {
+            read.extend(followup.read_receipt);
+            fetch.extend(followup.fetch_chat);
+        }
+        for chat_guid in read {
             let store = self.clone();
             self.spawn(async move { store.send_read_receipt(&chat_guid).await });
         }
-        if let Some(chat_guid) = followup.fetch_chat {
+        for chat_guid in fetch {
             let store = self.clone();
             self.spawn(async move {
                 if let Ok(chat) = store.inner.transport.get_chat(&chat_guid).await {
@@ -2849,7 +2872,7 @@ impl MessagesStore {
             self.inner.set_chats(state, events, next);
             // Everything keyed on a chat that has gone, or it would keep its thread, draft and flags for the life of the process.
             state.messages.remove(chat_guid);
-            state.has_older.remove(chat_guid);
+            state.reach.remove(chat_guid);
             state.loading.remove(chat_guid);
             if state.typing.remove(chat_guid) {
                 push_event(events, StoreEvent::Typing(chat_guid.to_owned()));
@@ -3279,6 +3302,21 @@ impl Inner {
         if fresh == **chat { chat.clone() } else { Arc::new(fresh) }
     }
 
+    /// Rows found out of thread order. One in front of what its thread holds, or
+    /// in a thread nobody paged, would leave a gap behind it; paging brings it,
+    /// unless the page was asked for before the row was there: then it waits for that page.
+    fn apply_swept(&self, state: &mut AppState, events: &mut Vec<StoreEvent>, messages: Vec<Message>) -> Vec<Followup> {
+        let mut followups = Vec::new();
+        for message in messages {
+            if message.reaction.is_some() || (state.reach.contains_key(&message.chat_guid) && !state.before_window(&message)) {
+                followups.push(self.apply_message(state, events, message, true, true));
+            } else if let Some((_, held)) = self.private.lock().paging.get_mut(&message.chat_guid) {
+                held.push(message);
+            }
+        }
+        followups
+    }
+
     /// `set_chats` with the server's own list: a chat that is gone takes its
     /// thread along. When it was open, the rest of its conversation takes over,
     /// or else the top of the list.
@@ -3289,7 +3327,7 @@ impl Inner {
         self.set_chats(state, events, next);
         for chat_guid in gone {
             state.messages.remove(&chat_guid);
-            state.has_older.remove(&chat_guid);
+            state.reach.remove(&chat_guid);
             self.private.lock().outbox.retain(|item| item.chat_guid != chat_guid || !item.state.over());
             if state.selected_chat.as_ref() == Some(&chat_guid) {
                 let heir = state.chats.iter().find(|chat| siblings.contains(&chat.guid)).or(state.chats.first());
@@ -3869,9 +3907,9 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
             }
             all.sort_by_key(|item| item.date);
-            let start = all.len().saturating_sub(options.limit as usize);
-            let items = all[start..].to_vec();
-            Ok(Page { has_more: items.len() < all.len(), items })
+            let end = all.len().saturating_sub(options.offset as usize);
+            let start = end.saturating_sub(options.limit as usize);
+            Ok(Page { has_more: start > 0, items: all[start..end].to_vec() })
         }
 
         /// A message's row is its place in `messages`, counted from 1.
@@ -4824,7 +4862,7 @@ mod tests {
             settle(&store).await;
             assert_eq!(store.state().selected_chat.as_deref(), Some("a"));
             assert_eq!(store.state().messages["b"].len(), 50);
-            assert_eq!(store.state().has_older.get("b"), Some(&true));
+            assert!(matches!(store.state().reach.get("b"), Some(Reach::From(_))));
             store.stop().await;
         }
 
@@ -4863,7 +4901,7 @@ mod tests {
             store.select_chat(Some("b")).await;
             assert_eq!(store.state().messages["b"].len(), 50);
             assert_eq!(store.state().messages["b"][49].text, "just arrived");
-            assert_eq!(store.state().has_older.get("b"), Some(&true));
+            assert!(matches!(store.state().reach.get("b"), Some(Reach::From(_))));
             store.stop().await;
         }
 
@@ -4919,12 +4957,13 @@ mod tests {
             store.load_earlier("b").await;
             store.load_earlier("b").await;
             // What the open thread paged is what the reader is looking at, so it stays.
-            assert_eq!(store.state().messages["b"].len(), 200);
+            // Two rows of each page are of the moment the one before it ended at.
+            assert_eq!(store.state().messages["b"].len(), 194);
 
             store.select_chat(Some("a")).await;
             assert_eq!(store.state().messages["b"].len(), 100);
             assert_eq!(store.state().messages["b"][99].text, "row 259");
-            assert_eq!(store.state().has_older.get("b"), Some(&true));
+            assert!(matches!(store.state().reach.get("b"), Some(Reach::From(_))));
             store.stop().await;
         }
 
@@ -4985,7 +5024,7 @@ mod tests {
             assert_eq!(texts(&store, "b")[0], "row 10");
             store.load_older("b", true).await;
             assert_eq!(texts(&store, "b")[..2], ["ancient", "row 0"]);
-            assert_eq!(store.state().has_older.get("b"), Some(&false));
+            assert_eq!(store.state().reach.get("b"), Some(&Reach::Whole));
             store.stop().await;
         }
 
@@ -5001,6 +5040,89 @@ mod tests {
             settle(&store).await;
             transport.lock().page_delay_ms = 0;
             (store, page)
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_send_from_long_ago_does_not_hide_what_came_between() {
+            let dir = std::env::temp_dir().join(format!("messages-store-floor-{}-{}", std::process::id(), fastrand::u64(..)));
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            let first = started(&transport, StoreOptions { cache: Some(Arc::new(StateCache::new(&dir))), warm_chats: Some(0), ..options() }).await;
+            transport.lock().send_failures = VecDeque::from([Failure::Server]);
+            first.send("a", "refused", None);
+            settle(&first).await;
+            first.stop().await;
+            for index in 0..120 {
+                transport.lock().messages.push(message("a", &format!("row {index}"), now_ms() + 1000 + index, false));
+            }
+
+            let store = started(&transport, StoreOptions { cache: Some(Arc::new(StateCache::new(&dir))), warm_chats: Some(0), ..options() }).await;
+            assert_eq!(texts(&store, "a")[..2], ["refused", "row 70"]);
+            store.load_older("a", true).await;
+            store.load_older("a", true).await;
+            assert_eq!(texts(&store, "a").len(), 121);
+            assert_eq!(store.state().reach.get("a"), Some(&Reach::Whole));
+            store.stop().await;
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        /// What the server has is in the thread or the thread counts as never paged,
+        /// whichever of the page, the sweep and a reset gets the lock first.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_page_and_the_sweep_hand_over_without_dropping_a_message() {
+            let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
+            let store = store_with(&transport, StoreOptions { warm_chats: Some(0), page_size: Some(1000), ..options() });
+            for round in 0..400 {
+                store.inner.update(|state, _| {
+                    state.reach.clear();
+                    state.messages.clear();
+                });
+                transport.lock().messages = (0..10).map(|index| message("b", &format!("row {index}"), 1000 + index, false)).collect();
+                let barrier = Arc::new(tokio::sync::Barrier::new(2));
+                let (paging, start) = (store.clone(), barrier.clone());
+                let page = tokio::spawn(async move {
+                    start.wait().await;
+                    paging.load_older("b", true).await;
+                });
+                let (sweeping, server) = (store.clone(), transport.clone());
+                let sweep = tokio::spawn(async move {
+                    barrier.wait().await;
+                    for index in 0..60 {
+                        let new = message("b", &format!("new {index}"), 5000 + index, false);
+                        server.lock().messages.push(new.clone());
+                        if round % 2 == 0 { sweeping.apply_swept(vec![new]) } else { sweeping.repage_all() }
+                    }
+                });
+                page.await.unwrap();
+                sweep.await.unwrap();
+                if store.state().reach.contains_key("b") {
+                    assert_eq!(texts(&store, "b").len(), 70, "round {round}");
+                }
+            }
+        }
+
+        /// With `private` taken, each stops between looking at the thread and changing it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn neither_a_page_nor_the_sweep_lets_go_of_the_thread_halfway() {
+            let transport = FakeTransport::new(vec![chat("b", 1000)]);
+            let store = store_with(&transport, options());
+            let request = PageRequest::new(&store, "b");
+            let halfway = |run: &(dyn Fn() + Sync)| {
+                std::thread::scope(|scope| {
+                    let private = store.inner.private.lock();
+                    let running = scope.spawn(run);
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    let mut held = false;
+                    while !held && std::time::Instant::now() < deadline {
+                        held = store.inner.state.try_write_for(Duration::from_millis(100)).is_none();
+                    }
+                    drop(private);
+                    running.join().unwrap();
+                    held
+                })
+            };
+            assert!(halfway(&|| store.apply_swept(vec![message("b", "swept", 5000, false)])));
+            assert!(halfway(&|| assert!(request.commit(0, vec![message("b", "paged", 1000, false)], |_| Reach::From(1000)))));
+            assert_eq!(texts(&store, "b"), ["paged", "swept"]);
         }
 
         #[tokio::test(start_paused = true)]
@@ -5093,15 +5215,15 @@ mod tests {
         async fn pages_past_a_moment_that_holds_more_than_a_page() {
             let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
             transport.lock().messages.push(message("b", "first", 1, false));
-            for index in 0..120 {
+            for index in 0..1200 {
                 transport.lock().messages.push(message("b", &format!("import {index}"), 5000, false));
             }
             let store = paged(&transport).await;
             assert_eq!(texts(&store, "b").len(), 50);
             store.load_older("b", true).await;
             store.load_older("b", true).await;
-            assert_eq!(texts(&store, "b").iter().collect::<HashSet<_>>().len(), 121);
-            assert_eq!(store.state().has_older.get("b"), Some(&false));
+            assert_eq!(texts(&store, "b").iter().collect::<HashSet<_>>().len(), 1201);
+            assert_eq!(store.state().reach.get("b"), Some(&Reach::Whole));
             store.stop().await;
         }
 
@@ -5149,7 +5271,7 @@ mod tests {
                 }
                 store.reconcile().await;
                 assert!(transport.lock().row_calls.is_empty());
-                assert_eq!(store.state().has_older.get("b"), None);
+                assert_eq!(store.state().reach.get("b"), None);
                 store.select_chat(Some("b")).await;
                 let rows = texts(&store, "b");
                 assert_eq!(rows.len(), if rebuilt { 5 } else { 50 });
@@ -6157,10 +6279,10 @@ mod tests {
         use crate::bluebubbles::{BlueBubblesOptions, BlueBubblesTransport};
 
         async fn missing(store: &MessagesStore, transport: &BlueBubblesTransport) -> (usize, usize) {
-            let paged: Vec<String> = store.state().has_older.keys().cloned().collect();
+            let paged: Vec<String> = store.state().reach.keys().cloned().collect();
             let (mut seen, mut missing) = (0, 0);
             for chat_guid in &paged {
-                let page = transport.load_messages(chat_guid, LoadMessagesOptions { limit: 50, before: None }).await.unwrap();
+                let page = transport.load_messages(chat_guid, LoadMessagesOptions { limit: 50, before: None, offset: 0 }).await.unwrap();
                 let state = store.state();
                 for item in page.items.iter().filter(|item| item.reaction.is_none()) {
                     seen += 1;
@@ -6194,7 +6316,7 @@ mod tests {
         store.start().await;
         store.reconcile().await;
         store.sync_events().await;
-        println!("started in {:?}: {} chats, {} contacts, {} threads paged", began.elapsed(), store.state().chats.len(), store.state().contacts.len(), store.state().has_older.len());
+        println!("started in {:?}: {} chats, {} contacts, {} threads paged", began.elapsed(), store.state().chats.len(), store.state().contacts.len(), store.state().reach.len());
 
         let guids: Vec<String> = store.state().chats.iter().map(|chat| chat.guid.clone()).collect();
         futures_util::stream::iter(&guids).for_each_concurrent(4, |guid| store.load_older(guid, true)).await;

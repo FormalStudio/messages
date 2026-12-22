@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::contacts::{AddressMap, ContactIndex, canonical, is_international};
 use crate::findmy::normalize_address;
 use crate::model::{Chat, FocusStatus, Handle, Message};
-use crate::store::AppState;
+use crate::store::{AppState, Reach};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Grouping {
@@ -123,9 +123,9 @@ pub fn conversation_typing(state: &AppState, guid: &str) -> bool {
     conversation_members(&state.grouping, guid).iter().any(|member| state.typing.contains(member))
 }
 
-/// True while any member has not reported `has_older == false`.
+/// True while the server may have rows of any member that are not here.
 pub fn conversation_has_older(state: &AppState, guid: &str) -> bool {
-    conversation_members(&state.grouping, guid).iter().any(|member| state.has_older.get(member) != Some(&false))
+    conversation_members(&state.grouping, guid).iter().any(|member| state.reach.get(member) != Some(&Reach::Whole))
 }
 
 pub fn conversation_loading(state: &AppState, guid: &str) -> bool {

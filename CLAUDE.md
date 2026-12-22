@@ -43,14 +43,16 @@ navigation.
 
 "Since" is a row number of the Mac's message table (`AppState::cursor`), never a
 date: iCloud stores messages with their own old date hours or days later, and a
-date moves past them. A paged thread holds everything from its oldest row up to
-the cursor. When the table is a new one, or more than `REPAGE_ROWS` came in or
+date moves past them. `AppState::reach` says per paged thread how far back it
+holds everything up to the cursor; paging goes on from there, never from the
+oldest row on screen, which can be an old send that was not confirmed. When the table is a new one, or more than `REPAGE_ROWS` came in or
 changed, every thread is marked as never paged and read again (`repage_all`),
 and so are the group photos. A page and the sweep can cross: rows the sweep
 finds for a thread whose page is in flight are held in `Private.paging` and
-join it, and a page asked for before a `repage_all` is thrown away. `before` is
-a date and many rows can share one, so `page_before` asks for the boundary
-again and grows the page until it is past it. An attachment can arrive long
+join it, and a page asked for before a `repage_all` is thrown away. Both are
+decided under the state's write lock (`PageRequest::commit`, `apply_swept`).
+`before` is a date and many rows can share one, so `page_before` asks for the
+boundary again and pages on by offset until it is past it. An attachment can arrive long
 after its message without moving any date the sweep asks about, so every pass
 reads the loaded messages that are `attachment_pending` again by guid. Names are not part of a
 row either: `ContactIndex` (`contacts.rs`) labels rows as they enter the store

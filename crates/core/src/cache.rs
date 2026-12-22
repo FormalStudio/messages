@@ -193,15 +193,16 @@ fn write(file: &Path, temp: &Path, state: &CachedState, sync: bool) -> std::io::
     Ok(())
 }
 
-/// Keeps the last 100 settled messages per paged chat (rows of any other came off
-/// the socket with gaps between them); sends still in flight travel
+/// Keeps the last 100 settled messages per paged chat, without gaps between them
+/// (rows of any other came off the socket one by one); sends still in flight travel
 /// in `outbox` instead, so they come back as queued rows and not as ghosts.
 pub fn snapshot_for_cache(state: &AppState, outbox: Vec<crate::store::OutboxItem>, read_at: HashMap<String, Millis>) -> CachedState {
     let mut messages = HashMap::with_capacity(state.messages.len());
-    for (guid, list) in state.messages.iter().filter(|(guid, _)| state.has_older.contains_key(*guid)) {
+    for (guid, list) in &state.messages {
+        let Some(reach) = state.reach.get(guid) else { continue };
         let settled: Vec<Arc<Message>> = list
             .iter()
-            .filter(|message| !message.local())
+            .filter(|message| !message.local() && reach.holds(message.date))
             .cloned()
             .collect();
         if settled.is_empty() {
@@ -233,6 +234,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
+
+    use crate::store::Reach;
 
     fn message(chat: &str, guid: &str, date: Millis) -> Message {
         Message { guid: guid.into(), chat_guid: chat.into(), text: format!("text {guid}"), date, ..Message::default() }
@@ -301,7 +304,7 @@ mod tests {
         state.messages.insert("a".into(), rows);
         state.messages.insert("b".into(), vec![Arc::new(Message { temp_guid: Some("temp-2".into()), ..message("b", "temp-2", 1) })]);
         state.messages.insert("never paged".into(), vec![Arc::new(message("never paged", "m", 1))]);
-        state.has_older = HashMap::from([("a".into(), true), ("b".into(), true)]);
+        state.reach = HashMap::from([("a".into(), Reach::From(0)), ("b".into(), Reach::From(0))]);
         let snapshot = snapshot_for_cache(&state, vec![], HashMap::new());
         assert!(!snapshot.messages.contains_key("never paged"));
         assert_eq!(snapshot.messages["a"].len(), 100);

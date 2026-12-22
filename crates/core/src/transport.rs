@@ -105,6 +105,8 @@ pub struct LoadMessagesOptions {
     /// Counts in, in whole milliseconds. chat.db dates are finer than that, so
     /// the rest of this same millisecond is left out: ask for the next one to have it all.
     pub before: Option<Millis>,
+    /// How many of the newest to skip.
+    pub offset: u32,
 }
 
 /// The most messages one page holds.
