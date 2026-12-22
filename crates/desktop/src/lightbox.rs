@@ -183,13 +183,15 @@ impl Lightbox {
                     .tooltip(if self.copied { "Copied" } else { "Copy" })
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_lightbox(cx))),
             )
-            .child(icon_button("lightbox-open", Icon::ExternalLink).tooltip(look.open_label).on_click(cx.listener(
-                |this, _: &ClickEvent, _, cx| {
-                    if let Some(reference) = this.lightbox_mut().and_then(|l| l.current()) {
-                        this.open_attachment(&reference, cx);
-                    }
-                },
-            )))
+            .child(
+                icon_button("lightbox-open", Icon::symbolic("document-open-symbolic", Icon::ExternalLink))
+                    .tooltip(look.open_label)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        if let Some(reference) = this.lightbox_mut().and_then(|l| l.current()) {
+                            this.open_attachment(&reference, cx);
+                        }
+                    })),
+            )
             .child(
                 icon_button("lightbox-close", Icon::X)
                     .tooltip("Close")
@@ -326,7 +328,7 @@ impl Lightbox {
             PlaybackClock::paused(position)
         };
         let (play_icon, play_label) = if player.ended {
-            (Icon::RotateCw, "Play Again")
+            (Icon::symbolic("view-refresh-symbolic", Icon::RotateCw), "Play Again")
         } else if player.playing {
             (Icon::Pause, "Pause")
         } else {

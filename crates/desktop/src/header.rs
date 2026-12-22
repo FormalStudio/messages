@@ -303,7 +303,7 @@ pub fn toolbar_items(shown: bool, cx: &mut App) -> Vec<AnyElement> {
     if capabilities.facetime && !chat.is_group {
         let guid = chat.guid.clone();
         items.push(
-            icon_button("facetime", Icon::Video)
+            icon_button("facetime", Icon::symbolic("camera-video-symbolic", Icon::Video))
                 .tooltip("FaceTime")
                 .on_click(move |_, _, cx| {
                     if let Some(store) = bridge::store(cx) {

@@ -912,7 +912,7 @@ impl Render for Root {
                 if paged || fold_for_info {
                     bar = bar.navigation(back());
                 } else {
-                    let compose = icon_button("new-chat", Icon::SquarePen)
+                    let compose = icon_button("new-chat", Icon::symbolic("chat-message-new-symbolic", Icon::SquarePen))
                         .tooltip("New Message (Ctrl+N)")
                         .on_click(|_, window, cx| crate::ui::dispatch(window, cx, NewChat));
                     let search = sidebar::Sidebar::search_field(&self.sidebar, cx).w_full();

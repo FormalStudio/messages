@@ -127,7 +127,7 @@ The GPUI build stays the default until they close.
 - [x] Single instance: a second launch raises the first (nd-ipc; not exercised)
 - [x] Theme from nd-theme, live matugen `theme.json` on Linux (audit's matugen variants)
 - [x] `MESSAGES_FONT` (nd's app font override; t3 `parity`, captured in Courier New)
-- [x] Icons on Linux: compose, search, settings, plus, emoji, video, moon and play draw as Lucide glyphs (linux shot)
+- [x] Icons on Linux come from the desktop's icon theme (nd maps its own icons; `Icon::symbolic` names compose, FaceTime, save edit, play again and open where that map has none or another picture), with the Lucide glyph where the theme has none (GNOME shots on Colloid and Adwaita)
 
 ## Platforms and packaging
 - [x] macOS (AppKit) build and run (t3, audit)
