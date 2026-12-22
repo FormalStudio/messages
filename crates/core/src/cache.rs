@@ -10,7 +10,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Chat, Contact, Message, Millis, ServerIdentity};
+use crate::model::{Chat, Contact, Message, Millis};
 use crate::store::AppState;
 use crate::transport::RowCursor;
 
@@ -46,15 +46,12 @@ pub struct CachedState {
     /// Sends that had not reached the server when the snapshot was taken.
     #[serde(default)]
     pub(crate) outbox: Vec<crate::store::OutboxItem>,
-    /// Chats deleted here while the server has not agreed yet. They are not among `chats`.
-    #[serde(default)]
-    pub(crate) deleting: Vec<crate::store::PendingDeletion>,
     /// Chats read here and the newest message date that read covered.
     #[serde(default)]
     pub read_at: HashMap<String, Millis>,
-    /// The Mac and account last talked to.
+    /// The account last talked to.
     #[serde(default)]
-    pub account: Option<ServerIdentity>,
+    pub icloud_account: Option<String>,
     /// Messages announced last, which are not all among the rows.
     #[serde(default)]
     pub announced: Vec<String>,
@@ -65,15 +62,11 @@ pub struct CachedState {
 struct Kept {
     #[serde(default)]
     outbox: Vec<crate::store::OutboxItem>,
-    #[serde(default)]
-    deleting: Vec<crate::store::PendingDeletion>,
-    #[serde(default)]
-    account: Option<ServerIdentity>,
 }
 
 impl From<Kept> for CachedState {
-    fn from(Kept { outbox, deleting, account }: Kept) -> Self {
-        Self { version: VERSION, synced_at: crate::store::now_ms(), outbox, deleting, account, ..Self::default() }
+    fn from(Kept { outbox }: Kept) -> Self {
+        Self { version: VERSION, synced_at: crate::store::now_ms(), outbox, ..Self::default() }
     }
 }
 
@@ -123,15 +116,16 @@ impl StateCache {
         &self.shared.file
     }
 
-    /// None when there is none. A null attachment mime reads back as UNKNOWN_MIME. One that
-    /// is damaged or from another version makes way for the next write and keeps only what
-    /// waits to be sent or deleted; the error is for when even that cannot be told.
+    /// None when there is none. A null attachment mime reads back as UNKNOWN_MIME. Of one
+    /// that is damaged or from another version only what waits to be sent is left; the error
+    /// is for when even that cannot be told. The file stays until the next write is on disk
+    /// in its place, or a launch cut short here would leave the one after it nothing.
     pub async fn load(&self) -> std::io::Result<Option<CachedState>> {
         let bytes = match self.read().await {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
-                self.set_aside(&error).await;
+                self.keep_copy(&error).await;
                 return Err(error);
             }
         };
@@ -145,7 +139,7 @@ impl StateCache {
         match tokio::task::spawn_blocking(parse).await.map_err(std::io::Error::other)? {
             Ok(state) => Ok(Some(state)),
             Err((error, kept)) => {
-                self.set_aside(&error).await;
+                self.keep_copy(&error).await;
                 Ok(Some(kept?.into()))
             }
         }
@@ -162,10 +156,20 @@ impl StateCache {
         }
     }
 
-    async fn set_aside(&self, error: &(dyn std::fmt::Display + Sync)) {
-        let file = &self.shared.file;
-        tracing::warn!("cache: setting {} aside: {error}", file.display());
-        if let Err(error) = tokio::fs::rename(file, file.with_extension("json.unreadable")).await {
+    async fn keep_copy(&self, error: &(dyn std::fmt::Display + Sync)) {
+        let file = self.shared.file.clone();
+        tracing::warn!("cache: {} cannot be used, a copy stays beside it: {error}", file.display());
+        let copy = file.with_extension("json.unreadable");
+        let link = move || {
+            std::fs::remove_file(&copy).ok();
+            #[cfg(test)]
+            crashes::note(&file);
+            let linked = std::fs::hard_link(&file, &copy);
+            #[cfg(test)]
+            crashes::note(&file);
+            linked
+        };
+        if let Err(error) = tokio::task::spawn_blocking(link).await.map_err(std::io::Error::other).flatten() {
             tracing::warn!("cache: {error}");
         }
     }
@@ -222,7 +226,7 @@ async fn flush(shared: &Arc<Shared>) {
     }
 }
 
-/// A write with sends or deletions in it always waits for the disk: a rename that lands before the
+/// A write with sends in it always waits for the disk: a rename that lands before the
 /// data does would leave an empty file after a power cut.
 async fn write_out(shared: &Shared, snapshot: Snapshot, sync: bool) -> std::io::Result<()> {
     let writing = shared.writing.clone().lock_owned().await;
@@ -232,7 +236,7 @@ async fn write_out(shared: &Shared, snapshot: Snapshot, sync: bool) -> std::io::
     let state = snapshot();
     let file = shared.file.clone();
     let temp = shared.temp.clone();
-    let sync = sync || !state.outbox.is_empty() || !state.deleting.is_empty();
+    let sync = sync || !state.outbox.is_empty();
     let write = move || {
         let _writing = writing;
         write(&file, &temp, &state, sync)
@@ -256,12 +260,18 @@ fn write(file: &Path, temp: &Path, state: &CachedState, sync: bool) -> std::io::
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut out = options.open(temp)?;
+    #[cfg(test)]
+    crashes::note(file);
     out.write_all(&bytes)?;
     if sync {
         out.sync_all()?;
     }
     drop(out);
+    #[cfg(test)]
+    crashes::note(file);
     std::fs::rename(temp, file)?;
+    #[cfg(test)]
+    crashes::note(file);
     #[cfg(unix)]
     if let Some(dir) = file.parent().filter(|_| sync) {
         std::fs::File::open(dir)?.sync_all()?;
@@ -296,10 +306,46 @@ pub(crate) fn snapshot_for_cache(state: &AppState, outbox: Vec<crate::store::Out
         messages,
         contacts: state.contacts.clone(),
         outbox,
-        deleting: Vec::new(),
         read_at,
-        account: None,
+        icloud_account: None,
         announced: Vec::new(),
+    }
+}
+
+/// What a crash at each step of a write or a recovery leaves in a cache directory.
+#[cfg(test)]
+pub(crate) mod crashes {
+    use super::*;
+
+    pub(crate) struct Left(Vec<(PathBuf, Vec<u8>)>);
+
+    static WATCHED: Mutex<Vec<(PathBuf, Vec<Left>)>> = Mutex::new(Vec::new());
+
+    pub(crate) fn watch(dir: &Path) {
+        WATCHED.lock().push((dir.to_owned(), Vec::new()));
+    }
+
+    pub(crate) fn note(file: &Path) {
+        let mut watched = WATCHED.lock();
+        let Some((dir, taken)) = watched.iter_mut().find(|(dir, _)| Some(dir.as_path()) == file.parent()) else { return };
+        let files = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path());
+        taken.push(Left(files.filter_map(|path| Some((path.clone(), std::fs::read(path).ok()?))).collect()));
+    }
+
+    pub(crate) fn taken(dir: &Path) -> Vec<Left> {
+        let mut watched = WATCHED.lock();
+        let at = watched.iter().position(|(watched, _)| watched == dir).unwrap();
+        watched.swap_remove(at).1
+    }
+
+    impl Left {
+        pub(crate) fn put_back(&self, dir: &Path) {
+            std::fs::remove_dir_all(dir).unwrap();
+            std::fs::create_dir(dir).unwrap();
+            for (path, bytes) in &self.0 {
+                std::fs::write(path, bytes).unwrap();
+            }
+        }
     }
 }
 
@@ -339,26 +385,34 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_file_it_cannot_use_makes_way_and_says_so_when_something_may_be_lost() {
+    async fn a_file_it_cannot_use_stays_until_the_next_write_and_says_so_when_something_may_be_lost() {
         let dir = temp_dir("corrupt");
         let cache = StateCache::new(&dir);
-        let aside = dir.join("state.json.unreadable");
+        let copy = dir.join("state.json.unreadable");
         assert_eq!(cache.load().await.unwrap(), None);
 
         std::fs::write(cache.file(), b"{ not json").unwrap();
-        assert!(cache.load().await.is_err());
-        assert_eq!((std::fs::read(&aside).unwrap(), cache.file().exists()), (b"{ not json".to_vec(), false));
+        assert!(cache.load().await.is_err() && cache.load().await.is_err());
+        assert_eq!(std::fs::read(cache.file()).unwrap(), b"{ not json");
+        cache.save(Box::new(CachedState::default)).await.unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), b"{ not json");
 
         std::fs::write(cache.file(), br#"{"version":3,"chats":[]}"#).unwrap();
         let foreign = cache.load().await.unwrap().unwrap();
         assert_eq!((foreign.version, foreign.chats.len(), foreign.outbox.len()), (VERSION, 0, 0));
-        assert!(foreign.synced_at > 0 && !cache.file().exists());
+        assert!(foreign.synced_at > 0);
+        assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(cache.file()).unwrap());
 
-        // A disk that fails: reading a directory does.
-        std::fs::create_dir(cache.file()).unwrap();
-        std::fs::remove_file(&aside).unwrap();
-        assert!(cache.load().await.is_err());
-        assert!(aside.is_dir() && !cache.file().exists());
+        // A disk that fails: a link to itself cannot be read.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(cache.file()).unwrap();
+            std::os::unix::fs::symlink(cache.file(), cache.file()).unwrap();
+            assert!(cache.load().await.is_err());
+            assert!(cache.file().is_symlink());
+            cache.save(Box::new(|| CachedState { version: VERSION, ..CachedState::default() })).await.unwrap();
+            assert!(cache.load().await.unwrap().is_some());
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -382,7 +436,7 @@ mod tests {
         let dir = temp_dir("debounce");
         let cache = StateCache::new(&dir);
         let snapshot = |n: i64| -> Snapshot {
-            Box::new(move || CachedState { version: VERSION, synced_at: n, cursor: None, selected_chat: None, chats: vec![], messages: HashMap::new(), contacts: Arc::new(vec![]), outbox: vec![], deleting: vec![], read_at: HashMap::new(), account: None, announced: vec![] })
+            Box::new(move || CachedState { version: VERSION, synced_at: n, cursor: None, selected_chat: None, chats: vec![], messages: HashMap::new(), contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new(), icloud_account: None, announced: vec![] })
         };
         cache.schedule(snapshot(1));
         cache.schedule(snapshot(2));
@@ -452,7 +506,7 @@ mod tests {
                 .collect();
             messages.insert(chat.guid.clone(), rows);
         }
-        let state = CachedState { version: VERSION, synced_at: 0, cursor: None, selected_chat: None, chats, messages, contacts: Arc::new(vec![]), outbox: vec![], deleting: vec![], read_at: HashMap::new(), account: None, announced: vec![] };
+        let state = CachedState { version: VERSION, synced_at: 0, cursor: None, selected_chat: None, chats, messages, contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new(), icloud_account: None, announced: vec![] };
         let bytes = serde_json::to_vec(&state).unwrap();
         let started = std::time::Instant::now();
         let runs = 20;

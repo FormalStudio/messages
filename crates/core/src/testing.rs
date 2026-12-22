@@ -35,6 +35,8 @@ pub struct Response {
     pub location: Option<String>,
     /// How much of the body is announced and never comes.
     pub missing: usize,
+    /// Keeps the connection open and says nothing.
+    pub silent: bool,
     /// The server's clock, as an HTTP date.
     pub date: Option<String>,
 }
@@ -45,12 +47,16 @@ impl Response {
     }
 
     pub fn bytes(status: u16, body: &[u8]) -> Self {
-        Response { status, content_type: "application/octet-stream", body: body.to_vec(), location: None, missing: 0, date: None }
+        Response { status, content_type: "application/octet-stream", body: body.to_vec(), location: None, missing: 0, silent: false, date: None }
     }
 
     /// Hangs up without answering.
     pub fn lost() -> Self {
         Self::bytes(0, b"")
+    }
+
+    pub fn never() -> Self {
+        Response { silent: true, ..Self::lost() }
     }
 
     pub fn redirect(status: u16, to: &str) -> Self {
@@ -109,6 +115,9 @@ pub async fn serve(answer: impl Fn(&Request) -> Response + Send + Sync + 'static
                 let request = Request { method, target, headers, body: buffer[header_end..].to_vec() };
                 let response = answer(&request);
                 log.lock().push(request);
+                if response.silent {
+                    std::future::pending::<()>().await;
+                }
                 if response.status == 0 {
                     return;
                 }

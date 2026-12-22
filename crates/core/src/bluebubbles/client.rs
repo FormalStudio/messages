@@ -37,6 +37,8 @@ pub struct BlueBubblesOptions {
 }
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// The server waits half a minute for the chat to leave chat.db.
+const DELETE_TIMEOUT: Duration = Duration::from_secs(45);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// A Mac that went to sleep takes no connection. Giving up on that is an answer: nothing left.
 const SEND_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -384,7 +386,12 @@ impl Inner {
 
     /// A POST that makes the Mac send something, now or later.
     async fn send<T: DeserializeOwned>(&self, path: &str, body: Body, timeout: Duration) -> TransportResult<T> {
-        let request = self.sending.post(self.url(path, &[])).timeout(timeout);
+        self.once(reqwest::Method::POST, path, body, timeout).await?.ok_or_else(|| TransportError::Network("The server sent no data".into()))
+    }
+
+    /// A request that cannot be taken back: it goes out once, and an error says whether it may have arrived.
+    async fn once<T: DeserializeOwned>(&self, method: reqwest::Method, path: &str, body: Body, timeout: Duration) -> TransportResult<Option<T>> {
+        let request = self.sending.request(method, self.url(path, &[])).timeout(timeout);
         let request = match body {
             Body::None => request,
             Body::Json(json) => request.json(&json),
@@ -398,9 +405,9 @@ impl Inner {
         let bytes = response.bytes().await.map_err(network)?;
         match read_envelope(http, &bytes).map(|envelope| envelope.data) {
             Err(TransportError::Server { message, .. }) if message.contains("already queued") => Err(TransportError::Queued(message)),
-            // A success that cannot be read is a send that went out with its answer lost.
+            // A success that cannot be read is a request that worked with its answer lost.
             Err(TransportError::Server { status, message }) if status < 400 => Err(TransportError::Network(message)),
-            other => other?.ok_or_else(|| TransportError::Network("The server sent no data".into())),
+            other => other,
         }
     }
 
@@ -1045,7 +1052,7 @@ fn service_name(service: Service) -> &'static str {
 }
 
 fn file_part(upload: Upload, name: String) -> reqwest::multipart::Part {
-    reqwest::multipart::Part::stream_with_length(upload.file, upload.length).file_name(name)
+    reqwest::multipart::Part::bytes(upload.bytes).file_name(name)
 }
 
 fn file_name(path: &Path) -> String {
@@ -1177,6 +1184,10 @@ impl Transport for BlueBubblesTransport {
         Ok(cursor)
     }
 
+    async fn guid_at(&self, row: i64) -> TransportResult<Option<String>> {
+        self.inner.guid_at(row).await
+    }
+
     async fn rows_since(&self, cursor: &RowCursor) -> TransportResult<Option<u64>> {
         if cursor.guid.is_some() && self.inner.guid_at(cursor.row).await? != cursor.guid {
             return Ok(None);
@@ -1256,7 +1267,7 @@ impl Transport for BlueBubblesTransport {
 
     async fn prepare_attachment(&self, path: &Path) -> TransportResult<Upload> {
         let fitted = crate::image::fit_gif_for_send(path, &self.inner.attachments_dir).await;
-        Upload::open(&fitted).await.map_err(unreadable)
+        Upload::read(&fitted).await.map_err(unreadable)
     }
 
     async fn send_attachment(&self, chat_guid: &str, upload: Upload, options: SendAttachmentOptions) -> TransportResult<Message> {
@@ -1317,7 +1328,7 @@ impl Transport for BlueBubblesTransport {
     }
 
     async fn delete_chat(&self, chat_guid: &str) -> TransportResult<()> {
-        self.inner.call(reqwest::Method::DELETE, &format!("/chat/{}", enc(chat_guid)), Body::None).await
+        self.inner.once::<IgnoredAny>(reqwest::Method::DELETE, &format!("/chat/{}", enc(chat_guid)), Body::None, DELETE_TIMEOUT).await.map(|_| ())
     }
 
     async fn schedule_text(&self, chat_guid: &str, text: &str, send_at: Millis) -> TransportResult<ScheduledMessage> {
@@ -1414,7 +1425,7 @@ impl Transport for BlueBubblesTransport {
     }
 
     async fn set_group_icon(&self, chat_guid: &str, path: &Path) -> TransportResult<()> {
-        let form = reqwest::multipart::Form::new().part("icon", file_part(Upload::open(path).await.map_err(unreadable)?, file_name(path)));
+        let form = reqwest::multipart::Form::new().part("icon", file_part(Upload::read(path).await.map_err(unreadable)?, file_name(path)));
         self.inner.request_within::<IgnoredAny>(reqwest::Method::POST, &format!("/chat/{}/icon", enc(chat_guid)), &[], Body::Form(form), TRANSFER_TIMEOUT).await?;
         self.inner.forget_chat_icon(chat_guid).await;
         Ok(())

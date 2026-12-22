@@ -811,7 +811,6 @@ impl Transport for DemoTransport {
             private_api: true,
             helper_connected: true,
             icloud_account: Some("you@icloud.com".into()),
-            computer: Some("you@demo".into()),
         })
     }
 
@@ -855,7 +854,11 @@ impl Transport for DemoTransport {
 
     // The fixtures reach the store as events, so the table behind them never moves.
     async fn latest_row(&self) -> TransportResult<RowCursor> {
-        Ok(RowCursor::default())
+        Ok(RowCursor { row: 0, guid: self.guid_at(0).await? })
+    }
+
+    async fn guid_at(&self, _row: i64) -> TransportResult<Option<String>> {
+        Ok(Some("demo".into()))
     }
 
     async fn rows_since(&self, _cursor: &RowCursor) -> TransportResult<Option<u64>> {
@@ -939,12 +942,12 @@ impl Transport for DemoTransport {
     }
 
     async fn prepare_attachment(&self, path: &Path) -> TransportResult<Upload> {
-        Upload::open(path).await.map_err(|error| TransportError::Unsent(error.to_string()))
+        Upload::read(path).await.map_err(|error| TransportError::Unsent(error.to_string()))
     }
 
     async fn send_attachment(&self, chat_guid: &str, upload: Upload, options: SendAttachmentOptions) -> TransportResult<Message> {
         let chat = self.inner.chat(chat_guid)?;
-        let Upload { path, length: bytes, .. } = upload;
+        let Upload { path, bytes } = upload;
         let name = options
             .name
             .clone()
@@ -963,7 +966,7 @@ impl Transport for DemoTransport {
                 guid: format!("demo-upload-{seq}"),
                 name,
                 mime: mime_for_path(&path),
-                bytes,
+                bytes: bytes.len() as u64,
                 width: None,
                 height: None,
                 measured: false,

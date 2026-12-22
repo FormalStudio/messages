@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
 use crate::model::{Chat, Contact, FocusStatus, Handle, Message, Millis, ScheduledMessage, ServerInfo, Service, TapbackKind};
@@ -115,20 +116,24 @@ pub struct SendTextOptions {
     pub temp_guid: Option<String>,
 }
 
-/// A file that is open and as large as it is going to be, so that nothing but the network
-/// is left to wait for.
+/// The most a file to send can hold. iMessage itself takes 100 MB.
+pub const UPLOAD_LIMIT: u64 = 250_000_000;
+
+/// All of a file, so that whoever sends it has only the network left to wait for.
 #[derive(Debug)]
 pub struct Upload {
     pub path: PathBuf,
-    pub file: tokio::fs::File,
-    pub length: u64,
+    pub bytes: Vec<u8>,
 }
 
 impl Upload {
-    pub async fn open(path: &Path) -> std::io::Result<Self> {
-        let file = tokio::fs::File::open(path).await?;
-        let length = file.metadata().await?.len();
-        Ok(Self { path: path.to_owned(), file, length })
+    pub async fn read(path: &Path) -> std::io::Result<Self> {
+        let mut bytes = Vec::new();
+        tokio::fs::File::open(path).await?.take(UPLOAD_LIMIT + 1).read_to_end(&mut bytes).await?;
+        if bytes.len() as u64 > UPLOAD_LIMIT {
+            return Err(std::io::Error::other(format!("the file is larger than {} MB", UPLOAD_LIMIT / 1_000_000)));
+        }
+        Ok(Self { path: path.to_owned(), bytes })
     }
 }
 
@@ -202,6 +207,9 @@ pub trait Transport: Send + Sync + 'static {
     fn subscribe(&self) -> mpsc::UnboundedReceiver<TransportEvent>;
     /// Last known address book, so names resolve before the server's own list arrives.
     fn seed_contacts(&self, contacts: &[Contact]);
+
+    /// The guid of the message at `row` of the table, None when there is none.
+    async fn guid_at(&self, row: i64) -> TransportResult<Option<String>>;
 
     async fn list_chats(&self, options: ListChatsOptions) -> TransportResult<Page<Chat>>;
     async fn get_chat(&self, chat_guid: &str) -> TransportResult<Chat>;
