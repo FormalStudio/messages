@@ -41,8 +41,8 @@ use crate::model::{
     TapbackKind, capabilities_for, handle_name,
 };
 use crate::transport::{
-    AttachmentPathOptions, ConnectionStatus, EditOptions, FaceTimeStatus, ListChatsOptions, LoadMessagesOptions, Page, ReactOptions, RowCursor,
-    SEND_ATTACHMENT_TIMEOUT, SEND_TEXT_TIMEOUT, SendAttachmentOptions, SendTextOptions, Transport, TransportError, TransportEvent, TransportKind, Upload,
+    AttachmentPathOptions, Cleared, ConnectionStatus, EditOptions, FaceTimeStatus, ListChatsOptions, LoadMessagesOptions, Page, ReactOptions, RowCursor,
+    SEND_ATTACHMENT_TIMEOUT, SEND_TEXT_TIMEOUT, SendAttachmentOptions, SendTextOptions, Transport, TransportError, TransportEvent, TransportKind, TransportResult, Upload,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -368,9 +368,6 @@ const CACHE_UNREADABLE: &str = "What this computer had saved could not be read. 
 const DELETE_UNSENT: &str = "Not deleted: this conversation has a message that is not sent yet. Send it or delete it first.";
 const DELETE_OFFLINE: &str = "Not deleted: there is no connection to the Mac.";
 const DELETE_UNCONFIRMED: &str = "The Mac did not say whether it deleted this conversation. It stays here until the next update.";
-const MAC_OTHER: &str = "another Mac or Apple Account is connected now";
-const MAC_SILENT: &str = "the Mac does not say which Apple Account it uses";
-const MAC_UNKNOWN: &str = "nothing says which Mac and Apple Account it was meant for";
 const FILE_SLOW: &str = "the file took too long to read";
 const SEND_UNCONFIRMED: &str = "The Mac did not confirm this message. Check the conversation before sending it again.";
 const DRAFT_SYNC_DEBOUNCE_MS: u64 = 2000;
@@ -2443,12 +2440,18 @@ impl MessagesStore {
                 push_event(events, StoreEvent::ComposerMode(chat_guid.to_owned()));
             }
         });
-        match self.inner.transport.schedule_text(chat_guid, body, send_at).await {
+        match async { self.inner.transport.schedule_text(self.clear().await?, chat_guid, body, send_at).await }.await {
             Ok(message) => self.inner.update(|state, events| {
                 state.scheduled.push(message);
                 push_event(events, StoreEvent::Scheduled);
             }),
-            Err(error) => self.inner.set_error(error.to_string()),
+            Err(error) => {
+                self.inner.set_error(error.to_string());
+                // Back in the composer, unless something else was typed there since.
+                if self.inner.state.read().drafts.get(chat_guid).is_none_or(String::is_empty) {
+                    self.set_draft(chat_guid, text);
+                }
+            }
         }
     }
 
@@ -2460,7 +2463,7 @@ impl MessagesStore {
             push_event(events, StoreEvent::Scheduled);
             previous
         });
-        if let Err(error) = self.inner.transport.cancel_scheduled(id).await {
+        if let Err(error) = async { self.inner.transport.cancel_scheduled(self.clear().await?, id).await }.await {
             self.inner.update(|state, events| {
                 state.scheduled = previous;
                 state.error = Some(error.to_string());
@@ -2617,20 +2620,14 @@ impl MessagesStore {
         Turn::Wait
     }
 
-    /// Asks the server itself, at this moment, whether it is the one something was `meant`
-    /// for: the address, the Mac behind it and the account on that Mac can all change
-    /// without a word on the connection.
-    async fn verify(&self, meant: Option<&ServerIdentity>) -> Result<(), String> {
-        let meant = meant.ok_or(MAC_UNKNOWN)?;
-        let transport = &self.inner.transport;
-        let (info, guid) = tokio::try_join!(transport.server_info(), transport.guid_at(meant.row)).map_err(|error| error.to_string())?;
-        let account = info.account().cloned();
-        self.know_server(info);
-        match account {
-            Some(account) if account == meant.account && guid.as_ref() == Some(&meant.guid) => Ok(()),
-            Some(_) => Err(MAC_OTHER.to_owned()),
-            None => Err(MAC_SILENT.to_owned()),
-        }
+    async fn check(&self, meant: Option<&ServerIdentity>) -> TransportResult<Cleared> {
+        crate::transport::check(&*self.inner.transport, meant, |info| self.know_server(info)).await
+    }
+
+    /// Leave for something that was clicked just now, so meant for the server that is shown.
+    async fn clear(&self) -> TransportResult<Cleared> {
+        let meant = self.inner.identity(&self.inner.state.read());
+        self.check(meant.as_ref()).await
     }
 
     /// Makes a send that is tried again one for the Mac that is there now. Without an answer
@@ -2678,7 +2675,7 @@ impl MessagesStore {
     async fn attempt(&self, item: &OutboxItem) {
         let Some(begun) = self.begin_attempt(item) else { return };
         match self.clear_to_send(&begun).await {
-            Ok(()) => self.dispatch(&begun).await,
+            Ok(cleared) => self.dispatch(cleared, &begun).await,
             Err(end) => self.conclude(&begun, end),
         }
         self.inner.private.lock().in_flight = None;
@@ -2701,7 +2698,7 @@ impl MessagesStore {
     /// Notes on disk that `begun` is about to leave, since a relaunch would take it for one
     /// that never did, and then has the server say who it is. In that order: whatever takes
     /// time after the check is time for the Mac to change. An error is where the send goes instead.
-    async fn clear_to_send(&self, begun: &OutboxItem) -> Result<(), SendState> {
+    async fn clear_to_send(&self, begun: &OutboxItem) -> Result<Cleared, SendState> {
         self.inner.save().await.map_err(|error| SendState::unsaved(&error))?;
         if !self.online() {
             return Err(SendState::Queued);
@@ -2709,17 +2706,17 @@ impl MessagesStore {
         tokio::select! {
             biased;
             () = self.until_stopped() => Err(SendState::Queued),
-            answer = self.verify(begun.identity.as_ref()) => answer.map_err(SendState::never_left),
+            answer = self.check(begun.identity.as_ref()) => answer.map_err(SendState::never_left),
         }
     }
 
-    async fn dispatch(&self, begun: &OutboxItem) {
+    async fn dispatch(&self, cleared: Cleared, begun: &OutboxItem) {
         let upload = {
             let mut private = self.inner.private.lock();
             private.outbox.iter_mut().filter(|queued| queued.temp_guid == begun.temp_guid).for_each(|queued| queued.writing = false);
             private.preparations.remove(&begun.temp_guid).and_then(|mut preparation| preparation.upload.take())
         };
-        match self.run_send(begun, upload).await {
+        match self.run_send(cleared, begun, upload).await {
             // An answer that names another send is about that one.
             Ok(sent) if sent.temp_guid.as_ref().is_some_and(|temp| *temp != begun.temp_guid) => {
                 self.apply_message(sent, Arrival::Local);
@@ -2803,18 +2800,18 @@ impl MessagesStore {
         self.inner.outbox_changed.notify_one();
     }
 
-    async fn run_send(&self, item: &OutboxItem, upload: Option<Upload>) -> Result<Message, TransportError> {
+    async fn run_send(&self, cleared: Cleared, item: &OutboxItem, upload: Option<Upload>) -> Result<Message, TransportError> {
         let transport = &self.inner.transport;
         match &item.send {
             Outgoing::Text { text, reply_to, effect } => {
                 let options =
                     SendTextOptions { reply_to: reply_to.clone(), effect: effect.clone(), subject: None, temp_guid: Some(item.temp_guid.clone()) };
-                transport.send_text(&item.chat_guid, text, options).await
+                transport.send_text(cleared, &item.chat_guid, text, options).await
             }
             Outgoing::Attachment { path, name } => {
                 let options = SendAttachmentOptions { name: Some(name.clone()), is_audio: false, temp_guid: Some(item.temp_guid.clone()) };
                 let upload = upload.ok_or_else(|| TransportError::Unsent("the file is not ready".into()))?;
-                let mut sent = transport.send_attachment(&item.chat_guid, upload, options).await?;
+                let mut sent = transport.send_attachment(cleared, &item.chat_guid, upload, options).await?;
                 for attachment in &mut sent.attachments {
                     if attachment.local_path.is_none() {
                         attachment.local_path = Some(path.clone());
@@ -2887,7 +2884,7 @@ impl MessagesStore {
         }
         self.replace_message(Message { tapbacks, ..(*target).clone() });
         let options = ReactOptions { emoji: emoji.map(str::to_owned), remove, part_index: None };
-        if let Err(error) = self.inner.transport.react(&target.chat_guid, message_guid, kind, options).await {
+        if let Err(error) = async { self.inner.transport.react(self.clear().await?, &target.chat_guid, message_guid, kind, options).await }.await {
             self.roll_back(target, error);
         }
     }
@@ -2897,7 +2894,7 @@ impl MessagesStore {
         let Some(target) = self.find_message(chat_guid, message_guid) else { return };
         self.replace_message(Message { text: text.to_owned(), date_edited: Some(now_ms()), ..(*target).clone() });
         let options = EditOptions { part_index: None, backwards_compat_text: Some(format!("Edited to \u{201C}{text}\u{201D}")) };
-        match self.inner.transport.edit_message(&target.chat_guid, message_guid, text, options).await {
+        match async { self.inner.transport.edit_message(self.clear().await?, &target.chat_guid, message_guid, text, options).await }.await {
             Ok(updated) => self.apply_message(updated, Arrival::Local),
             Err(error) => self.roll_back(target, error),
         }
@@ -2907,7 +2904,7 @@ impl MessagesStore {
     pub async fn unsend(&self, chat_guid: &str, message_guid: &str) {
         let Some(target) = self.find_message(chat_guid, message_guid) else { return };
         self.replace_message(Message { date_retracted: Some(now_ms()), ..(*target).clone() });
-        if let Err(error) = self.inner.transport.unsend_message(&target.chat_guid, message_guid, None).await {
+        if let Err(error) = async { self.inner.transport.unsend_message(self.clear().await?, &target.chat_guid, message_guid, None).await }.await {
             self.roll_back(target, error);
         }
     }
@@ -2916,7 +2913,7 @@ impl MessagesStore {
     pub async fn notify_silenced(&self, chat_guid: &str, message_guid: &str) {
         let Some(target) = self.find_message(chat_guid, message_guid) else { return };
         self.replace_message(Message { notified: Some(true), ..(*target).clone() });
-        if let Err(error) = self.inner.transport.notify_silenced(&target.chat_guid, message_guid).await {
+        if let Err(error) = async { self.inner.transport.notify_silenced(self.clear().await?, &target.chat_guid, message_guid).await }.await {
             self.roll_back(target, error);
         }
     }
@@ -2983,7 +2980,9 @@ impl MessagesStore {
         if !wanted || !capable {
             return;
         }
-        let _ = self.inner.transport.mark_read(chat_guid).await;
+        if let Ok(cleared) = self.clear().await {
+            let _ = self.inner.transport.mark_read(cleared, chat_guid).await;
+        }
     }
 
     /// Port of `markUnread`. The dot is forced locally because the Mac leaves `dateRead` alone.
@@ -2997,8 +2996,8 @@ impl MessagesStore {
             self.inner.patch_chat(state, events, chat_guid, |chat| chat.unread = true);
             state.capabilities.mark_unread
         });
-        if capable {
-            let _ = self.inner.transport.mark_unread(chat_guid).await;
+        if capable && let Ok(cleared) = self.clear().await {
+            let _ = self.inner.transport.mark_unread(cleared, chat_guid).await;
         }
     }
 
@@ -3211,11 +3210,10 @@ impl MessagesStore {
     }
 
     async fn ask_deletion(&self, chat_guid: &str) -> Result<(), String> {
-        let meant = self.inner.identity(&self.inner.state.read());
         self.may_delete(chat_guid)?;
-        self.verify(meant.as_ref()).await.map_err(|why| format!("Not deleted: {why}"))?;
+        let cleared = self.clear().await.map_err(|why| format!("Not deleted: {why}"))?;
         self.may_delete(chat_guid)?;
-        self.inner.transport.delete_chat(chat_guid).await.map_err(|error| match error {
+        self.inner.transport.delete_chat(cleared, chat_guid).await.map_err(|error| match error {
             TransportError::Server { .. } | TransportError::Unsent(_) => format!("Not deleted: {error}"),
             TransportError::Queued(_) | TransportError::Network(_) => DELETE_UNCONFIRMED.to_owned(),
         })
@@ -3298,7 +3296,7 @@ impl MessagesStore {
 
     /// Port of `createChat`. Sets `error` and returns it on failure so the new-chat screen stays open.
     pub async fn create_chat(&self, addresses: &[String], first_message: &str) -> Result<(), crate::transport::TransportError> {
-        let chat = match self.inner.transport.create_chat(addresses, first_message, None).await {
+        let chat = match async { self.inner.transport.create_chat(self.clear().await?, addresses, first_message, None).await }.await {
             Ok(chat) => chat,
             Err(error) => {
                 self.inner.set_error(error.to_string());
@@ -3334,15 +3332,15 @@ impl MessagesStore {
     }
 
     /// Optimistic chat edit: `apply` now, `undo` with the error if the server refuses.
-    async fn chat_action<F>(&self, chat_guid: &str, apply: impl FnOnce(&mut Chat), undo: impl FnOnce(&mut Chat, &Chat), request: F)
+    async fn chat_action<F>(&self, chat_guid: &str, apply: impl FnOnce(&mut Chat), undo: impl FnOnce(&mut Chat, &Chat), request: impl FnOnce(Cleared) -> F)
     where
-        F: Future<Output = Result<(), TransportError>>,
+        F: Future<Output = TransportResult<()>>,
     {
         let Some(before) = self.inner.state.read().chat(chat_guid).cloned() else { return };
         self.inner.update(|state, events| {
             self.inner.patch_chat(state, events, chat_guid, apply);
         });
-        if let Err(error) = request.await {
+        if let Err(error) = async { request(self.clear().await?).await }.await {
             self.inner.update(|state, events| {
                 self.inner.patch_chat(state, events, chat_guid, |chat| undo(chat, &before));
                 state.error = Some(error.to_string());
@@ -3353,7 +3351,7 @@ impl MessagesStore {
 
     /// Port of `renameGroup`.
     pub async fn rename_group(&self, chat_guid: &str, name: &str) {
-        let request = self.inner.transport.rename_group(chat_guid, name);
+        let request = |cleared| self.inner.transport.rename_group(cleared, chat_guid, name);
         self.chat_action(chat_guid, |chat| chat.display_name = Some(name.to_owned()), |chat, before| chat.display_name = before.display_name.clone(), request)
             .await;
     }
@@ -3363,7 +3361,7 @@ impl MessagesStore {
         if address.is_empty() {
             return;
         }
-        let request = self.inner.transport.add_participant(chat_guid, address);
+        let request = |cleared| self.inner.transport.add_participant(cleared, chat_guid, address);
         self.chat_action(
             chat_guid,
             |chat| chat.participants.push(Handle { address: address.to_owned(), service: chat.service, name: None, avatar: None }),
@@ -3375,7 +3373,7 @@ impl MessagesStore {
 
     /// Port of `removeParticipant`.
     pub async fn remove_participant(&self, chat_guid: &str, address: &str) {
-        let request = self.inner.transport.remove_participant(chat_guid, address);
+        let request = |cleared| self.inner.transport.remove_participant(cleared, chat_guid, address);
         self.chat_action(
             chat_guid,
             |chat| chat.participants.retain(|item| item.address != address),
@@ -3387,7 +3385,7 @@ impl MessagesStore {
 
     /// Port of `leaveGroup`.
     pub async fn leave_group(&self, chat_guid: &str) {
-        if let Err(error) = self.inner.transport.leave_group(chat_guid).await {
+        if let Err(error) = async { self.inner.transport.leave_group(self.clear().await?, chat_guid).await }.await {
             self.inner.set_error(error.to_string());
         }
     }
@@ -3411,7 +3409,7 @@ impl MessagesStore {
         let call = self.inner.state.read().facetime.clone();
         let Some(call) = call.filter(|call| call.can_answer && call.status == FaceTimeCallStatus::Incoming) else { return };
         self.set_facetime(Some(FaceTimeCall { status: FaceTimeCallStatus::Answering, ..call.clone() }));
-        match self.inner.transport.answer_facetime(&call.call_uuid).await {
+        match async { self.inner.transport.answer_facetime(self.clear().await?, &call.call_uuid).await }.await {
             Ok(link) => {
                 self.set_facetime(Some(FaceTimeCall { status: FaceTimeCallStatus::Ready, link: Some(link.clone()), ..call }));
                 crate::open::open_external(&link);
@@ -3425,13 +3423,15 @@ impl MessagesStore {
         let call = self.inner.state.read().facetime.clone();
         self.set_facetime(None);
         if let Some(call) = call.filter(|call| call.can_answer) {
-            let _ = self.inner.transport.leave_facetime(&call.call_uuid).await;
+            if let Ok(cleared) = self.clear().await {
+                let _ = self.inner.transport.leave_facetime(cleared, &call.call_uuid).await;
+            }
         }
     }
 
     /// Port of `startFaceTime`: creates a link, sends it in the chat, opens it here.
     pub async fn start_facetime(&self, chat_guid: &str) {
-        match self.inner.transport.create_facetime_link().await {
+        match async { self.inner.transport.create_facetime_link(self.clear().await?).await }.await {
             Ok(link) => {
                 self.send(chat_guid, &link, None);
                 crate::open::open_external(&link);
@@ -4189,7 +4189,7 @@ mod tests {
     use crate::conversations::conversation_focus;
     use crate::gifs::favorite_gifs;
     use crate::model::Reaction;
-    use crate::transport::{Page, SearchFilters, StoredMessage, TransportResult};
+    use crate::transport::{MAC_OTHER, MAC_SILENT, MAC_UNKNOWN, Page, SearchFilters, StoredMessage};
     use async_trait::async_trait;
     use futures_util::StreamExt;
     use std::sync::atomic::AtomicU64;
@@ -4576,7 +4576,7 @@ mod tests {
             Ok(Vec::new())
         }
 
-        async fn send_text(&self, chat_guid: &str, text: &str, options: SendTextOptions) -> TransportResult<Message> {
+        async fn send_text(&self, _: Cleared, chat_guid: &str, text: &str, options: SendTextOptions) -> TransportResult<Message> {
             let (sent, delay) = {
                 let mut fake = self.lock();
                 fake.send_calls.push(text.into());
@@ -4613,8 +4613,8 @@ mod tests {
             Upload::read(path).await.map_err(|error| TransportError::Unsent(error.to_string()))
         }
 
-        async fn send_attachment(&self, chat_guid: &str, upload: Upload, options: SendAttachmentOptions) -> TransportResult<Message> {
-            self.send_text(chat_guid, &upload.path.to_string_lossy(), SendTextOptions { temp_guid: options.temp_guid, ..SendTextOptions::default() }).await
+        async fn send_attachment(&self, cleared: Cleared, chat_guid: &str, upload: Upload, options: SendAttachmentOptions) -> TransportResult<Message> {
+            self.send_text(cleared, chat_guid, &upload.path.to_string_lossy(), SendTextOptions { temp_guid: options.temp_guid, ..SendTextOptions::default() }).await
         }
 
         async fn attachment_path(&self, attachment_guid: &str, _options: AttachmentPathOptions) -> TransportResult<PathBuf> {
@@ -4623,16 +4623,16 @@ mod tests {
             Ok(PathBuf::from(fake.attachment_source.clone().unwrap_or_else(|| format!("/cache/{attachment_guid}.jpg"))))
         }
 
-        async fn create_chat(&self, addresses: &[String], _first_message: &str, _service: Option<Service>) -> TransportResult<Chat> {
+        async fn create_chat(&self, _: Cleared, addresses: &[String], _first_message: &str, _service: Option<Service>) -> TransportResult<Chat> {
             Ok(chat(&addresses[0], now_ms()))
         }
 
-        async fn mark_read(&self, chat_guid: &str) -> TransportResult<()> {
+        async fn mark_read(&self, _: Cleared, chat_guid: &str) -> TransportResult<()> {
             self.lock().mark_read_calls.push(chat_guid.into());
             Ok(())
         }
 
-        async fn delete_chat(&self, chat_guid: &str) -> TransportResult<()> {
+        async fn delete_chat(&self, _: Cleared, chat_guid: &str) -> TransportResult<()> {
             self.lock().delete_calls.push(chat_guid.to_owned());
             self.delay().await;
             let mut fake = self.lock();
@@ -4643,7 +4643,7 @@ mod tests {
             Ok(())
         }
 
-        async fn schedule_text(&self, chat_guid: &str, text: &str, send_at: Millis) -> TransportResult<ScheduledMessage> {
+        async fn schedule_text(&self, _: Cleared, chat_guid: &str, text: &str, send_at: Millis) -> TransportResult<ScheduledMessage> {
             let mut fake = self.lock();
             fake.scheduled_seq += 1;
             let message = ScheduledMessage { id: format!("sched-{}", fake.scheduled_seq), chat_guid: chat_guid.into(), text: text.into(), send_at };
@@ -4655,7 +4655,7 @@ mod tests {
             Ok(self.lock().scheduled.clone())
         }
 
-        async fn cancel_scheduled(&self, id: &str) -> TransportResult<()> {
+        async fn cancel_scheduled(&self, _: Cleared, id: &str) -> TransportResult<()> {
             let mut fake = self.lock();
             if let Some(error) = fake.cancel_failure.clone() {
                 return Err(error);
@@ -4664,7 +4664,7 @@ mod tests {
             Ok(())
         }
 
-        async fn react(&self, _chat_guid: &str, _message_guid: &str, _kind: TapbackKind, _options: ReactOptions) -> TransportResult<()> {
+        async fn react(&self, _: Cleared, _chat_guid: &str, _message_guid: &str, _kind: TapbackKind, _options: ReactOptions) -> TransportResult<()> {
             Ok(())
         }
 
@@ -4672,36 +4672,36 @@ mod tests {
             Ok(())
         }
 
-        async fn mark_unread(&self, _chat_guid: &str) -> TransportResult<()> {
+        async fn mark_unread(&self, _: Cleared, _chat_guid: &str) -> TransportResult<()> {
             Ok(())
         }
 
-        async fn edit_message(&self, _chat_guid: &str, _message_guid: &str, _text: &str, _options: EditOptions) -> TransportResult<Message> {
+        async fn edit_message(&self, _: Cleared, _chat_guid: &str, _message_guid: &str, _text: &str, _options: EditOptions) -> TransportResult<Message> {
             unsupported()
         }
 
-        async fn unsend_message(&self, _chat_guid: &str, _message_guid: &str, _part_index: Option<u32>) -> TransportResult<()> {
+        async fn unsend_message(&self, _: Cleared, _chat_guid: &str, _message_guid: &str, _part_index: Option<u32>) -> TransportResult<()> {
             Ok(())
         }
 
-        async fn rename_group(&self, _chat_guid: &str, _name: &str) -> TransportResult<()> {
+        async fn rename_group(&self, _: Cleared, _chat_guid: &str, _name: &str) -> TransportResult<()> {
             self.delay().await;
             self.lock().rename_failure.clone().map_or(Ok(()), Err)
         }
 
-        async fn add_participant(&self, _chat_guid: &str, _address: &str) -> TransportResult<()> {
+        async fn add_participant(&self, _: Cleared, _chat_guid: &str, _address: &str) -> TransportResult<()> {
             Ok(())
         }
 
-        async fn remove_participant(&self, _chat_guid: &str, _address: &str) -> TransportResult<()> {
+        async fn remove_participant(&self, _: Cleared, _chat_guid: &str, _address: &str) -> TransportResult<()> {
             Ok(())
         }
 
-        async fn leave_group(&self, _chat_guid: &str) -> TransportResult<()> {
+        async fn leave_group(&self, _: Cleared, _chat_guid: &str) -> TransportResult<()> {
             Ok(())
         }
 
-        async fn set_group_icon(&self, _chat_guid: &str, _path: &Path) -> TransportResult<()> {
+        async fn set_group_icon(&self, _: Cleared, _chat_guid: &str, _path: &Path) -> TransportResult<()> {
             Ok(())
         }
 
@@ -4711,21 +4711,21 @@ mod tests {
             Ok(fake.focus)
         }
 
-        async fn notify_silenced(&self, _chat_guid: &str, message_guid: &str) -> TransportResult<()> {
+        async fn notify_silenced(&self, _: Cleared, _chat_guid: &str, message_guid: &str) -> TransportResult<()> {
             let mut fake = self.lock();
             fake.notify_calls.push(message_guid.into());
             fake.notify_failure.clone().map_or(Ok(()), Err)
         }
 
-        async fn create_facetime_link(&self) -> TransportResult<String> {
+        async fn create_facetime_link(&self, _: Cleared) -> TransportResult<String> {
             unsupported()
         }
 
-        async fn answer_facetime(&self, _call_uuid: &str) -> TransportResult<String> {
+        async fn answer_facetime(&self, _: Cleared, _call_uuid: &str) -> TransportResult<String> {
             unsupported()
         }
 
-        async fn leave_facetime(&self, _call_uuid: &str) -> TransportResult<()> {
+        async fn leave_facetime(&self, _: Cleared, _call_uuid: &str) -> TransportResult<()> {
             Ok(())
         }
     }
@@ -6714,6 +6714,44 @@ mod tests {
                 };
                 assert_eq!((fixture.sends(), fixture.deletions()), (0, 0), "deletes: {deletes}");
                 assert!(error.is_some_and(|error| error.ends_with(MAC_OTHER)));
+                store.stop().await;
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn no_change_of_any_kind_is_asked_of_a_server_that_looks_different() {
+            let changes = [
+                "a conversation", "a schedule", "its end", "a tapback", "an edit", "an unsend", "a notification", "a name", "a person", "a removal", "a goodbye",
+                "a receipt", "an unread mark", "a call",
+            ];
+            for (change, same) in changes.into_iter().flat_map(|change| [(change, true), (change, false)]) {
+                let fixture = Fixture::new([]).await;
+                let store = fixture.store().await;
+                store.handle(TransportEvent::Chat(Chat { unread: true, ..chat("a", 1000) }));
+                store.handle(TransportEvent::Message(Message { guid: "mine".into(), ..message("a", "mine", 1000, true) }));
+                store.inner.state.write().capabilities = capabilities_for(Some(&ServerInfo { private_api: true, helper_connected: true, ..info() }));
+                fixture.mac.lock().account = (!same).then(|| "you".to_owned());
+                match change {
+                    "a conversation" => assert!(store.create_chat(&["b".into()], "hi").await.is_err()),
+                    "a schedule" => {
+                        store.schedule_send("a", "later", now_ms() + 60_000).await;
+                        assert_eq!(store.state().drafts["a"], "later");
+                    }
+                    "its end" => store.cancel_scheduled("1").await,
+                    "a tapback" => store.react("a", "mine", TapbackKind::Love, None).await,
+                    "an edit" => store.edit("a", "mine", "else").await,
+                    "an unsend" => store.unsend("a", "mine").await,
+                    "a notification" => store.notify_silenced("a", "mine").await,
+                    "a name" => store.rename_group("a", "us").await,
+                    "a person" => store.add_participant("a", "b").await,
+                    "a removal" => store.remove_participant("a", "a").await,
+                    "a goodbye" => store.leave_group("a").await,
+                    "a receipt" => store.mark_read("a").await,
+                    "an unread mark" => store.mark_unread("a").await,
+                    _ => store.start_facetime("a").await,
+                }
+                let asked = fixture.server.requests.lock().iter().filter(|request| !request.reads()).count();
+                assert_eq!(asked, usize::from(same), "{change}, same server: {same}");
                 store.stop().await;
             }
         }
@@ -9018,7 +9056,7 @@ mod tests {
         // Without this nothing could ever be sent to this Mac.
         let identity = store.inner.identity(&store.state());
         assert!(identity.is_some());
-        assert_eq!(store.verify(identity.as_ref()).await, Ok(()));
+        assert!(store.check(identity.as_ref()).await.is_ok());
 
         let guids: Vec<String> = store.state().chats.iter().map(|chat| chat.guid.clone()).collect();
         futures_util::stream::iter(&guids).for_each_concurrent(4, |guid| store.load_older(guid, true)).await;

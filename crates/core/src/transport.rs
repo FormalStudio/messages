@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
-use crate::model::{Chat, Contact, FocusStatus, Handle, Message, Millis, ScheduledMessage, ServerInfo, Service, TapbackKind};
+use crate::model::{Chat, Contact, FocusStatus, Handle, Message, Millis, ScheduledMessage, ServerIdentity, ServerInfo, Service, TapbackKind};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ConnectionStatus {
@@ -25,7 +25,7 @@ pub const SEND_ATTACHMENT_TIMEOUT: Duration = Duration::from_secs(21 * 60);
 /// `Server` is a definite answer (a 4xx or 5xx envelope) and is never retried.
 /// `Queued` is the answer to a repeat of a send the server is still working on.
 /// `Unsent` is a send of which no byte can have arrived: its one connection was never
-/// made, or there was nothing to send.
+/// made, there was nothing to send, or `check` did not let it go.
 /// `Network` is anything else a request throws, a dropped socket, a timeout or a redirect:
 /// it says nothing about whether the request got through.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -194,6 +194,39 @@ pub enum TransportKind {
     Demo,
 }
 
+pub(crate) const MAC_OTHER: &str = "another Mac or Apple Account is connected now";
+pub(crate) const MAC_SILENT: &str = "the Mac does not say which Apple Account it uses";
+pub(crate) const MAC_UNKNOWN: &str = "nothing says which Mac and Apple Account it was meant for";
+
+/// Leave to change one thing on the Mac. Only `check` gives it, and every call of
+/// `Transport` that changes something takes one, so none can go out unchecked. Typing takes
+/// none: it leaves nothing behind, and its end goes over the socket that is open already.
+#[derive(Debug)]
+pub struct Cleared(());
+
+#[cfg(test)]
+impl Cleared {
+    pub(crate) fn unchecked() -> Self {
+        Self(())
+    }
+}
+
+/// Asks the server itself, at this moment, whether it is the one something was `meant` for:
+/// the address, the Mac behind it and the account on that Mac can all change without a word
+/// on the connection. `heard` gets what it says about itself.
+pub async fn check(transport: &dyn Transport, meant: Option<&ServerIdentity>, heard: impl FnOnce(ServerInfo)) -> TransportResult<Cleared> {
+    let refused = |why: &str| Err(TransportError::Unsent(why.to_owned()));
+    let Some(meant) = meant else { return refused(MAC_UNKNOWN) };
+    let (info, guid) = tokio::try_join!(transport.server_info(), transport.guid_at(meant.row)).map_err(|error| TransportError::Unsent(error.to_string()))?;
+    let account = info.account().cloned();
+    heard(info);
+    match account {
+        Some(account) if account == meant.account && guid.as_ref() == Some(&meant.guid) => Ok(Cleared(())),
+        Some(_) => refused(MAC_OTHER),
+        None => refused(MAC_SILENT),
+    }
+}
+
 #[async_trait]
 pub trait Transport: Send + Sync + 'static {
     fn kind(&self) -> TransportKind;
@@ -231,41 +264,41 @@ pub trait Transport: Send + Sync + 'static {
     /// Asks whether the address book changed since it was last read, and emits `Contacts` when it did.
     async fn refresh_contacts(&self) -> TransportResult<()>;
 
-    async fn send_text(&self, chat_guid: &str, text: &str, options: SendTextOptions) -> TransportResult<Message>;
+    async fn send_text(&self, cleared: Cleared, chat_guid: &str, text: &str, options: SendTextOptions) -> TransportResult<Message>;
     /// Opens the file, and makes a smaller one first where the server would refuse it. Sends
     /// nothing, and can take as long as the disk does.
     async fn prepare_attachment(&self, path: &Path) -> TransportResult<Upload>;
-    async fn send_attachment(&self, chat_guid: &str, upload: Upload, options: SendAttachmentOptions) -> TransportResult<Message>;
+    async fn send_attachment(&self, cleared: Cleared, chat_guid: &str, upload: Upload, options: SendAttachmentOptions) -> TransportResult<Message>;
     /// Downloads into the attachment cache when needed and returns the shared local path.
     async fn attachment_path(&self, attachment_guid: &str, options: AttachmentPathOptions) -> TransportResult<PathBuf>;
 
-    async fn create_chat(&self, addresses: &[String], first_message: &str, service: Option<Service>) -> TransportResult<Chat>;
-    async fn mark_read(&self, chat_guid: &str) -> TransportResult<()>;
-    async fn delete_chat(&self, chat_guid: &str) -> TransportResult<()>;
+    async fn create_chat(&self, cleared: Cleared, addresses: &[String], first_message: &str, service: Option<Service>) -> TransportResult<Chat>;
+    async fn mark_read(&self, cleared: Cleared, chat_guid: &str) -> TransportResult<()>;
+    async fn delete_chat(&self, cleared: Cleared, chat_guid: &str) -> TransportResult<()>;
 
     /// The server holds the message and sends it once `send_at` passes; the client does no waiting.
-    async fn schedule_text(&self, chat_guid: &str, text: &str, send_at: Millis) -> TransportResult<ScheduledMessage>;
+    async fn schedule_text(&self, cleared: Cleared, chat_guid: &str, text: &str, send_at: Millis) -> TransportResult<ScheduledMessage>;
     async fn list_scheduled(&self) -> TransportResult<Vec<ScheduledMessage>>;
-    async fn cancel_scheduled(&self, id: &str) -> TransportResult<()>;
+    async fn cancel_scheduled(&self, cleared: Cleared, id: &str) -> TransportResult<()>;
 
     // Everything below needs the private API (SIP disabled, helper connected).
-    async fn react(&self, chat_guid: &str, message_guid: &str, kind: TapbackKind, options: ReactOptions) -> TransportResult<()>;
+    async fn react(&self, cleared: Cleared, chat_guid: &str, message_guid: &str, kind: TapbackKind, options: ReactOptions) -> TransportResult<()>;
     async fn set_typing(&self, chat_guid: &str, typing: bool) -> TransportResult<()>;
-    async fn mark_unread(&self, chat_guid: &str) -> TransportResult<()>;
-    async fn edit_message(&self, chat_guid: &str, message_guid: &str, text: &str, options: EditOptions) -> TransportResult<Message>;
-    async fn unsend_message(&self, chat_guid: &str, message_guid: &str, part_index: Option<u32>) -> TransportResult<()>;
-    async fn rename_group(&self, chat_guid: &str, name: &str) -> TransportResult<()>;
-    async fn add_participant(&self, chat_guid: &str, address: &str) -> TransportResult<()>;
-    async fn remove_participant(&self, chat_guid: &str, address: &str) -> TransportResult<()>;
-    async fn leave_group(&self, chat_guid: &str) -> TransportResult<()>;
-    async fn set_group_icon(&self, chat_guid: &str, path: &Path) -> TransportResult<()>;
+    async fn mark_unread(&self, cleared: Cleared, chat_guid: &str) -> TransportResult<()>;
+    async fn edit_message(&self, cleared: Cleared, chat_guid: &str, message_guid: &str, text: &str, options: EditOptions) -> TransportResult<Message>;
+    async fn unsend_message(&self, cleared: Cleared, chat_guid: &str, message_guid: &str, part_index: Option<u32>) -> TransportResult<()>;
+    async fn rename_group(&self, cleared: Cleared, chat_guid: &str, name: &str) -> TransportResult<()>;
+    async fn add_participant(&self, cleared: Cleared, chat_guid: &str, address: &str) -> TransportResult<()>;
+    async fn remove_participant(&self, cleared: Cleared, chat_guid: &str, address: &str) -> TransportResult<()>;
+    async fn leave_group(&self, cleared: Cleared, chat_guid: &str) -> TransportResult<()>;
+    async fn set_group_icon(&self, cleared: Cleared, chat_guid: &str, path: &Path) -> TransportResult<()>;
     /// Whether a Focus is silencing the person at `address`. Only shared with people they allow.
     async fn focus_status(&self, address: &str) -> TransportResult<FocusStatus>;
     /// Breaks a Focus for one message I sent: the "Notify Anyway" button.
-    async fn notify_silenced(&self, chat_guid: &str, message_guid: &str) -> TransportResult<()>;
+    async fn notify_silenced(&self, cleared: Cleared, chat_guid: &str, message_guid: &str) -> TransportResult<()>;
     /// Creates a FaceTime Link on the Mac and returns it.
-    async fn create_facetime_link(&self) -> TransportResult<String>;
+    async fn create_facetime_link(&self, cleared: Cleared) -> TransportResult<String>;
     /// Answers a ringing call on the Mac and returns a link that joins it from a browser.
-    async fn answer_facetime(&self, call_uuid: &str) -> TransportResult<String>;
-    async fn leave_facetime(&self, call_uuid: &str) -> TransportResult<()>;
+    async fn answer_facetime(&self, cleared: Cleared, call_uuid: &str) -> TransportResult<String>;
+    async fn leave_facetime(&self, cleared: Cleared, call_uuid: &str) -> TransportResult<()>;
 }

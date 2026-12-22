@@ -152,9 +152,11 @@ queue (`prepare`, `Transport::prepare_attachment`): the queue itself reads no fi
 user's. `flush_outbox` sends and runs only while there is a connection; `watch_deadlines`
 ends what ran out of time and needs none.
 
-A send carries the `ServerIdentity` it was written for, and `verify` asks the server itself
-right before each send and each deletion, after everything that takes time: neither a tunnel
-that leads to another Mac nor another account on the same one drops the connection. What
+A send carries the `ServerIdentity` it was written for, and `transport::check` asks the server
+itself right before each send, after everything that takes time: neither a tunnel that leads
+to another Mac nor another account on the same one drops the connection. So does every other
+change, for the server that was shown at the click: each call of `Transport` that changes
+something takes a `Cleared`, which only `check` can make. Typing is the exception. What
 is not known equals nothing. BlueBubbles reports no hardware or install id, only
 `user@hostname`, which follows the network and is not used. The Mac is told by the message
 at a row of its table instead (`ServerIdentity::row`, `guid`), and the account by

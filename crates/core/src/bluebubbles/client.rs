@@ -395,7 +395,7 @@ impl Inner {
         self.envelope(&self.single_use, reqwest::Method::GET, path, &[], Body::None, REQUEST_TIMEOUT).await?.data.ok_or_else(no_data)
     }
 
-    /// A POST that makes the Mac send something, now or later.
+    /// A POST that changes something and says what came of it.
     async fn send<T: DeserializeOwned>(&self, path: &str, body: Body, timeout: Duration) -> TransportResult<T> {
         self.once(reqwest::Method::POST, path, body, timeout).await?.ok_or_else(|| TransportError::Network("The server sent no data".into()))
     }
@@ -441,7 +441,7 @@ impl Inner {
     }
 
     async fn call(&self, method: reqwest::Method, path: &str, body: Body) -> TransportResult<()> {
-        self.request::<IgnoredAny>(method, path, &[], body).await.map(|_| ())
+        self.once::<IgnoredAny>(method, path, body, REQUEST_TIMEOUT).await.map(|_| ())
     }
 
     async fn fetch_server_info(&self) -> TransportResult<ServerInfo> {
@@ -1264,7 +1264,7 @@ impl Transport for BlueBubblesTransport {
         self.inner.refresh_contacts().await
     }
 
-    async fn send_text(&self, chat_guid: &str, text: &str, options: SendTextOptions) -> TransportResult<Message> {
+    async fn send_text(&self, _: Cleared, chat_guid: &str, text: &str, options: SendTextOptions) -> TransportResult<Message> {
         let replying = options.reply_to.is_some();
         let body = object(vec![
             ("chatGuid", Some(Value::from(chat_guid))),
@@ -1285,7 +1285,7 @@ impl Transport for BlueBubblesTransport {
         Upload::read(&fitted).await.map_err(unreadable)
     }
 
-    async fn send_attachment(&self, chat_guid: &str, upload: Upload, options: SendAttachmentOptions) -> TransportResult<Message> {
+    async fn send_attachment(&self, _: Cleared, chat_guid: &str, upload: Upload, options: SendAttachmentOptions) -> TransportResult<Message> {
         let name = options.name.unwrap_or_else(|| file_name(&upload.path));
         let mut form = reqwest::multipart::Form::new()
             .part("attachment", file_part(upload, name.clone()))
@@ -1328,7 +1328,7 @@ impl Transport for BlueBubblesTransport {
         job.await
     }
 
-    async fn create_chat(&self, addresses: &[String], first_message: &str, service: Option<Service>) -> TransportResult<Chat> {
+    async fn create_chat(&self, _: Cleared, addresses: &[String], first_message: &str, service: Option<Service>) -> TransportResult<Chat> {
         let body = object(vec![
             ("addresses", Some(json!(addresses))),
             ("message", Some(Value::from(first_message))),
@@ -1338,15 +1338,15 @@ impl Transport for BlueBubblesTransport {
         Ok(self.inner.map_chats(std::slice::from_ref(&raw)).await.remove(0))
     }
 
-    async fn mark_read(&self, chat_guid: &str) -> TransportResult<()> {
+    async fn mark_read(&self, _: Cleared, chat_guid: &str) -> TransportResult<()> {
         self.inner.call(reqwest::Method::POST, &format!("/chat/{}/read", enc(chat_guid)), Body::None).await
     }
 
-    async fn delete_chat(&self, chat_guid: &str) -> TransportResult<()> {
+    async fn delete_chat(&self, _: Cleared, chat_guid: &str) -> TransportResult<()> {
         self.inner.once::<IgnoredAny>(reqwest::Method::DELETE, &format!("/chat/{}", enc(chat_guid)), Body::None, DELETE_TIMEOUT).await.map(|_| ())
     }
 
-    async fn schedule_text(&self, chat_guid: &str, text: &str, send_at: Millis) -> TransportResult<ScheduledMessage> {
+    async fn schedule_text(&self, _: Cleared, chat_guid: &str, text: &str, send_at: Millis) -> TransportResult<ScheduledMessage> {
         let body = json!({
             "type": "send-message",
             "payload": { "chatGuid": chat_guid, "message": text, "method": self.inner.send_method() },
@@ -1367,11 +1367,11 @@ impl Transport for BlueBubblesTransport {
         Ok(raw.iter().filter(|item| item.kind == "send-message").filter_map(to_scheduled_message).collect())
     }
 
-    async fn cancel_scheduled(&self, id: &str) -> TransportResult<()> {
+    async fn cancel_scheduled(&self, _: Cleared, id: &str) -> TransportResult<()> {
         self.inner.call(reqwest::Method::DELETE, &format!("/message/schedule/{}", enc(id)), Body::None).await
     }
 
-    async fn react(&self, chat_guid: &str, message_guid: &str, kind: TapbackKind, options: ReactOptions) -> TransportResult<()> {
+    async fn react(&self, _: Cleared, chat_guid: &str, message_guid: &str, kind: TapbackKind, options: ReactOptions) -> TransportResult<()> {
         if kind == TapbackKind::Emoji {
             // The server's possibleReactions is fixed to the six named tapbacks and their removals.
             return Err(TransportError::Server { status: 400, message: "BlueBubbles does not support custom emoji tapbacks".into() });
@@ -1402,46 +1402,46 @@ impl Transport for BlueBubblesTransport {
             .map_err(|err| TransportError::Network(err.to_string()))
     }
 
-    async fn mark_unread(&self, chat_guid: &str) -> TransportResult<()> {
+    async fn mark_unread(&self, _: Cleared, chat_guid: &str) -> TransportResult<()> {
         self.inner.call(reqwest::Method::POST, &format!("/chat/{}/unread", enc(chat_guid)), Body::None).await
     }
 
-    async fn edit_message(&self, chat_guid: &str, message_guid: &str, text: &str, options: EditOptions) -> TransportResult<Message> {
+    async fn edit_message(&self, _: Cleared, chat_guid: &str, message_guid: &str, text: &str, options: EditOptions) -> TransportResult<Message> {
         let body = object(vec![
             ("editedMessage", Some(Value::from(text))),
             ("backwardsCompatibilityMessage", Some(Value::from(options.backwards_compat_text.unwrap_or_else(|| text.to_owned())))),
             ("partIndex", options.part_index.map(Value::from)),
         ]);
-        let raw: RawMessage = self.inner.data(reqwest::Method::POST, &format!("/message/{}/edit", enc(message_guid)), &[], Body::Json(body)).await?;
+        let raw: RawMessage = self.inner.send(&format!("/message/{}/edit", enc(message_guid)), Body::Json(body), REQUEST_TIMEOUT).await?;
         Ok(self.inner.map_message(&raw, Some(chat_guid)).await)
     }
 
-    async fn unsend_message(&self, _chat_guid: &str, message_guid: &str, part_index: Option<u32>) -> TransportResult<()> {
+    async fn unsend_message(&self, _: Cleared, _chat_guid: &str, message_guid: &str, part_index: Option<u32>) -> TransportResult<()> {
         let body = object(vec![("partIndex", part_index.map(Value::from))]);
         self.inner.call(reqwest::Method::POST, &format!("/message/{}/unsend", enc(message_guid)), Body::Json(body)).await
     }
 
-    async fn rename_group(&self, chat_guid: &str, name: &str) -> TransportResult<()> {
+    async fn rename_group(&self, _: Cleared, chat_guid: &str, name: &str) -> TransportResult<()> {
         self.inner.call(reqwest::Method::PUT, &format!("/chat/{}", enc(chat_guid)), Body::Json(json!({ "displayName": name }))).await
     }
 
-    async fn add_participant(&self, chat_guid: &str, address: &str) -> TransportResult<()> {
+    async fn add_participant(&self, _: Cleared, chat_guid: &str, address: &str) -> TransportResult<()> {
         let path = format!("/chat/{}/participant/add", enc(chat_guid));
         self.inner.call(reqwest::Method::POST, &path, Body::Json(json!({ "address": address }))).await
     }
 
-    async fn remove_participant(&self, chat_guid: &str, address: &str) -> TransportResult<()> {
+    async fn remove_participant(&self, _: Cleared, chat_guid: &str, address: &str) -> TransportResult<()> {
         let path = format!("/chat/{}/participant/remove", enc(chat_guid));
         self.inner.call(reqwest::Method::POST, &path, Body::Json(json!({ "address": address }))).await
     }
 
-    async fn leave_group(&self, chat_guid: &str) -> TransportResult<()> {
+    async fn leave_group(&self, _: Cleared, chat_guid: &str) -> TransportResult<()> {
         self.inner.call(reqwest::Method::POST, &format!("/chat/{}/leave", enc(chat_guid)), Body::None).await
     }
 
-    async fn set_group_icon(&self, chat_guid: &str, path: &Path) -> TransportResult<()> {
+    async fn set_group_icon(&self, _: Cleared, chat_guid: &str, path: &Path) -> TransportResult<()> {
         let form = reqwest::multipart::Form::new().part("icon", file_part(Upload::read(path).await.map_err(unreadable)?, file_name(path)));
-        self.inner.request_within::<IgnoredAny>(reqwest::Method::POST, &format!("/chat/{}/icon", enc(chat_guid)), &[], Body::Form(form), TRANSFER_TIMEOUT).await?;
+        self.inner.once::<IgnoredAny>(reqwest::Method::POST, &format!("/chat/{}/icon", enc(chat_guid)), Body::Form(form), TRANSFER_TIMEOUT).await?;
         self.inner.forget_chat_icon(chat_guid).await;
         Ok(())
     }
@@ -1456,23 +1456,23 @@ impl Transport for BlueBubblesTransport {
         })
     }
 
-    async fn notify_silenced(&self, _chat_guid: &str, message_guid: &str) -> TransportResult<()> {
+    async fn notify_silenced(&self, _: Cleared, _chat_guid: &str, message_guid: &str) -> TransportResult<()> {
         self.inner.call(reqwest::Method::POST, &format!("/message/{}/notify", enc(message_guid)), Body::None).await
     }
 
-    async fn create_facetime_link(&self) -> TransportResult<String> {
-        let data: Value = self.inner.data(reqwest::Method::POST, "/facetime/session", &[], Body::None).await?;
+    async fn create_facetime_link(&self, _: Cleared) -> TransportResult<String> {
+        let data: Value = self.inner.send("/facetime/session", Body::None, REQUEST_TIMEOUT).await?;
         link(&data)
     }
 
     /// The Mac answers, mints a link, admits the first joiner and hangs up its own
     /// side about 15 s later (bluebubbles-helper#38); the link still joins from a browser.
-    async fn answer_facetime(&self, call_uuid: &str) -> TransportResult<String> {
-        let data: Value = self.inner.data(reqwest::Method::POST, &format!("/facetime/answer/{}", enc(call_uuid)), &[], Body::None).await?;
+    async fn answer_facetime(&self, _: Cleared, call_uuid: &str) -> TransportResult<String> {
+        let data: Value = self.inner.send(&format!("/facetime/answer/{}", enc(call_uuid)), Body::None, REQUEST_TIMEOUT).await?;
         link(&data)
     }
 
-    async fn leave_facetime(&self, call_uuid: &str) -> TransportResult<()> {
+    async fn leave_facetime(&self, _: Cleared, call_uuid: &str) -> TransportResult<()> {
         self.inner.call(reqwest::Method::POST, &format!("/facetime/leave/{}", enc(call_uuid)), Body::None).await
     }
 }
@@ -1775,7 +1775,7 @@ mod tests {
         let transport = transport_at(&server.url, &dir.join("cache"));
         let send = async |status: u16, body: Value| {
             *answer.lock() = (status, body);
-            transport.send_text("chat", "hi", SendTextOptions::default()).await.unwrap_err()
+            transport.send_text(Cleared::unchecked(), "chat", "hi", SendTextOptions::default()).await.unwrap_err()
         };
         let queued = json!({ "status": 400, "message": "bad", "error": { "message": "Message is already queued to be sent! (Temp GUID: t)" } });
         assert!(matches!(send(400, queued).await, TransportError::Queued(_)));
@@ -1790,7 +1790,7 @@ mod tests {
         let closed = format!("http://{}", tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap());
         let dir = crate::dedupe::tests::TestDir::new("unsent");
         let nobody = transport_at(&closed, &dir.join("cache"));
-        assert!(matches!(nobody.send_text("chat", "hi", SendTextOptions::default()).await, Err(TransportError::Unsent(_))));
+        assert!(matches!(nobody.send_text(Cleared::unchecked(), "chat", "hi", SendTextOptions::default()).await, Err(TransportError::Unsent(_))));
 
         type Answer = fn(&str) -> Response;
         let answers: [Answer; 5] = [
@@ -1805,9 +1805,9 @@ mod tests {
             let server = serve(move |_| answer(&to)).await;
             let transport = transport_at(&server.url, &dir.join("cache"));
             let sent = [
-                transport.send_text("chat", "hi", SendTextOptions::default()).await.map(|_| ()),
-                transport.create_chat(&["+15555550100".into()], "hi", None).await.map(|_| ()),
-                transport.schedule_text("chat", "hi", 0).await.map(|_| ()),
+                transport.send_text(Cleared::unchecked(), "chat", "hi", SendTextOptions::default()).await.map(|_| ()),
+                transport.create_chat(Cleared::unchecked(), &["+15555550100".into()], "hi", None).await.map(|_| ()),
+                transport.schedule_text(Cleared::unchecked(), "chat", "hi", 0).await.map(|_| ()),
             ];
             assert!(sent.iter().all(|sent| matches!(sent, Err(TransportError::Network(_)))), "{index}: {sent:?}");
             assert_eq!(server.requests.lock().len(), 3, "{index}");
