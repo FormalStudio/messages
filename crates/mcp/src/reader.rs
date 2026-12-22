@@ -69,7 +69,19 @@ struct Envelope<T> {
 #[derive(Default)]
 struct Book {
     contacts: Vec<Contact>,
+    /// Whether the last request for them got an answer.
+    answered: bool,
     next_read: Option<Instant>,
+}
+
+/// What the address book has on an address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Card {
+    Named(String),
+    /// The address book answered, and has it on no card.
+    None,
+    /// It did not answer, or has it on a card that does not say whose it is.
+    Unresolved,
 }
 
 /// A place in the order in which the Mac got its messages, and what time the Mac had there.
@@ -214,23 +226,24 @@ impl Reader {
         envelope.data.map(|data| (data, date.map(|date| date.timestamp_millis()))).ok_or_else(|| "The Messages server sent no data.".into())
     }
 
-    /// The address book, or what is left of the last one when the server does not give it.
-    async fn contacts(&self) -> Vec<Contact> {
+    /// The address book, or what is left of the last one when the server does not give it, and
+    /// whether it did.
+    async fn contacts(&self) -> (Vec<Contact>, bool) {
         let mut book = self.book.lock().await;
         if book.next_read.is_none_or(|next| Instant::now() >= next) {
             let answer = tokio::time::timeout(CONTACTS_TIMEOUT, self.ask::<Vec<RawContact>>(Route::Contacts, None)).await;
-            let read = matches!(answer, Ok(Ok(_)));
-            book.next_read = Some(Instant::now() + if read { CONTACTS_TTL } else { CONTACTS_RETRY });
+            book.answered = matches!(answer, Ok(Ok(_)));
+            book.next_read = Some(Instant::now() + if book.answered { CONTACTS_TTL } else { CONTACTS_RETRY });
             if let Ok(Ok(raw)) = answer {
                 book.contacts = raw.iter().map(|raw| to_contact(raw, None)).collect();
             }
         }
-        book.contacts.clone()
+        (book.contacts.clone(), book.answered)
     }
 
     pub async fn chats(&self) -> Result<Chats, String> {
         let filters = json!({ "with": ["participants", "lastmessage"], "sort": "lastmessage", "limit": CHAT_LIMIT, "offset": 0 });
-        let (raw, contacts) = tokio::join!(self.ask::<Vec<RawChat>>(Route::Chats, Some(filters)), self.contacts());
+        let (raw, (contacts, _)) = tokio::join!(self.ask::<Vec<RawChat>>(Route::Chats, Some(filters)), self.contacts());
         let mut all: Vec<Chat> = raw?.iter().map(|raw| to_chat(raw, &MapOptions::default())).collect();
         let index = ContactIndex::new(&contacts).among(&all);
         for chat in &mut all {
@@ -348,9 +361,20 @@ impl Reader {
         Ok(found)
     }
 
-    /// `messages` with the senders' names from the address book.
-    pub async fn named(&self, messages: Vec<Message>) -> Vec<Message> {
-        name(messages, &ContactIndex::new(&self.contacts().await))
+    /// Whose card each address is on.
+    pub async fn cards(&self, addresses: &[String]) -> Vec<Card> {
+        let (contacts, answered) = self.contacts().await;
+        let index = ContactIndex::new(&contacts);
+        // The index leaves out a card without a name, and an address that fits two people.
+        let on_a_card = |address: &str| {
+            contacts.iter().any(|contact| ContactIndex::new(&[Contact { name: "someone".into(), ..contact.clone() }]).resolve(address).is_some())
+        };
+        let card = |address: &String| match index.resolve(address) {
+            Some(name) => Card::Named(name.to_owned()),
+            None if answered && !address.is_empty() && !on_a_card(address) => Card::None,
+            None => Card::Unresolved,
+        };
+        addresses.iter().map(card).collect()
     }
 }
 

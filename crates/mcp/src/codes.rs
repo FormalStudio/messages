@@ -12,7 +12,7 @@ use regex::Regex;
 pub struct Code {
     /// As it goes in the login field: `123-456` is `123456`, and `G-123456` is too.
     pub code: String,
-    /// The site named by an autofill line, `@apple.com #123456`.
+    /// The site named by an autofill line, `@apple.com #123456`, as it is written there.
     pub domain: Option<String>,
 }
 
@@ -28,7 +28,10 @@ macro_rules! pattern {
 
 // The line iOS and Safari fill a code in from, which is the last one of the message:
 // https://wicg.github.io/sms-one-time-codes/
-pattern!(AUTOFILL, r"(?:^|\n)@([A-Za-z0-9.-]+\.[A-Za-z]{2,}) #([A-Za-z0-9-]+)(?: [@%]\S+)?\s*$");
+pattern!(AUTOFILL, r"(?:^|\n)@[A-Za-z0-9.-]+\.[A-Za-z]{2,} #([A-Za-z0-9-]+)(?: [@%]\S+)?\s*$");
+// The site on a last line like that. Wider than what a code is taken from, so a site that is
+// written in an odd way is still told.
+pattern!(SITE, r"(?:^|\n)[ \t]*@(\S+)[ \t]+#\S+(?:[ \t]+[@%]\S+)*\s*$");
 // The same anywhere else is an example of one.
 pattern!(LIKE_AUTOFILL, r"(?m)^\s*@\S+\s+#.*$");
 
@@ -311,10 +314,11 @@ pub fn find(text: &str) -> Option<Code> {
     if text.len() > LONGEST || TAPBACK_TEXT.is_match(text) {
         return None;
     }
+    let domain = SITE.captures(text).map(|line| line[1].to_owned());
     if let Some(line) = AUTOFILL.captures(text)
-        && let Some(code) = token(&line[2])
+        && let Some(code) = token(&line[1])
     {
-        return Some(Code { code, domain: Some(line[1].to_lowercase()) });
+        return Some(Code { code, domain });
     }
     let text = blank(&blank(&blank(text, &LIKE_AUTOFILL), &LINK), &OTHER_CODE);
     let offer = OFFER.is_match(&text);
@@ -328,7 +332,7 @@ pub fn find(text: &str) -> Option<Code> {
     let mut best = tied.into_iter().filter(|(tie, _)| *tie == surest).map(|(_, one)| one.code);
     let code = best.next()?;
     // "Code 1234, code 5678": nothing here can tell which one counts.
-    best.all(|other| other == code).then_some(Code { code, domain: None })
+    best.all(|other| other == code).then_some(Code { code, domain })
 }
 
 #[cfg(test)]
@@ -339,7 +343,17 @@ mod tests {
     fn names_the_site_of_an_autofill_line() {
         let found = find("Your Apple Account code is: 123456.\n\n@apple.com #123456 %apple.com").unwrap();
         assert_eq!(found, Code { code: "123456".into(), domain: Some("apple.com".into()) });
-        assert_eq!(find("Your code is 123456").unwrap().domain, None);
+        for (line, domain) in [
+            ("", None),
+            ("@Example-Login.co.uk #123456", Some("Example-Login.co.uk")),
+            ("@idmsa.apple.com #123456 %apple.com", Some("idmsa.apple.com")),
+            ("@example.com #------", Some("example.com")),
+            ("@ex\u{e4}mple.com #123456", Some("ex\u{e4}mple.com")),
+            ("@example.com:8080  #123456 ", Some("example.com:8080")),
+            ("@example.com #123456\nThat was an example.", None),
+        ] {
+            assert_eq!(find(&format!("Your code is 123456\n{line}")).unwrap().domain.as_deref(), domain, "{line}");
+        }
     }
 
     #[test]

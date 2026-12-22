@@ -8,7 +8,7 @@ use serde::Serialize;
 use tokio::time::{Instant, timeout_at};
 
 use crate::codes::{self, Code};
-use crate::reader::{Cursor, Reader};
+use crate::reader::{Card, Cursor, Reader};
 
 const POLL: Duration = Duration::from_secs(1);
 /// How far outside the wait a time can be and still fit it: networks round, and are slow.
@@ -20,6 +20,22 @@ pub const NO_ANSWER: &str = "The Messages server did not answer within the timeo
 pub struct Found {
     pub code: Code,
     pub message: Message,
+    pub card: Card,
+}
+
+impl Found {
+    /// As the Mac has it. Empty when it has none.
+    pub fn address(&self) -> &str {
+        self.message.sender.as_ref().map_or("", |sender| &sender.address)
+    }
+}
+
+/// Looks up who sent them. Those that are not looked up by `deadline` stay unresolved.
+pub async fn look_up(reader: &Reader, found: &mut [Found], deadline: Instant) {
+    let addresses: Vec<String> = found.iter().map(|found| found.address().to_owned()).collect();
+    if let Ok(cards) = timeout_at(deadline, reader.cards(&addresses)).await {
+        found.iter_mut().zip(cards).for_each(|(found, card)| found.card = card);
+    }
 }
 
 /// The codes in `messages`, in the same order. Mine are none: those are codes I passed on.
@@ -28,7 +44,7 @@ pub async fn codes_in(messages: Vec<Message>) -> Vec<Found> {
     let mut found = Vec::new();
     for message in messages.into_iter().filter(|message| !message.from_me) {
         if let Some(code) = codes::find(&message.text) {
-            found.push(Found { code, message });
+            found.push(Found { code, message, card: Card::Unresolved });
         }
         tokio::task::yield_now().await;
     }
@@ -63,15 +79,6 @@ pub struct Waited {
     pub next: Cursor,
 }
 
-/// `found` with the senders' names, or without when the address book takes past `deadline`.
-async fn named(reader: &Reader, found: Vec<Found>, deadline: Instant) -> Vec<Found> {
-    let messages = found.iter().map(|found| found.message.clone()).collect();
-    match timeout_at(deadline, reader.named(messages)).await {
-        Ok(messages) => found.into_iter().zip(messages).map(|(found, message)| Found { message, ..found }).collect(),
-        Err(_) => found,
-    }
-}
-
 /// The codes in the rows after `cursor`, as soon as there is one. None when `deadline` passes
 /// without any. All it does ends there: the requests, and reading the answers.
 pub async fn wait_for_code(reader: &Reader, cursor: Cursor, deadline: Instant) -> Result<Waited, String> {
@@ -85,13 +92,14 @@ pub async fn wait_for_code(reader: &Reader, cursor: Cursor, deadline: Instant) -
         let missed = match answer {
             Ok(arrived) => {
                 let received = arrived.messages.iter().filter(|message| !message.from_me).count();
-                let Ok(found) = timeout_at(deadline, codes_in(arrived.messages)).await else {
+                let Ok(mut found) = timeout_at(deadline, codes_in(arrived.messages)).await else {
                     return Err("The timeout passed before all the messages were read. Call again with a longer one.".into());
                 };
                 next.row = arrived.end.row;
                 without = received - found.len();
                 if !found.is_empty() {
-                    let found = named(reader, found, deadline).await.into_iter().map(|found| {
+                    look_up(reader, &mut found, deadline).await;
+                    let found = found.into_iter().map(|found| {
                         let timing = timing(&found.message, cursor.time, arrived.end.time);
                         (found, timing)
                     });

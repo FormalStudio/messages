@@ -226,9 +226,16 @@ codex mcp add messages -- "$PWD/target/release/messages-mcp"
 | `list_chats` | chats with their names and last activity |
 
 A code it returns is a candidate. The server cannot know which login a code belongs to, so an
-agent is told to use one only when it is the only one that came in the wait (`count`), its
-`timing` is plausible and its sender or service is the right one, and to have a new code sent
-in any other case.
+agent decides by the facts it comes with, and has a new code sent when they do not fit:
+
+| | |
+|---|---|
+| `count` | how many codes came in the wait, whoever sent them |
+| `timing` | whether the times on the message fit the wait |
+| `contact` | `resolved` for someone in the address book, `none` when it answered and has the sender on no card, `unresolved` when there is no telling |
+| `untrusted.sender` | the number, short code or name it came from, as the Mac has it |
+| `untrusted.contact_name` | the name, for a `resolved` contact |
+| `untrusted.domain` | the site on the autofill line, as written, when the message ends in one |
 
 What is new goes by the order in which the Mac got its messages, the row number in chat.db, and
 by no clock. A cursor holds the last row there was. A wait returns the codes in later rows, each
@@ -240,7 +247,7 @@ from a sender whose clock is off.
 `wait_for_code` looks once a second, and each look is one `POST /api/v1/message/query` for the
 rows after the cursor. When there are 1000 or more, it finds the last one first and then reads up
 to it, 1000 row numbers to a request. A code that is found costs one
-`GET /api/v1/contact` when the names are more than 10 minutes old. A wait of 50 seconds without
+`GET /api/v1/contact` when the address book is more than 10 minutes old. A wait of 50 seconds without
 a code is about 50 requests. `now` is two, and one more for every 1000 messages that were
 synced late.
 
