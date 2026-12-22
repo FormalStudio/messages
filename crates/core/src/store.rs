@@ -2488,9 +2488,8 @@ impl MessagesStore {
         });
     }
 
-    /// Clears the composer the way a send or a schedule does. Returns the message being edited, if
-    /// any, and the one being replied to when `clear_reply` lets go of it.
-    pub fn clear_composer(&self, chat_guid: &str, clear_reply: bool) -> (Option<String>, Option<String>) {
+    /// Clears the composer the way a send or a schedule does. Returns the message being edited, if any.
+    fn clear_composer(&self, chat_guid: &str, clear_reply: bool) -> (Option<String>, Option<String>) {
         let cleared = self.inner.update(|state, events| {
             if state.drafts.get(chat_guid).is_some_and(|draft| !draft.is_empty()) {
                 state.drafts.insert(chat_guid.to_owned(), String::new());
@@ -2523,18 +2522,13 @@ impl MessagesStore {
             self.spawn(async move { store.edit(&guid, &editing, &body).await });
             return;
         }
-        self.send_text(chat_guid, body, reply_to, effect);
-    }
-
-    /// `send` for what already left the composer, which can hold the next message by now.
-    pub fn send_text(&self, chat_guid: &str, text: &str, reply_to: Option<String>, effect: Option<&str>) {
         let temp_guid = next_temp_guid();
         let service = self.inner.service_for(&self.inner.state.read(), chat_guid);
         let optimistic = Message {
             guid: temp_guid.clone(),
             temp_guid: Some(temp_guid.clone()),
             chat_guid: chat_guid.to_owned(),
-            text: text.to_owned(),
+            text: body.to_owned(),
             from_me: true,
             date: now_ms(),
             service,
@@ -2542,7 +2536,7 @@ impl MessagesStore {
             effect: effect.map(str::to_owned),
             ..Message::default()
         };
-        self.enqueue(optimistic, Outgoing::Text { text: text.to_owned(), reply_to, effect: effect.map(str::to_owned) });
+        self.enqueue(optimistic, Outgoing::Text { text: body.to_owned(), reply_to, effect: effect.map(str::to_owned) });
     }
 
     /// Port of `scheduleSend`.
