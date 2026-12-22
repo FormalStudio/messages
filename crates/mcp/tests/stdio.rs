@@ -328,6 +328,25 @@ async fn the_server_ends_with_its_client() {
 }
 
 #[tokio::test]
+async fn a_client_that_only_looks_leaves_no_failure() {
+    let discover = json!({ "_meta": {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": { "name": "test", "version": "0" },
+        "io.modelcontextprotocol/clientCapabilities": {},
+    } });
+    for looks in [true, false] {
+        let mut agent = Agent::spawn("http://127.0.0.1:1");
+        if looks {
+            let found = agent.request("server/discover", discover.clone()).await;
+            assert!(found["result"]["supportedVersions"].is_array(), "{found}");
+        }
+        drop(agent.input.take());
+        let status = tokio::time::timeout(Duration::from_secs(10), agent.child.wait()).await.expect("it exits").unwrap();
+        assert!(status.success(), "{status}");
+    }
+}
+
+#[tokio::test]
 async fn recent_messages_are_named_and_leave_tapbacks_out() {
     let mut tapback = message("4", ANA, "+34600000001", "Liked \"hi\"", 10);
     tapback["associatedMessageGuid"] = json!("p:0/1");
