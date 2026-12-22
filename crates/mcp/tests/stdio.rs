@@ -706,8 +706,8 @@ fn nothing_but_the_reader_can_reach_the_server() {
     }
 }
 
-/// The core's client has the routes that send, and none of it is linked in: each path under
-/// the server's API in the binary is an allowed one.
+/// Supplementary: the core's client has the routes that send, and this notices when it gets
+/// linked in. A path that begins like an allowed one gets past it.
 #[test]
 fn no_other_route_is_in_the_binary() {
     let binary = std::fs::read(env!("CARGO_BIN_EXE_messages-mcp")).unwrap();

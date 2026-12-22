@@ -201,9 +201,14 @@ What that rests on: the server can make three requests, `GET /api/v1/contact`,
 `POST /api/v1/chat/query` and `POST /api/v1/message/query`. The two POSTs are lookups, since
 BlueBubbles takes their filters in a body and has no GET for them. They are a closed list in
 `crates/mcp/src/reader.rs`, the only file with an HTTP client, and no function there takes a
-path or a method. The tests fail when a route is added to that list, when the scripted server
-sees any other request during any of them, and when any other API path is in the binary. It
-follows no redirects, and writes no file and nothing in the app's cache.
+path or a method. Two tests carry that: the list has to equal an allowlist, and the scripted
+server fails any test in which it saw a request outside it. A scan of the binary for other API
+paths is supplementary: it would miss one that is put together at run time or that begins like
+an allowed one. The server follows no redirects, and writes no file and nothing in the app's
+cache.
+
+BlueBubbles takes the password in the URL. The server has no log, and leaves the URL out of
+every error.
 
 ```
 cargo build --release -p messages-mcp
