@@ -796,7 +796,7 @@ impl Leaving {
 }
 
 /// The attachments with the pasted images among them written to `dir`.
-async fn save_images(dir: PathBuf, mut attachments: Vec<Attachment>) -> std::io::Result<Vec<Attachment>> {
+pub(crate) async fn save_images(dir: PathBuf, mut attachments: Vec<Attachment>) -> std::io::Result<Vec<Attachment>> {
     let now = ui::now_ms();
     for attachment in attachments.iter_mut().filter(|attachment| attachment.path.is_none()) {
         let Some(bytes) = &attachment.bytes else { continue };

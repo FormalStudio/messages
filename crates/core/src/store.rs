@@ -3444,8 +3444,8 @@ impl MessagesStore {
         });
     }
 
-    /// Port of `createChat`. Sets `error` and returns it on failure so the new-chat screen stays open.
-    pub async fn create_chat(&self, addresses: &[String], first_message: &str) -> Result<(), String> {
+    /// Port of `createChat`. Returns the new chat's guid, or sets `error` and returns it so the new-chat screen stays open.
+    pub async fn create_chat(&self, addresses: &[String], first_message: &str) -> Result<String, String> {
         let chat = match async { self.inner.transport.create_chat(self.clear().await?, addresses, first_message, None).await }.await {
             Ok(chat) => chat,
             Err(error) => {
@@ -3457,7 +3457,7 @@ impl MessagesStore {
         let guid = chat.guid.clone();
         self.upsert_chat(chat);
         self.select_chat(Some(&guid)).await;
-        Ok(())
+        Ok(guid)
     }
 
     fn upsert_chat(&self, chat: Chat) {
