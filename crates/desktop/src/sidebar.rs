@@ -33,8 +33,8 @@ pub const SIDEBAR_BAND: f32 = 106.;
 /// Messages' pinned grid: three a row, 10 pt in from the list's sides, 10 pt apart.
 const PINNED_COLUMNS: usize = 3;
 const PINNED_INSET: f32 = 10.;
-/// What `narrow_inset` pads a row with on each side outside a sidebar pane, on libadwaita.
-const PAGE_PADDING: f32 = 12.;
+/// How far libadwaita's highlights stand from the list's sides.
+const HIGHLIGHT_INSET: f32 = 6.;
 const PINNED_GAP: f32 = 10.;
 /// The pinned strip on WinUI and GNOME: four a row at the list's own avatar step, as Phone Link
 /// heads its conversations with the pinned people.
@@ -259,9 +259,26 @@ impl Sidebar {
         }
     }
 
-    /// A row's own side padding for its content to stand `from_edge` from the pane's edge.
-    fn side(&self, from_edge: f32) -> Pixels {
-        px(if self.page { (from_edge - PAGE_PADDING).max(0.) } else { from_edge })
+    /// A row with the hover fill nd's inset lists draw in a sidebar. Outside one nd clips an inset
+    /// row's content short of its fill, and the pinned tiles with it, so there the rows draw it.
+    fn page_row(&self, row: Div, height: Option<f32>, selected: bool, cx: &App) -> AnyElement {
+        if !self.page {
+            return row.into_any_element();
+        }
+        let theme = cx.theme();
+        let fill = theme.hover(theme.surface.base);
+        div()
+            .when_some(height, |outer, height| outer.h(px(height)))
+            .px(px(HIGHLIGHT_INSET))
+            .py(px(1.))
+            .child(
+                row.when(height.is_some(), |row| row.h_full())
+                    .px(px(12. - HIGHLIGHT_INSET))
+                    .rounded(theme.radius.md)
+                    .when(selected, |row| row.bg(fill))
+                    .when(!selected, |row| row.hover(|style| style.bg(fill.opacity(0.5)))),
+            )
+            .into_any_element()
     }
 
     /// The search field, for the window's title bar (WinUI's AutoSuggestBox) or header bar
@@ -304,15 +321,15 @@ impl Sidebar {
                 let selected = self.selected.as_deref() == Some(guid.as_str());
                 match ui::look(cx) {
                     ui::Look::Mac => chat_row(&guid, selected, cx),
-                    ui::Look::Fluent | ui::Look::Adwaita => list_row(&guid, selected, self.side(12.), cx),
+                    ui::Look::Fluent | ui::Look::Adwaita => match list_row(&guid, selected, cx) {
+                        Some(row) => self.page_row(row, Some(LIST_ROW), selected, cx),
+                        None => div().into_any_element(),
+                    },
                 }
             }
-            Item::ResultsHeader => label("Messages")
-                .text_style(TextStyle::Caption1)
-                .secondary()
-                .ml(self.side(12.))
-                .mt_3()
-                .into_any_element(),
+            Item::ResultsHeader => {
+                label("Messages").text_style(TextStyle::Caption1).secondary().ml_3().mt_3().into_any_element()
+            }
             Item::Result(message) => self.result_row(&message, cx),
             Item::Note => {
                 let (title, body) = self.note.clone().unwrap_or_default();
@@ -320,7 +337,7 @@ impl Sidebar {
                     .items_center()
                     .gap_1()
                     .pt_8()
-                    .px(self.side(16.))
+                    .px_4()
                     .child(label(title).text_style(TextStyle::Headline))
                     .children(body.map(|body| label(body).secondary().wraps()))
                     .into_any_element()
@@ -341,10 +358,10 @@ impl Sidebar {
         let Some(chat) = chat else { return div().into_any_element() };
         let theme = cx.theme().clone();
         let (chat_guid, target) = (chat.guid.clone(), message.guid.clone());
-        v_flex()
+        let row = v_flex()
             .id(format!("result-{message_guid}"))
             .gap_0p5()
-            .px(self.side(12.))
+            .px_3()
             .py_2()
             .on_tap(move |_, window, cx| {
                 Self::open(&chat_guid, window, cx);
@@ -365,8 +382,8 @@ impl Sidebar {
                     .lines(2)
                     .text_size(theme.type_scale.caption)
                     .text_color(theme.text.secondary),
-            )
-            .into_any_element()
+            );
+        self.page_row(row, None, false, cx)
     }
 
     fn pinned_strip(&self, pinned: &[Arc<Chat>], cx: &mut Context<Self>) -> AnyElement {
@@ -383,8 +400,8 @@ impl Sidebar {
         let (columns, inset, gap) = match look {
             ui::Look::Mac => (PINNED_COLUMNS, PINNED_INSET, PINNED_GAP),
             ui::Look::Fluent => (PINNED_LIST_COLUMNS, 4., 4.),
-            ui::Look::Adwaita if single => (1, 6., 0.),
-            ui::Look::Adwaita => (PINNED_LIST_COLUMNS, 6., 4.),
+            ui::Look::Adwaita if single => (1, HIGHLIGHT_INSET, 0.),
+            ui::Look::Adwaita => (PINNED_LIST_COLUMNS, HIGHLIGHT_INSET, 4.),
         };
         let picture = if look == ui::Look::Mac {
             let tile = ((width - 2. * inset) / columns as f32).max(60.);
@@ -420,7 +437,7 @@ impl Sidebar {
                 .gap_1()
                 .py_2()
                 .px_1()
-                .when(single, |cell| cell.flex_row().px(self.side(6. + 12.) - self.side(6.)).gap_3())
+                .when(single, |cell| cell.flex_row().px_3().gap_3())
                 .relative()
                 .rounded(radius)
                 .when(look == ui::Look::Adwaita && !selected, |cell| cell.hover(|style| style.bg(list_selection)))
@@ -474,7 +491,7 @@ impl Sidebar {
         });
         v_flex()
             .id("pinned")
-            .px(self.side(inset))
+            .px(px(inset))
             .pb_2()
             .when(look != ui::Look::Mac, |strip| strip.pt_1())
             .gap(px(gap))
@@ -635,11 +652,11 @@ fn chat_row(guid: &str, selected: bool, cx: &mut App) -> AnyElement {
 
 /// One conversation as WinUI's list view and libadwaita's navigation sidebar show it: the picture,
 /// the name (bold while unread) with the date, one line of preview and the unread dot after it.
-fn list_row(guid: &str, selected: bool, padding: Pixels, cx: &mut App) -> AnyElement {
-    let Some(store) = bridge::store(cx) else { return div().into_any_element() };
+fn list_row(guid: &str, selected: bool, cx: &mut App) -> Option<Div> {
+    let store = bridge::store(cx)?;
     let (chat, unread, typing, silenced) = {
         let state = store.state();
-        let Some(chat) = state.chat(guid).cloned() else { return div().into_any_element() };
+        let chat = state.chat(guid).cloned()?;
         (
             chat,
             conversation_unread(&state, guid),
@@ -657,11 +674,11 @@ fn list_row(guid: &str, selected: bool, padding: Pixels, cx: &mut App) -> AnyEle
     let menu_chat = chat.clone();
     // The selected row's fill takes secondary text under 4.5:1, as in chat_row.
     let secondary = if selected { theme.text.primary } else { theme.text.secondary };
-    h_flex()
+    let row = h_flex()
         .id(format!("chat-{}", chat.identifier))
         .h(px(LIST_ROW))
         // Clear of the list's selection inset (4 on WinUI, 6 on libadwaita) by the row's padding.
-        .px(padding)
+        .px(px(12.))
         .gap(px(12.))
         .context_menu(move |menu, _, _| chat_menu(menu, &menu_chat, false))
         .child(ui::chat_avatar(&chat, AVATAR_ROW))
@@ -702,8 +719,8 @@ fn list_row(guid: &str, selected: bool, padding: Pixels, cx: &mut App) -> AnyEle
                             row.child(ui::dot(theme.accent, 8.).id(format!("unread-{}", chat.identifier)))
                         }),
                 ),
-        )
-        .into_any_element()
+        );
+    Some(row)
 }
 
 impl Render for Sidebar {
@@ -925,7 +942,7 @@ impl Render for Sidebar {
             .children(tips_head)
             .child(
                 list("chats", &self.list, cx.processor(Self::row))
-                    .map(|list| if self.page { list.narrow_inset() } else { list.inset() })
+                    .map(|list| if self.page { list.own_highlight() } else { list.inset() })
                     .estimated_row_height(px(if look == ui::Look::Mac { ROW_HEIGHT } else { LIST_ROW }))
                     .selected_opt(active)
                     // Only the individual tiles can open a pinned chat.

@@ -80,9 +80,13 @@ fn settle(cx: &mut HeadlessAppContext, host: &GpuiHost) {
 }
 
 fn bounds(host: &GpuiHost, window: WindowId, id: &str) -> Option<Rect> {
+    find_bounds(host, window, |at| at == id)
+}
+
+fn find_bounds(host: &GpuiHost, window: WindowId, is: impl Fn(&str) -> bool) -> Option<Rect> {
     host.read(|app| {
         let tree = app.semantic_window(window)?;
-        let node = tree.root.iter().find(|n| n.test_id.as_deref() == Some(id))?;
+        let node = tree.root.iter().find(|n| n.test_id.as_deref().is_some_and(&is))?;
         node.bounds
     })
 }
@@ -420,7 +424,11 @@ fn main() {
             if preset == Preset::Adwaita && label == "paged-list" {
                 assert!(centre(&host, window, "chat-+14155550134").is_some(), "the list fills the window");
                 let row = bounds(&host, window, "chat-+14155550134").expect("the row is laid out");
-                assert_eq!(row.origin.x, 12., "nd's list pads the row, and it adds nothing to that");
+                let pinned = find_bounds(&host, window, |id| id.starts_with("pinned-") && !id.ends_with(".title"));
+                let pinned = pinned.expect("the pinned conversation is laid out");
+                let sides = |b: Rect| (b.origin.x, b.origin.x + b.size.width);
+                assert_eq!(sides(row), (6., 394.), "a row's highlight stands off the window's sides");
+                assert_eq!(sides(pinned), sides(row), "a pinned conversation's highlight lines up with a row's");
             }
             // Reduced motion still fades a page in: wait it out so the capture shows where it lands.
             // The video poster comes from ffmpeg on tokio, then decodes on the image workers.
