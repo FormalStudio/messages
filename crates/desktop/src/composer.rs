@@ -214,6 +214,23 @@ impl Composer {
         cx.notify();
     }
 
+    /// Stages `paths` in the draft of `chat`, where they were asked for, which need not be the
+    /// open one any more.
+    fn stage_files_in(&mut self, chat: &str, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let Some(store) = bridge::store(cx) else { return };
+        let conversation = |chat: &str| conversation_guid(&store.state().grouping, chat).to_owned();
+        let chat = conversation(chat);
+        if self.chat.as_deref().map(conversation).as_ref() == Some(&chat) {
+            self.stage_files(paths, cx);
+        } else if store.state().chat(&chat).is_some() {
+            let mut draft = self.take_staged(&chat, conversation).unwrap_or_default();
+            draft.apply(&ComposerEvent::Files(paths));
+            self.staged.insert(chat, draft);
+        } else {
+            store.report("Not attached: the conversation is gone".to_owned());
+        }
+    }
+
     fn send(&mut self, cx: &mut Context<Self>) {
         let (Some(store), Some(chat)) = (bridge::store(cx), self.chat.clone()) else { return };
         let editing = store.state().editing.get(&chat).cloned();
@@ -334,8 +351,9 @@ impl Composer {
     }
 
     fn paste_attachments(&mut self, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat.clone() else { return };
         let pasted = messages_core::clipboard::clipboard_attachments(self.dir.clone());
-        crate::rt::spawn_for(cx.weak_entity(), pasted, |this, pasted, cx| {
+        crate::rt::spawn_for(cx.weak_entity(), pasted, move |this, pasted, cx| {
             match pasted {
                 Ok(paths) if paths.is_empty() => {
                     this.clipboard_notice = true;
@@ -347,7 +365,7 @@ impl Composer {
                         });
                     });
                 }
-                Ok(paths) => this.stage_files(paths, cx),
+                Ok(paths) => this.stage_files_in(&chat, paths, cx),
                 Err(error) => {
                     if let Some(store) = bridge::store(cx) {
                         store.report(format!("Not attached: the image could not be saved ({error})"));
@@ -588,12 +606,13 @@ impl Composer {
     }
 
     fn choose_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat.clone() else { return };
         let dialog = OpenDialog::file().multiple().title("Attach Files");
         let weak = cx.weak_entity();
         window.open_dialog(cx, dialog, {
             move |paths, cx| {
                 if let Some(paths) = paths {
-                    weak.update(cx, |this, cx| this.stage_files(paths, cx));
+                    weak.update(cx, |this, cx| this.stage_files_in(&chat, paths, cx));
                 }
             }
         });
@@ -1179,6 +1198,36 @@ pub(crate) mod tests {
             fixture.with(|composer, _| composer.draft.attachments.iter().map(|a| a.id.clone()).collect());
         assert_eq!(ids.len(), 4);
         assert_eq!(fixture.sent(FIRST, "look at these"), (0, 0));
+    }
+
+    /// `wl-paste` is a script of the test's own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pasted_attachment_goes_to_the_conversation_it_was_pasted_in() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(dir) = alone("a_pasted_attachment_goes_to_the_conversation_it_was_pasted_in") else { return };
+        std::fs::create_dir(dir.join("bin")).unwrap();
+        let script = dir.join("bin/wl-paste");
+        std::fs::write(&script, "#!/bin/sh\n[ \"$1\" = --list-types ] && echo image/png || printf pixels\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut fixture = Fixture::new(&dir.join("images"));
+        let other = fixture.other();
+        fixture.with(|composer, cx| composer.paste_attachments(cx));
+        fixture.open(&other);
+        let on_disk = |dir: &Path| std::fs::read_dir(dir.join("images")).map(|files| files.count()).unwrap_or(0);
+        fixture.until("the image", |_| on_disk(&dir) == 1);
+        let start = Instant::now();
+        fixture.until("the paste", |_| start.elapsed() > Duration::from_millis(300));
+        assert_eq!(fixture.draft().1, 0);
+        fixture.open(FIRST);
+        assert_eq!(fixture.draft().1, 1);
+
+        fixture.with(|composer, cx| composer.paste_attachments(cx));
+        fixture.open(&other);
+        crate::rt::handle().block_on(fixture.store.delete_chat(FIRST));
+        fixture.until("the error", |fixture| !fixture.error().is_empty());
+        assert_eq!(fixture.error(), "Not attached: the conversation is gone");
+        assert_eq!(fixture.draft().1, 0);
     }
 
     #[test]
