@@ -42,7 +42,8 @@ use crate::model::{
 };
 use crate::transport::{
     AttachmentPathOptions, Cleared, ConnectionStatus, EditOptions, FaceTimeStatus, ListChatsOptions, LoadMessagesOptions, Page, ReactOptions, RowCursor,
-    SEND_ATTACHMENT_TIMEOUT, SEND_TEXT_TIMEOUT, SendAttachmentOptions, SendTextOptions, Transport, TransportError, TransportEvent, TransportKind, TransportResult, Upload,
+    SEND_ATTACHMENT_TIMEOUT, SEND_TEXT_TIMEOUT, SendAttachmentOptions, SendTextOptions, StoredMessage, Transport, TransportError, TransportEvent, TransportKind,
+    TransportResult, Upload,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1908,6 +1909,7 @@ impl MessagesStore {
     async fn sweep_rows(&self, mut left: u64) -> Result<bool, TransportError> {
         let Some(start) = self.inner.state.read().cursor.as_ref().map(|cursor| cursor.row) else { return Ok(true) };
         let mut from = start;
+        let mut asked = HashSet::new();
         while left > 0 {
             if self.stopped() || !self.online() {
                 return Ok(false);
@@ -1923,11 +1925,28 @@ impl MessagesStore {
             left = left.saturating_sub(page.len() as u64);
             from = through;
             let Some(last) = page.last().map(|last| RowCursor { row: last.row, guid: Some(last.message.guid.clone()) }) else { continue };
+            self.fetch_unknown_chats(&page, &mut asked).await;
             self.apply_swept(page.into_iter().map(|stored| stored.message).collect(), Arrival::CatchUp);
             self.inner.state.write().cursor = Some(last);
             self.inner.schedule_cache();
         }
         Ok(true)
+    }
+
+    /// The chats of `page` that are not here yet, each asked for once per `asked`.
+    async fn fetch_unknown_chats(&self, page: &[StoredMessage], asked: &mut HashSet<String>) {
+        for StoredMessage { message, .. } in page {
+            let unknown = |chat_guid: &str| self.inner.state.read().chat(chat_guid).is_none();
+            if message.reaction.is_some() || !unknown(&message.chat_guid) || !asked.insert(message.chat_guid.clone()) {
+                continue;
+            }
+            match self.inner.transport.get_chat(&message.chat_guid).await {
+                // What the socket brought in the meantime knows more.
+                Ok(chat) if unknown(&message.chat_guid) => self.upsert_chat(chat),
+                Ok(_) => {}
+                Err(error) => tracing::debug!("{}: {error}", message.chat_guid),
+            }
+        }
     }
 
     /// Receipts, edits and unsends the socket did not deliver. False when the pass was cut short.
@@ -3840,6 +3859,12 @@ impl Inner {
                 followups.push(self.apply_message(state, events, message, arrival));
                 continue;
             }
+            // The thread waits for a page; the list does not.
+            let newest = |last: &Message| last.guid != message.guid && last.date <= message.date;
+            if arrival == Arrival::CatchUp && state.chat(&message.chat_guid).is_some_and(|chat| chat.last_message.as_ref().is_none_or(newest)) {
+                let read_receipt = self.show_newest(state, events, &self.named_message(message.clone()), true, arrival);
+                followups.push(Followup { read_receipt, ..Followup::default() });
+            }
             // Its row comes with a page, which is not where news comes from.
             if is_news(&self.private.lock(), &message, arrival, true, false) {
                 self.announce(state, events, Arc::new(self.named_message(message.clone())), None);
@@ -4106,6 +4131,32 @@ impl Inner {
         push_event(events, StoreEvent::Typing(chat_guid.to_owned()));
     }
 
+    /// Puts the newest message of a chat on its row in the list. Returns the chat when it is
+    /// in view, so the server has to hear that this was read.
+    fn show_newest(&self, state: &mut AppState, events: &mut Vec<StoreEvent>, message: &Message, is_new: bool, arrival: Arrival) -> Option<String> {
+        let chat_guid = &message.chat_guid;
+        let primary = conversation_guid(&state.grouping, chat_guid);
+        let (read, marked_unread, selected_and_visible) = {
+            let private = self.private.lock();
+            // One the socket brings now was not here to be read, however late it is.
+            let read_here = (arrival != Arrival::Socket || !is_new) && read_here(&private, message);
+            let engaged = private.engaged.as_ref().is_some_and(|(engaged, at)| engaged == primary && at.elapsed() < ENGAGED_FOR);
+            (message.date_read.is_some() || read_here, private.forced_unread.contains(chat_guid), state.selected_chat.as_deref() == Some(primary) && engaged)
+        };
+        self.patch_chat(state, events, chat_guid, |row| {
+            row.last_message = Some(message.clone());
+            row.last_activity = row.last_activity.max(message.date);
+            if selected_and_visible {
+                row.unread = false;
+            } else if !message.from_me && (is_new || read) {
+                // Read on another device, it takes the dot away without waiting for the sweep.
+                row.unread = !read || marked_unread;
+            }
+        });
+        // The chat is already flagged read by now, so `mark_read` would skip it; tell the server directly.
+        (is_new && !message.from_me && selected_and_visible && arrival != Arrival::Local).then(|| chat_guid.clone())
+    }
+
     fn apply_message(&self, state: &mut AppState, events: &mut Vec<StoreEvent>, incoming: Message, arrival: Arrival) -> Followup {
         let mut followup = Followup::default();
         let incoming = self.named_message(incoming);
@@ -4203,39 +4254,15 @@ impl Inner {
                 message
             }
         };
-        let (read, marked_unread) = {
-            let mut private = self.private.lock();
-            // A page of old rows says nothing about a chat marked unread here.
-            if is_new && matches!(arrival, Arrival::Local | Arrival::Socket) {
-                private.forced_unread.remove(&chat_guid);
-            }
-            // One the socket brings now was not here to be read, however late it is.
-            let read_here = (arrival != Arrival::Socket || !is_new) && read_here(&private, &message);
-            (message.date_read.is_some() || read_here, private.forced_unread.contains(&chat_guid))
-        };
+        // A page of old rows says nothing about a chat marked unread here.
+        if is_new && matches!(arrival, Arrival::Local | Arrival::Socket) {
+            self.private.lock().forced_unread.remove(&chat_guid);
+        }
         let newest_is_this = state.messages.get(&chat_guid).and_then(|list| list.last()).is_some_and(|newest| newest.guid == message.guid)
             && state.chat(&chat_guid).and_then(|chat| chat.last_message.as_ref()).is_none_or(|last| last.date <= message.date);
         let news = is_news(&self.private.lock(), &message, arrival, is_new, newest_is_this);
         match state.chat(&chat_guid).cloned() {
-            Some(_) if newest_is_this => {
-                let primary = conversation_guid(&state.grouping, &chat_guid);
-                let selected_and_visible = state.selected_chat.as_deref() == Some(primary)
-                    && self.private.lock().engaged.as_ref().is_some_and(|(engaged, at)| engaged == primary && at.elapsed() < ENGAGED_FOR);
-                self.patch_chat(state, events, &chat_guid, |row| {
-                    row.last_message = Some((*message).clone());
-                    row.last_activity = row.last_activity.max(message.date);
-                    if selected_and_visible {
-                        row.unread = false;
-                    } else if !message.from_me && (is_new || read) {
-                        // Read on another device, it takes the dot away without waiting for the sweep.
-                        row.unread = !read || marked_unread;
-                    }
-                });
-                // The chat is already flagged read by now, so `mark_read` would skip it; tell the server directly.
-                if is_new && !message.from_me && selected_and_visible && arrival != Arrival::Local {
-                    followup.read_receipt = Some(chat_guid.clone());
-                }
-            }
+            Some(_) if newest_is_this => followup.read_receipt = self.show_newest(state, events, &message, is_new, arrival),
             None if arrival != Arrival::Local => followup.fetch_chat = Some(chat_guid.clone()),
             _ => {}
         }
@@ -7949,6 +7976,33 @@ mod tests {
             settle(&store).await;
             assert_eq!(transport.lock().change_calls, passes + 1);
             assert!(announced(&mut events).is_empty());
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_late_row_shows_in_the_list_without_its_thread() {
+            let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
+            let store = started(&transport, StoreOptions { warm_chats: Some(0), ..options() }).await;
+            assert!(!store.state().reach.contains_key("b"));
+            let mut events = store.events();
+            transport.lock().chats.push(chat("c", 0));
+            let (known, unknown) = (now_ms() - 60_000, now_ms() - 50_000);
+            transport.lock().messages.extend([message("b", "late", known, false), message("c", "first ever", unknown, false)]);
+            store.catch_up().await;
+            settle(&store).await;
+            assert_eq!(announced(&mut events), ["late", "first ever"]);
+            {
+                let state = store.state();
+                for (guid, text, date) in [("b", "late", known), ("c", "first ever", unknown)] {
+                    let row = state.chat(guid).unwrap();
+                    assert_eq!((row.last_message.as_ref().unwrap().text.as_str(), row.last_activity, row.unread), (text, date, true));
+                    assert!(!state.reach.contains_key(guid) && !state.messages.contains_key(guid));
+                }
+                assert_eq!(state.chats[0].guid, "c");
+            }
+            transport.lock().messages.push(message("b", "written on the phone", now_ms() - 40_000, true));
+            store.catch_up().await;
+            assert_eq!(store.state().chat("b").unwrap().last_message.as_ref().unwrap().text, "written on the phone");
             store.stop().await;
         }
 
