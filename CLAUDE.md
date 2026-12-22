@@ -219,7 +219,9 @@ A chat is read when it is opened or used (a click, a scroll, a key in its
 pane), and the read is remembered with the date it covered (`read_locally`,
 in the state cache too): chat.db only records a read when the Mac sends the
 receipt, so without that the next pass over the chat list would put the dot
-back. A newer incoming message makes the chat unread again.
+back. A newer incoming message makes the chat unread again. So does one that
+arrives late with an older date: the remembered read is moved to just before it
+(`not_read_yet`), unless the chat is in use at that moment.
 
 A Focus on the other end shows up twice. The message carries it: chat.db's
 `was_delivered_quietly` and `did_notify_recipient` become `delivered_quietly`
