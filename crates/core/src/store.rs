@@ -775,6 +775,8 @@ struct Private {
     focus_timer: Option<AbortHandle>,
     /// Focus key to when it was last asked about, so a poll and the background pass do not ask twice.
     focus_checked_at: HashMap<String, Millis>,
+    /// Every change up to here, by the Mac's clock, was left to paging the threads again.
+    changes_repaged: Millis,
     /// How often each message without its attachment was asked for again, and when last.
     pending_asked: HashMap<String, (u32, tokio::time::Instant)>,
     outbox: VecDeque<OutboxItem>,
@@ -1507,7 +1509,7 @@ impl MessagesStore {
                 other => other?,
             }
         }
-        if !self.sweep_rows(behind).await? || !self.sweep_changes().await? {
+        if !self.sweep_rows(behind).await? || !self.sweep_changes(started_at).await? {
             return Ok(());
         }
         self.inner.state.write().last_sync_at = started_at;
@@ -1639,8 +1641,10 @@ impl MessagesStore {
     }
 
     /// Receipts, edits and unsends the socket did not deliver. False when the pass was cut short.
-    async fn sweep_changes(&self) -> Result<bool, TransportError> {
-        let since = self.inner.state.read().last_sync_at - CLOCK_SLACK_MS;
+    async fn sweep_changes(&self, started_at: Millis) -> Result<bool, TransportError> {
+        let last_sync = self.inner.state.read().last_sync_at;
+        let since = (last_sync - CLOCK_SLACK_MS).max(self.inner.private.lock().changes_repaged);
+        let mut newest = since;
         let mut offset = 0;
         while u64::from(offset) < REPAGE_ROWS {
             if self.stopped() || !self.online() {
@@ -1648,13 +1652,19 @@ impl MessagesStore {
             }
             let page = self.inner.transport.changed_messages(since, SWEEP_PAGE, offset).await?;
             offset += SWEEP_PAGE;
+            // The other side's clock wrote some of these, and one that runs ahead must not hide what comes next.
+            let dates = page.items.iter().flat_map(|item| [item.date_read, item.date_delivered, item.date_edited, item.date_retracted]).flatten();
+            let latest = dates.filter(|date| *date <= started_at).max().unwrap_or(since);
+            newest = newest.max(latest);
             self.apply_swept(page.items);
             if !page.has_more {
                 return Ok(true);
             }
         }
-        // More than is worth walking, and the next pass only asks for what changes after this one.
+        // More than is worth walking. The pages asked for from now on have all of
+        // it, so no later pass goes over the same changes again.
         self.repage_all();
+        self.inner.private.lock().changes_repaged = newest;
         Ok(true)
     }
 
@@ -3805,6 +3815,7 @@ mod tests {
         /// The rows each `load_rows` asked for.
         row_calls: Vec<i64>,
         guid_calls: Vec<Vec<String>>,
+        change_calls: usize,
         /// Makes the server refuse every batch that asks for this one.
         poison: Option<String>,
         /// Chats whose messages the server refuses to list.
@@ -3873,6 +3884,7 @@ mod tests {
                 row_calls: Vec::new(),
                 guid_calls: Vec::new(),
                 poison: None,
+                change_calls: 0,
                 missing_chats: Vec::new(),
                 load_calls: Vec::new(),
                 attachment_calls: Vec::new(),
@@ -4021,7 +4033,8 @@ mod tests {
         }
 
         async fn changed_messages(&self, since: Millis, limit: u32, offset: u32) -> TransportResult<Page<Message>> {
-            let fake = self.lock();
+            let mut fake = self.lock();
+            fake.change_calls += 1;
             let changed: Vec<Message> =
                 fake.messages.iter().filter(|item| [item.date_read, item.date_delivered, item.date_edited].iter().flatten().any(|at| *at > since)).cloned().collect();
             let items: Vec<Message> = changed.iter().skip(offset as usize).take(limit as usize).cloned().collect();
@@ -5269,6 +5282,41 @@ mod tests {
             store.reconcile().await;
             store.select_chat(Some("b")).await;
             assert!(store.state().messages["b"][0].date_read.is_some());
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_burst_of_changes_resets_the_threads_once() {
+            let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
+            for index in 0..REPAGE_ROWS as i64 * 2 {
+                transport.lock().messages.push(message("a", "flood", 1000 + index, true));
+            }
+            transport.lock().messages.push(message("b", "seen?", 5000, true));
+            let store = paged(&transport).await;
+            transport.lock().messages.iter_mut().for_each(|item| item.date_read = Some(now_ms()));
+            // Someone's phone lives in next week.
+            transport.lock().messages.last_mut().unwrap().date_read = Some(now_ms() + 7 * 24 * 3_600_000);
+            tokio::time::advance(Duration::from_secs(1)).await;
+            store.reconcile().await;
+            assert_eq!(store.inner.private.lock().paging_epoch, 2);
+            for guid in ["a", "b"] {
+                store.load_older(guid, true).await;
+            }
+            transport.lock().change_calls = 0;
+            for pass in 1..4 {
+                tokio::time::advance(Duration::from_secs(30)).await;
+                store.reconcile().await;
+                assert_eq!(transport.lock().change_calls, pass);
+            }
+            assert_eq!(store.inner.private.lock().paging_epoch, 2);
+            assert!(store.state().reach.contains_key("b"));
+
+            // What changes after it is still picked up.
+            transport.lock().messages[REPAGE_ROWS as usize * 2 - 1].date_edited = Some(now_ms());
+            transport.lock().messages[REPAGE_ROWS as usize * 2 - 1].text = "edited".into();
+            tokio::time::advance(Duration::from_secs(30)).await;
+            store.reconcile().await;
+            assert_eq!(texts(&store, "a").last().unwrap(), "edited");
             store.stop().await;
         }
 

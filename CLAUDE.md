@@ -46,7 +46,8 @@ date: iCloud stores messages with their own old date hours or days later, and a
 date moves past them. `AppState::reach` says per paged thread how far back it
 holds everything up to the cursor; paging goes on from there, never from the
 oldest row on screen, which can be an old send that was not confirmed. When the table is a new one, or more than `REPAGE_ROWS` came in or
-changed, every thread is marked as never paged and read again (`repage_all`),
+changed, every thread is marked as never paged and read again (`repage_all`, once per
+burst of changes: `Private.changes_repaged`),
 and so are the group photos. A page and the sweep can cross: rows the sweep
 finds for a thread whose page is in flight are held in `Private.paging` and
 join it, and a page asked for before a `repage_all` is thrown away. Both are
