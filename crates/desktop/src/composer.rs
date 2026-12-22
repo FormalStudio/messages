@@ -72,8 +72,10 @@ pub struct Composer {
     draft: Draft,
     /// What is attached in the conversations that are not open.
     staged: HashMap<String, Draft>,
-    /// The pasted images of a message on its way out are being written to disk.
-    saving: bool,
+    /// How many images were pasted, which numbers them across every draft.
+    pasted: u64,
+    /// Why a pasted image has no file, by its attachment's id. One in neither is being saved.
+    unsaved: HashMap<SharedString, String>,
     /// Where pasted images and GIFs are kept.
     dir: PathBuf,
     /// The store's draft as this view last saw or wrote it; a different one is loaded.
@@ -102,7 +104,8 @@ impl Composer {
             chat: None,
             draft: Draft::default(),
             staged: HashMap::new(),
-            saving: false,
+            pasted: 0,
+            unsaved: HashMap::new(),
             dir: messages_core::config::attachments_dir(),
             last_draft: String::new(),
             effect: None,
@@ -183,7 +186,14 @@ impl Composer {
             }
             _ => {}
         }
+        self.change(event, cx);
+    }
+
+    fn change(&mut self, event: &ComposerEvent, cx: &mut Context<Self>) {
         self.draft.apply(event);
+        if let ComposerEvent::Images(_) = event {
+            self.save_pasted(cx);
+        }
         if let ComposerEvent::Edited(text) = event
             && let (Some(store), Some(chat)) = (bridge::store(cx), self.chat.clone())
             && text.as_ref() != self.last_draft
@@ -219,7 +229,7 @@ impl Composer {
     fn send(&mut self, cx: &mut Context<Self>) {
         let (Some(store), Some(chat)) = (bridge::store(cx), self.chat.clone()) else { return };
         let editing = store.state().editing.get(&chat).cloned();
-        if self.saving || (editing.is_none() && self.save_pasted(&chat, cx)) {
+        if editing.is_none() && !self.all_saved() {
             return;
         }
         let Some(out) = self.draft.apply(&ComposerEvent::Send) else { return };
@@ -239,53 +249,73 @@ impl Composer {
         cx.notify();
     }
 
-    /// Writes the pasted images of the draft to the attachment cache, where they are sent from,
-    /// and then sends it. False when there are none. They stay attached until then, and when
-    /// the disk refuses one.
-    fn save_pasted(&mut self, chat: &str, cx: &mut Context<Self>) -> bool {
-        let unsaved = self.draft.attachments.iter().filter(|attachment| attachment.path.is_none());
-        let pasted: Vec<_> = unsaved.filter_map(|a| Some((a.id.clone(), a.name.clone(), a.bytes.clone()?))).collect();
-        if pasted.is_empty() {
-            return false;
-        }
-        self.saving = true;
-        let (chat, text, effect) = (chat.to_owned(), self.draft.text.clone(), self.effect);
-        crate::rt::spawn_for(
-            cx.weak_entity(),
-            save_images(self.dir.clone(), pasted),
-            move |this, saved, cx| {
-                let saved = this.take_saved(&chat, saved);
-                let Some(store) = bridge::store(cx) else { return };
-                if let Err(error) = saved {
-                    store.report(format!("Not sent: the image could not be saved ({error})"));
-                } else if this.chat.as_deref() == Some(&chat) {
-                    this.send(cx);
-                } else if let Some(mut draft) = this.staged.remove(&chat) {
-                    // Another conversation was opened since.
-                    draft.text = text;
-                    if let Some(out) = draft.apply(&ComposerEvent::Send) {
-                        deliver(&store, &chat, out, effect);
-                    }
-                }
-                cx.notify();
-            },
-        );
-        true
+    /// Whether every attachment of the draft has its file; until then it does not go.
+    fn all_saved(&self) -> bool {
+        self.draft.attachments.iter().all(|attachment| attachment.path.is_some())
     }
 
-    /// Notes where the images of `chat`'s draft are now.
-    fn take_saved(&mut self, chat: &str, saved: Vec<(SharedString, std::io::Result<PathBuf>)>) -> std::io::Result<()> {
-        self.saving = false;
-        let draft = if self.chat.as_deref() == Some(chat) { Some(&mut self.draft) } else { self.staged.get_mut(chat) };
-        let mut attachments = draft.map(|draft| draft.attachments.iter_mut().collect::<Vec<_>>()).unwrap_or_default();
-        let mut refused = Ok(());
-        for (id, file) in saved {
-            match file {
-                Ok(path) => attachments.iter_mut().filter(|a| a.id == id).for_each(|a| a.path = Some(path.clone())),
-                Err(error) => refused = Err(error),
-            }
+    /// Writes what was just pasted to the attachment cache, where it is sent from. The drafts
+    /// number their attachments each for themselves, so these get an id that finds them whichever
+    /// draft is open by then.
+    fn save_pasted(&mut self, cx: &mut Context<Self>) {
+        for attachment in self.draft.attachments.iter_mut().filter(|a| a.path.is_none() && !a.id.starts_with("pasted-"))
+        {
+            let Some(bytes) = attachment.bytes.clone() else { continue };
+            self.pasted += 1;
+            let id = SharedString::from(format!("pasted-{}", self.pasted));
+            attachment.id = id.clone();
+            let path = self.dir.join(format!("{id}-{}-{}", ui::now_ms(), attachment.name));
+            crate::rt::spawn_for(cx.weak_entity(), save_image(path, bytes), move |this, saved, cx| {
+                let drafts = std::iter::once(&mut this.draft).chain(this.staged.values_mut());
+                let attachment = drafts.flat_map(|draft| &mut draft.attachments).find(|attachment| attachment.id == id);
+                match (attachment, saved) {
+                    (Some(attachment), Ok(path)) => attachment.path = Some(path),
+                    (Some(_), Err(error)) => {
+                        this.unsaved.insert(id, format!("Could not be saved ({error})"));
+                    }
+                    (None, _) => {}
+                }
+                cx.notify();
+            });
         }
-        refused
+    }
+
+    /// The pasted images without a file yet, or that will not get one.
+    fn unsaved_chips(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let theme = cx.theme().clone();
+        let unsaved = self.draft.attachments.iter().filter(|attachment| attachment.path.is_none());
+        unsaved
+            .map(|attachment| {
+                let id = attachment.id.clone();
+                let error = self.unsaved.get(&id).cloned();
+                h_flex()
+                    .id(format!("composer.chip.{id}"))
+                    .gap_1()
+                    .items_center()
+                    .child(match &error {
+                        Some(_) => icon(Icon::File, 16.).text_color(theme.text.danger).into_any_element(),
+                        None => spinner().into_any_element(),
+                    })
+                    .child(
+                        text(attachment.name.clone())
+                            .text_size(theme.type_scale.caption)
+                            .text_color(theme.text.secondary),
+                    )
+                    .children(
+                        error
+                            .map(|error| text(error).text_size(theme.type_scale.caption).text_color(theme.text.danger)),
+                    )
+                    .child(
+                        icon_button(format!("composer.remove.{id}"), Icon::X)
+                            .tooltip(format!("Remove {}", attachment.name))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.unsaved.remove(&id);
+                                this.change(&ComposerEvent::Remove(id.clone()), cx);
+                            })),
+                    )
+                    .into_any_element()
+            })
+            .collect()
     }
 
     /// Up on an empty draft edits my last message still inside the edit window.
@@ -754,21 +784,12 @@ fn deliver(store: &messages_core::MessagesStore, chat: &str, out: Outgoing, effe
     }
 }
 
-async fn save_images(
-    dir: PathBuf,
-    images: Vec<(SharedString, SharedString, Arc<[u8]>)>,
-) -> Vec<(SharedString, std::io::Result<PathBuf>)> {
-    let now = ui::now_ms();
-    let mut saved = Vec::new();
-    for (id, name, bytes) in images {
-        let path = dir.join(format!("pasted-{now}-{id}-{name}"));
-        let written = async {
-            tokio::fs::create_dir_all(&dir).await?;
-            tokio::fs::write(&path, &*bytes).await
-        };
-        saved.push((id, written.await.map(|()| path)));
+async fn save_image(path: PathBuf, bytes: Arc<[u8]>) -> std::io::Result<PathBuf> {
+    if let Some(dir) = path.parent() {
+        tokio::fs::create_dir_all(dir).await?;
     }
-    saved
+    tokio::fs::write(&path, &*bytes).await?;
+    Ok(path)
 }
 
 /// The reply banner's line for a message.
@@ -856,6 +877,12 @@ impl Render for Composer {
             })
         });
 
+        // nd shows the attachments that can go, and these the ones that cannot.
+        let chips = self.unsaved_chips(cx);
+        let mut ready = self.draft.clone();
+        ready.attachments.retain(|attachment| attachment.path.is_some());
+        let held = !is_editing && !chips.is_empty();
+
         // Messages' "+": everything that is not typing lives in one menu beside the field.
         let popover = match self.popover {
             Popover::None => None,
@@ -911,16 +938,20 @@ impl Render for Composer {
                         .px_4(),
                 )
             })
+            .when(!chips.is_empty(), |col| {
+                col.child(h_flex().flex_wrap().gap_2().px(px(11.)).pt(px(11.)).children(chips))
+            })
             .child(
                 // Messages' bar, measured: the plus button 11 pt from the pane's edge and the
                 // window's bottom (the menu's 1 pt anchor sits before it).
                 h_flex().pl(px(10.)).pr(px(11.)).py(px(11.)).items_end().child(extras).child(
-                    composer("composer", &self.draft)
+                    composer("composer", &ready)
                         .placeholder(placeholder)
                         .when(is_editing, |composer| {
                             composer.send_icon(Icon::symbolic("object-select-symbolic", Icon::CircleCheck), "Save Edit")
                         })
                         .when_some(sms_fill, |composer, fill| composer.send_fill(fill))
+                        .when(held, |composer| composer.send_fill(theme.text.tertiary))
                         .flex_1()
                         .on_event(cx.listener(|this, e: &ComposerEvent, window, cx| this.event(e, window, cx))),
                 ),
@@ -1005,8 +1036,12 @@ mod tests {
             self.with(|composer, cx| {
                 composer.sync(cx);
                 let image = PastedImage { bytes: Arc::from(&b"pixels"[..]), mime: "image/png".into() };
-                composer.draft.apply(&ComposerEvent::Images(vec![image.clone(), image]));
+                composer.change(&ComposerEvent::Images(vec![image.clone(), image]), cx);
             });
+        }
+
+        fn saved(&mut self) {
+            self.until("the files", |fixture| fixture.with(|composer, _| composer.all_saved()));
         }
 
         fn draft(&mut self) -> (String, usize) {
@@ -1036,24 +1071,71 @@ mod tests {
     }
 
     #[test]
-    fn a_pasted_image_stays_in_the_draft_until_it_is_on_disk() {
-        let Some(dir) = alone("a_pasted_image_stays_in_the_draft_until_it_is_on_disk") else { return };
+    fn a_draft_goes_only_once_every_file_in_it_is_saved() {
+        let Some(dir) = alone("a_draft_goes_only_once_every_file_in_it_is_saved") else { return };
+        let mut fixture = Fixture::new(&dir.join("images"));
+        fixture.write("look at these");
+        fixture.with(|composer, cx| composer.send(cx));
+        fixture.write("look at these");
+        fixture.with(|composer, cx| composer.send(cx));
+        assert_eq!(fixture.draft(), ("look at these".to_owned(), 4));
+        fixture.saved();
+        assert_eq!(fixture.draft(), ("look at these".to_owned(), 4), "saving sends nothing by itself");
+        assert_eq!(fixture.sent(FIRST, "look at these"), (0, 0));
+
+        fixture.with(|composer, cx| composer.send(cx));
+        assert_eq!(fixture.sent(FIRST, "look at these"), (1, 4), "the store has it at the click");
+        assert_eq!(fixture.draft(), (String::new(), 0));
+        assert_eq!(std::fs::read_dir(dir.join("images")).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_saved_holds_the_draft_until_it_is_removed() {
+        let Some(dir) = alone("a_file_that_cannot_be_saved_holds_the_draft_until_it_is_removed") else { return };
         let in_the_way = dir.join("a file");
         std::fs::write(&in_the_way, b"").unwrap();
         let mut fixture = Fixture::new(&in_the_way);
         fixture.write("look at these");
+        fixture.until("the errors", |fixture| fixture.with(|composer, _| composer.unsaved.len() == 2));
         fixture.with(|composer, cx| composer.send(cx));
-        assert_eq!(fixture.draft(), ("look at these".to_owned(), 2), "while they are being written");
-        fixture.until("the error", |fixture| !fixture.error().is_empty());
-        assert!(fixture.error().starts_with("Not sent: the image could not be saved ("), "{}", fixture.error());
         assert_eq!(fixture.draft(), ("look at these".to_owned(), 2));
-        assert_eq!(fixture.sent(FIRST, "look at these"), (0, 0));
+        fixture.with(|composer, cx| {
+            for attachment in composer.draft.attachments.clone() {
+                composer.change(&ComposerEvent::Remove(attachment.id), cx);
+            }
+            composer.send(cx);
+        });
+        assert_eq!(fixture.sent(FIRST, "look at these"), (1, 0));
+    }
 
-        fixture.with(|composer, _| composer.dir = dir.join("images"));
+    #[test]
+    fn a_file_saved_after_another_conversation_was_opened_is_in_its_own_draft() {
+        let Some(dir) = alone("a_file_saved_after_another_conversation_was_opened_is_in_its_own_draft") else { return };
+        let mut fixture = Fixture::new(&dir);
+        let other = fixture.other();
+        fixture.write("for the first");
+        fixture.open(&other);
+        fixture.with(|composer, cx| {
+            let image = PastedImage { bytes: Arc::from(&b"other"[..]), mime: "image/png".into() };
+            composer.change(&ComposerEvent::Images(vec![image]), cx);
+        });
+        fixture.until("the files", |fixture| {
+            fixture.with(|composer, _| {
+                let mut drafts = std::iter::once(&composer.draft).chain(composer.staged.values());
+                drafts.all(|draft| draft.attachments.iter().all(|attachment| attachment.path.is_some()))
+            })
+        });
+        let read = |fixture: &mut Fixture| {
+            let paths = fixture
+                .with(|composer, _| composer.draft.attachments.iter().map(|a| a.path.clone()).collect::<Vec<_>>());
+            paths.into_iter().map(|path| std::fs::read_to_string(path.unwrap()).unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(read(&mut fixture), ["other"]);
+        fixture.open(FIRST);
+        assert_eq!(read(&mut fixture), ["pixels", "pixels"]);
         fixture.with(|composer, cx| composer.send(cx));
-        fixture.until("the send", |fixture| fixture.sent(FIRST, "look at these") == (1, 2));
-        assert_eq!(fixture.draft(), (String::new(), 0));
-        assert_eq!(std::fs::read_dir(dir.join("images")).unwrap().count(), 2);
+        assert_eq!(fixture.sent(FIRST, "for the first"), (1, 2));
+        assert_eq!(fixture.sent(&other, "for the first"), (0, 0));
     }
 
     /// `wl-paste` is a script of the test's own.
@@ -1101,6 +1183,7 @@ mod tests {
         assert_eq!(fixture.draft().1, 0);
         fixture.open(FIRST);
         assert_eq!(fixture.draft(), ("for the first".to_owned(), 2));
+        fixture.saved();
 
         fixture.with(|composer, cx| composer.send(cx));
         fixture.open(&other);

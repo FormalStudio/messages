@@ -457,6 +457,7 @@ for core items and `apps/desktop/src/ui/` for UI items at that commit
 - [x] Picker failure falls back to the typed path field (composer.tsx:210-217)
 - [x] Path field "Path to a file, for example ~/Pictures/photo.jpg", `~` expands, "Add file" and "Cancel" (composer.tsx:203-208, 267-269)
 - [x] Staged attachments: 56 px thumbnails for images, chips for files, each removable (composer.tsx:58-79, 272-279)
+- [x] Rust only: a pasted image is written to the attachment cache when it is pasted; the draft cannot be sent while one is being written or failed
 - [x] "Nothing to attach on the clipboard" for 2.5 s (composer.tsx:129, 147-151, 222)
 - [x] Send sends text and every staged attachment, resets the effect (composer.tsx:158-165)
 - [x] GIF button only with Klipy configured (composer.tsx:307-326)
