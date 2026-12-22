@@ -389,6 +389,30 @@ async fn a_code_under_a_full_page_is_found() {
 }
 
 #[tokio::test]
+async fn of_two_codes_at_once_the_first_is_given_and_the_other_told() {
+    let (_server, table, mut agent) = fixture(Vec::new()).await;
+    agent.send("tools/call", json!({ "name": "wait_for_code", "arguments": { "timeout_seconds": 10 } })).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    table.lock().extend([message("2", APPLE, "Apple", &code("222222"), 100), message("1", APPLE, "Apple", &code("111111"), 300)]);
+    let found = agent.read().await["result"]["structuredContent"].take();
+    assert_eq!(codes(&found), ["111111"]);
+    assert_eq!(found["more"], 1);
+    assert_eq!(codes(&agent.ask("wait_for_code", json!({ "since": found["since"], "timeout_seconds": 5 })).await), ["111111"]);
+    assert_eq!(codes(&agent.ask("latest_codes", json!({})).await), ["222222", "111111"]);
+}
+
+#[tokio::test]
+async fn a_wait_that_timed_out_says_from_when_to_go_on() {
+    let (_server, table, mut agent) = fixture(Vec::new()).await;
+    let waited = agent.ask("wait_for_code", json!({ "timeout_seconds": 1 })).await;
+    assert!(codes(&waited).is_empty());
+    assert_eq!(waited["more"], 0);
+    table.lock().push(message("1", APPLE, "Apple", &code("111111"), 0));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(codes(&agent.ask("wait_for_code", json!({ "since": waited["since"], "timeout_seconds": 5 })).await), ["111111"]);
+}
+
+#[tokio::test]
 async fn a_code_of_another_service_is_passed_over() {
     let (_server, _, mut agent) = fixture(vec![
         message("1", APPLE, "+34600000009", &code("111111"), 3000),

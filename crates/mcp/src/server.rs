@@ -118,6 +118,16 @@ struct Codes {
 }
 
 #[derive(Serialize, JsonSchema)]
+struct WaitedCode {
+    /// The first code that arrived, or none.
+    codes: Vec<CodeEntry>,
+    /// How many other codes arrived with it. latest_codes has them.
+    more: usize,
+    /// To go on waiting without a gap, pass this as `since`.
+    since: String,
+}
+
+#[derive(Serialize, JsonSchema)]
 struct MessageEntry {
     time: String,
     /// Sent by the owner.
@@ -287,7 +297,7 @@ struct WaitForCode {
     /// seconds. A code that arrived between then and this call is returned at once, an older
     /// one never. Defaults to now.
     since: Option<Moment>,
-    /// 1 to 300. Defaults to 50. After a timeout call again with the same `since`.
+    /// 1 to 300. Defaults to 50. After a timeout call again with the `since` of the answer.
     timeout_seconds: Option<u64>,
 }
 
@@ -346,8 +356,9 @@ impl MessagesMcp {
         let timeout = within("timeout_seconds", params.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT), 1, MAX_TIMEOUT)?;
         let since = params.since.map(|since| since.millis(chrono::Utc::now().timestamp_millis())).transpose()?;
         let sender = params.sender.as_deref().filter(|sender| !sender.trim().is_empty());
-        let found = wait_for_code(self.reader().await?, sender, since, Duration::from_secs(timeout)).await?;
-        Ok(answer(Codes { codes: found.unwrap_or_default().into_iter().map(CodeEntry::from).collect() }))
+        let waited = wait_for_code(self.reader().await?, sender, since, Duration::from_secs(timeout)).await?;
+        let since = Local.timestamp_millis_opt(waited.since).single().map(|time| time.to_rfc3339_opts(SecondsFormat::Millis, true)).unwrap_or_default();
+        Ok(answer(WaitedCode { codes: waited.first.into_iter().map(CodeEntry::from).collect(), more: waited.more, since }))
     }
 
     async fn read_messages(&self, query: Option<&str>, chat: Option<&str>, limit: Option<usize>) -> Result<CallToolResult, Failure> {
@@ -387,8 +398,8 @@ impl MessagesMcp {
     }
 
     #[tool(
-        description = concat!("Wait for a verification code to arrive by SMS or iMessage and return it. Note the time, make the service send the code, then call this with that time as `since`. Never returns a code from before `since`. An empty list means none came in time: call again with the same `since`.", " ", notice!()),
-        output_schema = schema_for_output::<Answer<Codes>>(),
+        description = concat!("Wait for a verification code to arrive by SMS or iMessage and return the first one. Note the time, make the service send the code, then call this with that time as `since`. Never returns a code from before `since`. An empty list means none came in time: call again with the `since` of the answer. When `more` is not 0 other codes arrived with it: latest_codes has them.", " ", notice!()),
+        output_schema = schema_for_output::<Answer<WaitedCode>>(),
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn wait_for_code(&self, Parameters(params): Parameters<WaitForCode>, context: RequestContext<RoleServer>) -> CallToolResult {

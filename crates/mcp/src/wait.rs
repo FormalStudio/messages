@@ -27,6 +27,21 @@ pub fn codes_in(messages: Vec<Message>) -> Vec<Found> {
     messages.into_iter().filter(|message| !message.from_me).filter_map(|message| Some(Found { code: codes::find(&message.text)?, message })).collect()
 }
 
+/// How a wait ended.
+pub struct Waited {
+    /// The code that arrived first.
+    pub first: Option<Found>,
+    /// How many others arrived with it.
+    pub more: usize,
+    /// From when on it looked, by this machine's clock.
+    pub since: Millis,
+}
+
+/// When the Mac got it, which it does not note for every message.
+fn arrived(message: &Message) -> Millis {
+    message.date_delivered.unwrap_or(message.date)
+}
+
 fn is_from(found: &Found, wanted: &str) -> bool {
     let wanted = wanted.trim().to_lowercase();
     let sender = found.message.sender.as_ref();
@@ -56,7 +71,7 @@ impl Arrivals {
     fn take(&mut self, Look { messages, skew }: Look) -> Vec<Message> {
         let oldest = self.oldest(skew);
         let there = self.there.get_or_insert_with(|| messages.iter().map(|message| message.guid.clone()).collect());
-        let in_time = |message: &Message| self.since.is_some_and(|since| message.date_delivered.unwrap_or(message.date) >= since + skew);
+        let in_time = |message: &Message| self.since.is_some_and(|since| arrived(message) >= since + skew);
         messages.into_iter().filter(|message| message.date >= oldest && (!there.contains(&message.guid) || in_time(message))).collect()
     }
 }
@@ -70,9 +85,9 @@ async fn named(reader: &Reader, found: Vec<Found>, deadline: Instant) -> Vec<Fou
     }
 }
 
-/// The codes that arrived since `since`, or since now, newest first, as soon as there is one.
-/// None when `timeout` passes without any. Every request ends at the timeout too.
-pub async fn wait_for_code(reader: &Reader, from: Option<&str>, since: Option<Millis>, timeout: Duration) -> Result<Option<Vec<Found>>, String> {
+/// The first code that arrived since `since`, or since now, as soon as there is one. None when
+/// `timeout` passes without any. Every request ends at the timeout too.
+pub async fn wait_for_code(reader: &Reader, from: Option<&str>, since: Option<Millis>, timeout: Duration) -> Result<Waited, String> {
     let deadline = Instant::now() + timeout;
     let mut arrivals = Arrivals { since, start: since.unwrap_or_else(|| chrono::Utc::now().timestamp_millis()), there: None };
     // A server that does not answer at all is worth knowing at once. Later it is waited out.
@@ -88,8 +103,12 @@ pub async fn wait_for_code(reader: &Reader, from: Option<&str>, since: Option<Mi
                     found = named(reader, found, deadline).await;
                     found.retain(|found| from.is_none_or(|from| is_from(found, from)));
                 }
-                if !found.is_empty() {
-                    return Ok(Some(found));
+                // The server gives the newest first, and one look can bring several.
+                found.reverse();
+                found.sort_by_key(|found| arrived(&found.message));
+                let more = found.len().saturating_sub(1);
+                if let Some(first) = found.into_iter().next() {
+                    return Ok(Waited { first: Some(first), more, since: arrivals.start });
                 }
                 None
             }
@@ -101,7 +120,7 @@ pub async fn wait_for_code(reader: &Reader, from: Option<&str>, since: Option<Mi
         };
         answer = match timeout_at(deadline, next).await {
             Ok(answer) => answer,
-            Err(_) => return missed.map_or(Ok(None), Err),
+            Err(_) => return missed.map_or(Ok(Waited { first: None, more: 0, since: arrivals.start }), Err),
         };
     }
 }
