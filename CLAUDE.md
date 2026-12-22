@@ -133,7 +133,7 @@ HTTP, with a cache on disk).
 | Launch finds a cached message with its temp guid | Queued | confirmed | confirmed | same | `a_launch_that_finds_...` |
 | State file damaged around it | same | waits | same | same | `a_state_file_that_is_damaged_...`, o `a_recovery_cut_short_...` |
 | Try Again, or Send Again for one that is not confirmed | - | - | a new send, for the Mac that is there now | same | `try_again_and_delete`, s `another_try_goes_once_...` |
-| Delete | - | - | gone | gone | `try_again_and_delete` |
+| Delete | - | - | gone once that is on disk; stays, with an error, when the disk refuses | same | `try_again_and_delete`, o `a_deletion_the_disk_refuses_...` |
 | Its chat is deleted here | refused, nothing is asked | same | same | same | `a_deleted_chat` |
 | Its chat is not on this Mac | stays listed | same | same | same | `a_chat_that_leaves_...`, s `a_chat_with_a_send_in_it_...` |
 

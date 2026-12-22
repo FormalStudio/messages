@@ -673,6 +673,9 @@ pub(crate) struct OutboxItem {
     /// Tried again, and the server is being asked who it is now.
     #[serde(skip)]
     rebinding: bool,
+    /// The user deleted it, and that is being written down. It is on screen until it is.
+    #[serde(skip)]
+    discarded: bool,
 }
 
 impl OutboxItem {
@@ -2828,13 +2831,27 @@ impl MessagesStore {
         }
     }
 
-    /// Takes a message that failed to send out of the thread.
+    /// Takes a message that failed to send out of the thread, once that is on disk: what the
+    /// disk still has comes back with the next launch, and can be on its way by then.
     pub fn discard(&self, chat_guid: &str, message_guid: &str) {
-        let Some(failed) = self.inner.update(|state, events| self.inner.take_failed(state, events, chat_guid, message_guid)) else { return };
-        self.inner.save_soon();
-        // With no other row here, only the server knows what the chat is back to.
-        let bare = self.inner.state.read().chat(&failed.chat_guid).is_some_and(|chat| chat.last_message.is_none());
-        self.follow_up([Followup { fetch_chat: bare.then(|| failed.chat_guid.clone()), ..Followup::default() }]);
+        self.mark_discarded(message_guid, true);
+        let (store, chat_guid, message_guid) = (self.clone(), chat_guid.to_owned(), message_guid.to_owned());
+        self.spawn(async move {
+            if let Err(error) = store.inner.save().await {
+                store.mark_discarded(&message_guid, false);
+                store.inner.set_error(format!("Not deleted: the change could not be saved ({error})"));
+                return;
+            }
+            let Some(failed) = store.inner.update(|state, events| store.inner.take_failed(state, events, &chat_guid, &message_guid)) else { return };
+            // With no other row here, only the server knows what the chat is back to.
+            let bare = store.inner.state.read().chat(&failed.chat_guid).is_some_and(|chat| chat.last_message.is_none());
+            store.follow_up([Followup { fetch_chat: bare.then(|| failed.chat_guid.clone()), ..Followup::default() }]);
+        });
+    }
+
+    fn mark_discarded(&self, temp_guid: &str, discarded: bool) {
+        let mut private = self.inner.private.lock();
+        private.outbox.iter_mut().filter(|item| item.temp_guid == temp_guid && item.state.over()).for_each(|item| item.discarded = discarded);
     }
 
     /// Port of `retry`: drops the failed row and queues it again as a fresh
@@ -3607,7 +3624,7 @@ impl Inner {
             let private = me.private.lock();
             let unplaced: HashSet<&str> = private.unplaced.iter().map(|(message, _)| message.guid.as_str()).collect();
             let announced = private.announced.order.iter().filter(|guid| !unplaced.contains(guid.as_str())).cloned().collect();
-            let kept = snapshot_for_cache(&state, private.outbox.iter().cloned().collect(), private.read_locally.clone());
+            let kept = snapshot_for_cache(&state, private.outbox.iter().filter(|item| !item.discarded).cloned().collect(), private.read_locally.clone());
             CachedState { server_account: private.account.clone(), announced, ..kept }
         }))
     }
@@ -3651,6 +3668,7 @@ impl Inner {
             identity: self.identity(state),
             writing: false,
             rebinding: false,
+            discarded: false,
         };
         self.private.lock().outbox.push_back(item);
         self.apply_message(state, events, optimistic, Arrival::Local);
@@ -5323,7 +5341,8 @@ mod tests {
                 assert_eq!((errors(&store, PERSON).len(), errors(&store, GROUP).len()), (1, 1));
 
                 store.discard(PERSON, &temps(&store)[0]);
-                store.discard(GROUP, &temps(&store)[0]);
+                store.discard(GROUP, &temps(&store)[1]);
+                until("the disk", || temps(&store).is_empty()).await;
                 store.refresh_chats().await.unwrap();
                 assert_eq!(listed(), ["b"]);
 
@@ -6062,10 +6081,7 @@ mod tests {
             let writing = cache.hold().await;
             let temp_guid = Some(board.temps["waiting"].clone());
             board.emit(TransportEvent::Message(Message { temp_guid, ..message("waiting", "echo", now_ms(), true) })).await;
-            for column in ["unconfirmed", "refused", "never left"] {
-                board.store.discard(column, &board.temps[column]);
-            }
-            board.expect(["queued", "confirmed", "confirmed", "gone", "gone", "gone"]);
+            board.expect(["queued", "confirmed", "confirmed", "unconfirmed", "refused", "never left"]);
             // The write every change asks for is waiting for the disk by now as well, and fails with the rest.
             board.pass(Duration::from_secs(3)).await;
             let kept = std::fs::read(board.file()).unwrap();
@@ -6081,7 +6097,7 @@ mod tests {
             settle(&board.store).await;
             assert_eq!(on_disk().len(), 5);
             board.pass(Duration::from_secs(3)).await;
-            until("the disk", || on_disk() == [board.temps["queued"].clone()]).await;
+            until("the disk", || on_disk().len() == 4 && !on_disk().contains(&board.temps["waiting"])).await;
         }
 
         #[tokio::test(start_paused = true)]
@@ -6158,6 +6174,7 @@ mod tests {
                 for column in COLUMNS {
                     if again { board.store.retry(column, &board.temps[column]) } else { board.store.discard(column, &board.temps[column]) }
                 }
+                until("the disk", || again || COLUMNS[3..].iter().all(|column| board.item(column).is_none())).await;
                 board.expect(["queued", "in flight", "waiting", "gone", "gone", "gone"]);
                 assert_eq!(board.rows(), if again { [1; 6] } else { [1, 1, 1, 0, 0, 0] });
                 let private = board.store.inner.private.lock();
@@ -6876,6 +6893,49 @@ mod tests {
             store.discard("a", &second.temp_guid);
             until("the deletion", || fixture.on_disk() == ["one"]).await;
             assert_eq!(began.elapsed(), Duration::ZERO);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_deletion_the_disk_refuses_leaves_the_message_in_sight() {
+            for refuses in [true, false] {
+                let fixture = Fixture::new([]).await;
+                let store = fixture.offline_store();
+                store.restore().await;
+                store.inner.private.lock().account = Some("me".into());
+                store.inner.state.write().cursor = Some(RowCursor { row: 1, guid: Some("first".into()) });
+                store.send("a", "once", None);
+                until("the disk", || fixture.on_disk() == ["once"]).await;
+                // The disk goes on to say that it has yet to be sent.
+                let (cache, aside) = (fixture.dir.join("cache"), fixture.dir.join("aside"));
+                std::fs::rename(&cache, &aside).unwrap();
+                std::fs::write(&cache, b"in the way").unwrap();
+                store.handle(TransportEvent::Connection { status: ConnectionStatus::Online, error: None });
+                until("the verdict", || store.pending_sends() == 0).await;
+                store.handle(TransportEvent::Connection { status: ConnectionStatus::Offline, error: None });
+                assert_eq!(fixture.sends(), 0);
+                let put_back = || {
+                    std::fs::remove_file(&cache).unwrap();
+                    std::fs::rename(&aside, &cache).unwrap();
+                };
+                if !refuses {
+                    let _writing = store.inner.options.cache.as_ref().unwrap().hold().await;
+                    put_back();
+                }
+                let failed = store.state().messages["a"][0].guid.clone();
+                store.discard("a", &failed);
+                until("the end", || store.state().messages["a"].is_empty() || store.state().error.is_some()).await;
+                assert_eq!(store.state().messages["a"].len(), usize::from(refuses));
+                assert_eq!(store.state().error.as_ref().is_some_and(|error| error.starts_with("Not deleted")), refuses);
+                store.stop().await;
+                drop(store);
+                if refuses {
+                    put_back();
+                }
+                let store = fixture.store().await;
+                until("the outbox to rest", || store.pending_sends() == 0).await;
+                assert_eq!(fixture.sends(), usize::from(refuses));
+                store.stop().await;
+            }
         }
 
         #[tokio::test(start_paused = true)]
