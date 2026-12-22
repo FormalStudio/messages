@@ -104,7 +104,7 @@ pub struct Root {
     sidebar: Entity<sidebar::Sidebar>,
     header: Entity<header::Header>,
     thread: Entity<thread::Thread>,
-    composer: Entity<composer::Composer>,
+    pub(crate) composer: Entity<composer::Composer>,
     details: Entity<details::Details>,
     connect: Entity<connect::Connect>,
     /// F12's frame overlay.

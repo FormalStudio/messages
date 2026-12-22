@@ -30,7 +30,7 @@ pub fn install(cx: &mut App) {
     nd::system::on_event(&nd::system::system(), event);
 }
 
-fn event(event: &SystemEvent, cx: &mut App) {
+pub(crate) fn event(event: &SystemEvent, cx: &mut App) {
     match event {
         SystemEvent::NotificationClicked { data, .. } => {
             let chat = data.as_ref().and_then(|d| d.get("chat")).and_then(|c| c.as_str()).map(str::to_owned);
@@ -67,7 +67,7 @@ fn event(event: &SystemEvent, cx: &mut App) {
                 store.disengage();
             }
         }
-        SystemEvent::FileDrop { paths, .. } => {
+        SystemEvent::FileDrop { paths, .. } | SystemEvent::OpenFiles(paths) => {
             let paths = paths.clone();
             crate::root::with_root(cx, |root, cx| root.attach_files(paths, cx));
         }

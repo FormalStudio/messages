@@ -69,7 +69,7 @@ struct GifState {
 
 pub struct Composer {
     chat: Option<String>,
-    draft: Draft,
+    pub(crate) draft: Draft,
     /// What is attached in the conversations that are not open.
     staged: HashMap<String, Draft>,
     /// How many attachments were staged before they had a file, which numbers them across every

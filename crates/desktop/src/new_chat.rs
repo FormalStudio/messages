@@ -331,6 +331,7 @@ mod tests {
     fn a_new_conversation_refuses_what_is_pasted_dropped_or_opened() {
         use messages_core::config::Config;
         use nd::components::forms::PastedImage;
+        use nd::system::SystemEvent;
         use nd::theme::{Preset, ThemeRegistry, ThemeState};
         let mut app = nd::test::TestApp::new();
         app.set_global(ThemeState(ThemeRegistry::new(Preset::Adwaita)));
@@ -343,10 +344,13 @@ mod tests {
         root.update(&mut app, |root, _| root.new_chat = Some(new_chat.clone()));
         let image = PastedImage { bytes: std::sync::Arc::from(&b"pixels"[..]), mime: "image/png".into() };
         let file = std::path::PathBuf::from("notes.txt");
-        let ways: [&dyn Fn(&mut App); 3] = [
+        let opened = SystemEvent::OpenFiles(vec![file.clone()]);
+        let dropped = SystemEvent::FileDrop { window: window.id(), paths: vec![file.clone()], position: None };
+        let ways: [&dyn Fn(&mut App); 4] = [
             &|app| new_chat.update(app, |this, cx| this.event(&ComposerEvent::Images(vec![image.clone()]), cx)),
             &|app| new_chat.update(app, |this, cx| this.event(&ComposerEvent::Files(vec![file.clone()]), cx)),
-            &|app| root.update(app, |root, cx| root.attach_files(vec![file.clone()], cx)),
+            &|app| crate::notify::event(&dropped, app),
+            &|app| crate::notify::event(&opened, app),
         ];
         for way in ways {
             new_chat.update(&mut app, |this, _| this.error = None);
@@ -355,6 +359,10 @@ mod tests {
             assert_eq!(this.error.as_deref(), Some("Send a message first, then attach files"));
             assert!(this.draft.attachments.is_empty());
         }
+
+        root.update(&mut app, |root, _| root.new_chat = None);
+        crate::notify::event(&opened, &mut app);
+        assert_eq!(root.read(&app).composer.read(&app).draft.attachments.len(), 1);
     }
 
     #[test]
