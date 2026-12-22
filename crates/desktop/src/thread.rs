@@ -831,12 +831,20 @@ impl Thread {
                     }
                     None => false,
                 };
+                let width = self
+                    .list
+                    .handle()
+                    .0
+                    .borrow()
+                    .width()
+                    .filter(|w| *w > 0.)
+                    .map_or(window.viewport_size().width, |w| w as f32);
                 let hover_key = key.clone();
                 div()
                     .w_full()
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.hover_row(&hover_key, *hovered, cx)))
                     .when(entering, |row| row.animate(Animation::ease_out(ENTER)).enter_from(|pose| pose.opacity(0.)))
-                    .child(message::render(&data, &props, &self.media, &theme))
+                    .child(message::render(&data, &props, &self.media, &theme, width))
                     .into_any_element()
             }
         }

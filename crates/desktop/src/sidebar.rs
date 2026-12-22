@@ -69,6 +69,7 @@ pub struct Sidebar {
     results: Vec<Message>,
     search_error: Option<String>,
     search_epoch: u64,
+    searching: bool,
     /// What the note row says when the list shows one.
     note: Option<(SharedString, Option<SharedString>)>,
     selected: Option<String>,
@@ -163,6 +164,7 @@ impl Sidebar {
             results: Vec::new(),
             search_error: None,
             search_epoch: 0,
+            searching: false,
             note: None,
             selected: None,
         }
@@ -177,6 +179,14 @@ impl Sidebar {
             return;
         }
         self.query = query;
+        if ui::look(cx) == ui::Look::Adwaita {
+            self.results.clear();
+            self.search_error = None;
+            let parsed = parse_search_query(self.query.trim());
+            self.searching = searches_messages(&parsed);
+            // The toolbar owns the field, including the text it clears when leaving search.
+            crate::root::with_root(cx, |_, cx| cx.notify());
+        }
         self.search_epoch += 1;
         let epoch = self.search_epoch;
         let weak = cx.weak_entity();
@@ -194,7 +204,7 @@ impl Sidebar {
         let Some(store) = bridge::store(cx) else { return };
         let query = self.query.trim().to_owned();
         let parsed = parse_search_query(&query);
-        if parsed.text.trim().len() < 2 && !has_filter(&parsed) {
+        if !searches_messages(&parsed) {
             if !self.results.is_empty() || self.search_error.is_some() {
                 self.results.clear();
                 self.search_error = None;
@@ -215,6 +225,7 @@ impl Sidebar {
                 if this.search_epoch != epoch {
                     return;
                 }
+                this.searching = false;
                 match outcome {
                     Ok(messages) => {
                         this.results = messages;
@@ -342,14 +353,18 @@ impl Sidebar {
         // (73 pt at the 320 pt default, measured). WinUI and GNOME keep four a row at a fixed
         // size, inset and rounded as the list's own selection is so a tile's fill lines up with
         // a row's.
+        let single = look == ui::Look::Adwaita && pinned.len() == 1;
         let (columns, inset, gap) = match look {
             ui::Look::Mac => (PINNED_COLUMNS, PINNED_INSET, PINNED_GAP),
             ui::Look::Fluent => (PINNED_LIST_COLUMNS, 4., 4.),
+            ui::Look::Adwaita if single => (1, 6., 0.),
             ui::Look::Adwaita => (PINNED_LIST_COLUMNS, 6., 4.),
         };
         let picture = if look == ui::Look::Mac {
             let tile = ((width - 2. * inset) / columns as f32).max(60.);
             (tile * 0.56 + 17.).round()
+        } else if single {
+            AVATAR_ROW
         } else {
             PINNED_LIST_PICTURE
         };
@@ -360,7 +375,9 @@ impl Sidebar {
             let unread = store.as_ref().is_some_and(|s| conversation_unread(&s.state(), &chat.guid));
             let selected = self.selected.as_deref() == Some(chat.guid.as_str());
             let name = match chat.participants.first() {
-                Some(person) if !chat.is_group && chat.display_name.is_none() => given_name(person).to_owned(),
+                Some(person) if !single && !chat.is_group && chat.display_name.is_none() => {
+                    given_name(person).to_owned()
+                }
                 _ => chat_title(chat),
             };
             let guid = chat.guid.clone();
@@ -378,8 +395,10 @@ impl Sidebar {
                 .gap_1()
                 .py_2()
                 .px_1()
+                .when(single, |cell| cell.flex_row().px_3().gap_3())
                 .relative()
                 .rounded(if look == ui::Look::Mac { px(12.) } else { theme.radius.md })
+                .when(look == ui::Look::Adwaita && !selected, |cell| cell.hover(|style| style.bg(list_selection)))
                 .when(selected, |cell| cell.bg(if look == ui::Look::Mac { theme.accent } else { list_selection }))
                 .on_tap(move |_, window, cx| Self::open(&guid, window, cx))
                 .context_menu(move |menu, _, _| chat_menu(menu, &menu_chat, true))
@@ -397,15 +416,22 @@ impl Sidebar {
                             }),
                     )
                 }))
-                // One line at the tile's width, cut at the tail, as Messages titles a pinned chat.
-                .child(
+                .child(if single {
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(label(name).id(format!("pinned-{}.title", chat.guid)).font_weight(FontWeight::BOLD))
+                        .child(label("Pinned").secondary().text_size(theme.type_scale.footnote))
+                        .into_any_element()
+                } else {
                     label(name)
                         .id(format!("pinned-{}.title", chat.guid))
                         .text_size(theme.type_scale.caption)
                         .when(unread && look != ui::Look::Mac, |name| name.font_weight(FontWeight::BOLD))
                         .max_w_full()
-                        .text_color(name_color),
-                )
+                        .text_color(name_color)
+                        .into_any_element()
+                })
                 .when(selected && look == ui::Look::Fluent, |cell| {
                     cell.child(
                         h_flex().absolute().bottom(px(2.)).left_0().right_0().justify_center().child(
@@ -493,6 +519,10 @@ impl Sidebar {
             .into_any_element()
             .into()
     }
+}
+
+fn searches_messages(parsed: &messages_core::search::ParsedSearchQuery) -> bool {
+    parsed.text.trim().len() >= 2 || has_filter(parsed)
 }
 
 fn has_filter(parsed: &messages_core::search::ParsedSearchQuery) -> bool {
@@ -637,7 +667,7 @@ fn list_row(guid: &str, selected: bool, cx: &mut App) -> AnyElement {
                         .items_center()
                         .child(
                             label(preview)
-                                .lines(1)
+                                .when(theme.preset == nd::theme::Preset::Fluent, |label| label.lines(1))
                                 .text_size(theme.type_scale.footnote)
                                 .text_color(if typing && !selected { theme.accent } else { secondary })
                                 .flex_1()
@@ -755,9 +785,14 @@ impl Render for Sidebar {
                 }
             }
         }
-        self.note = if has_query && rest.is_empty() && self.results.is_empty() {
+        self.note = if self.searching && rest.is_empty() {
+            Some(("Searching…".into(), None))
+        } else if has_query && rest.is_empty() && self.results.is_empty() {
             Some(match &self.search_error {
                 Some(error) => (error.clone().into(), None),
+                None if look == ui::Look::Adwaita => {
+                    ("No Results".into(), Some("Try a different name, number or message.".into()))
+                }
                 None => (
                     format!("No Results for \u{201c}{query}\u{201d}").into(),
                     Some("Try a name, number or a word from a message.".into()),
@@ -783,7 +818,8 @@ impl Render for Sidebar {
         }
 
         let theme = cx.theme().clone();
-        let show_tips = has_query
+        let show_tips = look != ui::Look::Adwaita
+            && has_query
             && !has_filter(&parsed)
             && rest.is_empty()
             && self.pinned.is_empty()
@@ -857,7 +893,7 @@ impl Render for Sidebar {
                     .estimated_row_height(px(if look == ui::Look::Mac { ROW_HEIGHT } else { LIST_ROW }))
                     .selection(Selection::single())
                     // The pinned grid is no row to select: its cells open their chats.
-                    .selectable(|item, _| *item != Item::Pinned)
+                    .selectable(|item, _| !matches!(item, Item::Pinned | Item::ResultsHeader | Item::Note))
                     .on_select(cx.listener(|_, e: &SelectEvent<Item>, window, cx| match &e.key {
                         Item::Chat(guid) => Self::open(guid, window, cx),
                         Item::Pinned | Item::Result(_) | Item::ResultsHeader | Item::Note => {}

@@ -157,13 +157,13 @@ pub fn format_duration(ms: f64) -> String {
 }
 
 /// An inline photo's box: fits inside the cap without cropping, 4:3 when the size is unknown.
-pub fn media_dims(attachment: &Attachment) -> (f32, f32) {
+fn media_dims(attachment: &Attachment, max_width: u32) -> (f32, f32) {
     match (attachment.width, attachment.height) {
         (Some(width), Some(height)) if width > 0 && height > 0 => {
-            let fit = fit_inside(ImageSize { width, height }, MEDIA_MAX_WIDTH, MEDIA_MAX_HEIGHT);
+            let fit = fit_inside(ImageSize { width, height }, max_width, MEDIA_MAX_HEIGHT);
             (fit.width as f32, fit.height as f32)
         }
-        _ => (MEDIA_MAX_WIDTH as f32, (MEDIA_MAX_WIDTH as f32 / (4. / 3.)).round()),
+        _ => (max_width as f32, (max_width as f32 / (4. / 3.)).round()),
     }
 }
 
@@ -467,6 +467,7 @@ fn attachment_block(
     attachment: &Attachment,
     media: &Media,
     assistant: bool,
+    max_width: u32,
     tail: Option<BubbleSide>,
     theme: &Theme,
 ) -> AnyElement {
@@ -486,10 +487,10 @@ fn attachment_block(
         Kind::Image | Kind::Sticker => {
             let sticker = kind_of(message, attachment) == Kind::Sticker;
             let (w, h) = if sticker {
-                let (w, h) = media_dims(attachment);
+                let (w, h) = media_dims(attachment, max_width);
                 (STICKER_WIDTH, (STICKER_WIDTH * h / w.max(1.)).round())
             } else {
-                media_dims(attachment)
+                media_dims(attachment, max_width)
             };
             let tail = tail.filter(|_| !sticker);
             let picture = match attachment.local_path.as_ref().and_then(|p| ui::image_source(&p.to_string_lossy())) {
@@ -538,7 +539,7 @@ fn attachment_block(
                 .into_any_element()
         }
         Kind::Video => {
-            let (w, h) = media_dims(attachment);
+            let (w, h) = media_dims(attachment, max_width);
             let poster = media
                 .posters
                 .get(&attachment.guid)
@@ -671,7 +672,7 @@ fn attachment_block(
             let block = h_flex()
                 .id(id)
                 .gap_2()
-                .max_w(px(MEDIA_MAX_WIDTH as f32))
+                .max_w(px(max_width as f32))
                 .px_3()
                 .py_2()
                 .rounded_xl()
@@ -720,24 +721,31 @@ fn placeholder(w: f32, h: f32, label_text: String, theme: &Theme) -> AnyElement 
         .into_any_element()
 }
 
-fn photo_grid(data: &MessageRowData, photos: &[Attachment], media: &Media, theme: &Theme) -> AnyElement {
+fn photo_grid(
+    data: &MessageRowData,
+    photos: &[Attachment],
+    media: &Media,
+    theme: &Theme,
+    max_width: u32,
+) -> AnyElement {
+    let side = GRID_SIDE.min(((max_width as f32 - 2.) / 2.).floor());
     let shown = photos.len().min(GRID_MAX_TILES);
     let more = photos.len().saturating_sub(GRID_MAX_TILES);
     let tiles = photos.iter().take(shown).enumerate().map(|(i, photo)| {
         let reference = AttachmentRef { at: at(data), attachment: photo.guid.clone() };
         let show = ShowAttachment(reference);
         let picture = match photo.local_path.as_ref().and_then(|p| ui::image_source(&p.to_string_lossy())) {
-            Some(source) => image(source).alt(photo.name.clone()).size(px(GRID_SIDE)).rounded_md().into_any_element(),
+            Some(source) => image(source).alt(photo.name.clone()).size(px(side)).rounded_md().into_any_element(),
             None => placeholder(
-                GRID_SIDE,
-                GRID_SIDE,
+                side,
+                side,
                 if media.failed.contains(&photo.guid) { "Could not load.".into() } else { "Loading\u{2026}".into() },
                 theme,
             ),
         };
         div()
             .id(format!("tile-{}", photo.guid))
-            .size(px(GRID_SIDE))
+            .size(px(side))
             .map(|tile| {
                 if DOUBLE_CLICK_OPENS_PICTURES {
                     tile.on_double_tap(move |_: &DoubleTapEvent, window, cx| {
@@ -762,23 +770,28 @@ fn photo_grid(data: &MessageRowData, photos: &[Attachment], media: &Media, theme
                 )
             })
     });
-    div().flex().flex_row().flex_wrap().gap(px(2.)).w(px(GRID_SIDE * 2. + 2.)).children(tiles).into_any_element()
+    div().flex().flex_row().flex_wrap().gap(px(2.)).w(px(side * 2. + 2.)).children(tiles).into_any_element()
 }
 
-fn link_card(href: &str, host: &str, preview: Option<&messages_core::UrlPreview>, theme: &Theme) -> AnyElement {
+fn link_card(
+    href: &str,
+    host: &str,
+    preview: Option<&messages_core::UrlPreview>,
+    theme: &Theme,
+    max_width: u32,
+) -> AnyElement {
+    let width = LINK_CARD_WIDTH.min(max_width as f32);
     let open = OpenLink(href.to_owned());
     let title = preview.and_then(|p| p.title.clone()).unwrap_or_else(|| href.to_owned());
     let site = preview.and_then(|p| p.site_name.clone()).unwrap_or_else(|| host.to_owned());
     let picture = preview.and_then(|p| p.image_path.as_deref()).and_then(ui::image_source);
     v_flex()
         .id(format!("link-{href}"))
-        .w(px(LINK_CARD_WIDTH))
+        .w(px(width))
         .rounded_xl()
         .bg(theme.surface.raised_hover)
         .on_tap(move |_, window, cx| crate::ui::dispatch(window, cx, open.clone()))
-        .when_some(picture, |card, picture| {
-            card.child(image(picture).w(px(LINK_CARD_WIDTH)).h(px(150.)).rounded_t_xl())
-        })
+        .when_some(picture, |card, picture| card.child(image(picture).w(px(width)).h(px(150.)).rounded_t_xl()))
         .child(
             v_flex()
                 .px_3()
@@ -792,7 +805,7 @@ fn link_card(href: &str, host: &str, preview: Option<&messages_core::UrlPreview>
 
 /// The whole row: the sender's name and avatar in a group, the quoted message, the blocks with
 /// the tail on the last one at a run's end, reactions, translation, replies and the receipt.
-pub fn render(data: &MessageRowData, props: &RowProps, media: &Media, theme: &Theme) -> AnyElement {
+pub fn render(data: &MessageRowData, props: &RowProps, media: &Media, theme: &Theme, width: f32) -> AnyElement {
     let message = &data.message;
     let from_me = message.from_me;
     let side = if from_me { BubbleSide::Sent } else { BubbleSide::Received };
@@ -803,7 +816,13 @@ pub fn render(data: &MessageRowData, props: &RowProps, media: &Media, theme: &Th
     let show_avatar = props.is_group && !from_me;
     // My messages that went out as SMS or RCS fill green, as in Messages.
     let sms = from_me && message.service != Service::IMessage;
-    let last_block = blocks_of(message).len().saturating_sub(1);
+    let max_width = if theme.preset == nd::theme::Preset::Adwaita {
+        let avatar = if show_avatar { AVATAR_COLUMN + 8. } else { 0. };
+        (width - 2. * THREAD_INSET - TIME_COLUMN - 8. - avatar).clamp(4., MEDIA_MAX_WIDTH as f32) as u32
+    } else {
+        MEDIA_MAX_WIDTH
+    };
+    let last_block = blocks.len().saturating_sub(1);
     let tail_here = |index: usize| index == last_block && data.position.ends_run();
 
     let menu_data = data.clone();
@@ -818,8 +837,13 @@ pub fn render(data: &MessageRowData, props: &RowProps, media: &Media, theme: &Th
                 .id(format!("quote-{}", data.key))
                 .pl_2()
                 .mb_1()
-                .border_l_2()
-                .border_color(theme.border.strong)
+                .map(|quote| {
+                    if theme.preset == nd::theme::Preset::Adwaita {
+                        quote.pr_2().py_1().rounded(theme.radius.md).bg(theme.surface.raised)
+                    } else {
+                        quote.border_l_2().border_color(theme.border.strong)
+                    }
+                })
                 .on_tap(move |_, window, cx| crate::ui::dispatch(window, cx, jump.clone()))
                 .child(
                     text(quote.who.clone())
@@ -906,18 +930,30 @@ pub fn render(data: &MessageRowData, props: &RowProps, media: &Media, theme: &Th
                 // from its picture.
                 // The grid's corner is a picture, not a fill, so a coloured lobe would not continue
                 // it; it stays without a tail.
-                Block::Photos(photos) => photo_grid(data, photos, media, theme),
-                Block::Attachment(attachment) => {
-                    attachment_block(data, attachment, media, props.assistant, tail_here(index).then_some(side), theme)
-                }
+                Block::Photos(photos) => photo_grid(data, photos, media, theme, max_width),
+                Block::Attachment(attachment) => attachment_block(
+                    data,
+                    attachment,
+                    media,
+                    props.assistant,
+                    max_width,
+                    tail_here(index).then_some(side),
+                    theme,
+                ),
                 Block::Link { href, host, matches } => {
-                    let card = link_card(href, host, matches.then_some(()).and(message.url_preview.as_ref()), theme);
+                    let card = link_card(
+                        href,
+                        host,
+                        matches.then_some(()).and(message.url_preview.as_ref()),
+                        theme,
+                        max_width,
+                    );
                     if tail_here(index) { with_tail(card, side, theme.surface.raised_hover) } else { card }
                 }
                 Block::Preview => {
                     let preview = message.url_preview.as_ref();
                     let href = preview.map(|p| p.url.clone()).unwrap_or_default();
-                    let card = link_card(&href, &host_of(&href), preview, theme);
+                    let card = link_card(&href, &host_of(&href), preview, theme, max_width);
                     if tail_here(index) { with_tail(card, side, theme.surface.raised_hover) } else { card }
                 }
             };
@@ -996,7 +1032,7 @@ pub fn render(data: &MessageRowData, props: &RowProps, media: &Media, theme: &Th
     let gap = if data.position.starts_run() { BUBBLE.run_gap } else { BUBBLE.in_run_gap };
     // The bubble hangs its reaction pills `reaction_lift` above its top edge; the list clips a
     // row to its bounds, so the row makes room for them.
-    let lift = if tapback_groups(&message.tapbacks).is_empty() { 0. } else { BUBBLE.reaction_lift };
+    let lift = if groups.is_empty() { 0. } else { BUBBLE.reaction_lift };
     let can_react = props.capabilities.reactions && !failed;
     let open_picker = OpenTapbacks(at(data));
     let mine = message.tapbacks.iter().find(|t| t.from_me).map(|t| t.kind);
@@ -1162,9 +1198,12 @@ mod tests {
     #[test]
     fn media_boxes_fit_the_cap_and_fall_back_to_four_by_three() {
         let tall = Attachment { width: Some(1000), height: Some(4000), ..attachment() };
-        let (w, h) = media_dims(&tall);
+        let (w, h) = media_dims(&tall, MEDIA_MAX_WIDTH);
         assert!(w <= MEDIA_MAX_WIDTH as f32 && h <= MEDIA_MAX_HEIGHT as f32);
-        assert_eq!(media_dims(&attachment()), (320., 240.));
+        assert_eq!(media_dims(&attachment(), MEDIA_MAX_WIDTH), (320., 240.));
+        assert_eq!(media_dims(&attachment(), 240), (240., 180.));
+        let landscape = Attachment { width: Some(1200), height: Some(800), ..attachment() };
+        assert_eq!(media_dims(&landscape, 234), (234., 156.));
     }
 
     fn attachment() -> Attachment {

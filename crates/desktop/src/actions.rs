@@ -13,6 +13,11 @@ actions!(
         OpenSwitcher,
         FocusSearch,
         ToggleInfo,
+        CloseWindow,
+        Quit,
+        NavigateBack,
+        OpenMenu,
+        CatchUp,
         OpenSettings,
         MarkUnread,
         NextConversation,
@@ -130,6 +135,19 @@ pub enum ScheduleWhen {
     Pick,
 }
 
+pub fn adwaita_window(frame: Scaffold, overlay: Div) -> Scaffold {
+    frame
+        .overlay(overlay.child(window_controls()))
+        .on_action(|_: &CloseWindow, window, _| {
+            let id = window.id();
+            // The close request needs the window back from action dispatch.
+            nd::system::spawn(async {}, move |(), cx| {
+                cx.request_close(id);
+            });
+        })
+        .on_action(|_: &Quit, _, cx| cx.quit())
+}
+
 pub fn init(cx: &mut App) {
     cx.bind_keys(nd::actions::standard_bindings());
     let mut bindings = vec![
@@ -145,6 +163,14 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("secondary-shift-up", PrevConversation, Some(CONTEXT)),
         KeyBinding::new("escape", Dismiss, Some(CONTEXT)),
     ];
+    if nd::theme::Preset::current() == nd::theme::Preset::Adwaita {
+        bindings.extend([
+            KeyBinding::new("secondary-w", CloseWindow, None),
+            KeyBinding::new("secondary-q", Quit, None),
+            KeyBinding::new("alt-left", NavigateBack, Some(CONTEXT)),
+            KeyBinding::new("f10", OpenMenu, Some(CONTEXT)),
+        ]);
+    }
     for (n, keys) in (1..).zip(["secondary-1", "secondary-2", "secondary-3", "secondary-4", "secondary-5", "secondary-6"]) {
         bindings.push(KeyBinding::new(keys, QuickTapback(n), Some(CONTEXT)));
     }

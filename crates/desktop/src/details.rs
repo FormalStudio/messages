@@ -278,7 +278,8 @@ impl Details {
 }
 
 impl Render for Details {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let adwaita = ui::look(cx) == ui::Look::Adwaita;
         self.sync(cx);
         let Some(store) = bridge::store(cx) else { return div().into_any_element() };
         let Some(guid) = self.chat.clone() else { return div().into_any_element() };
@@ -506,6 +507,16 @@ impl Render for Details {
                     .items_center()
                     .gap_1()
                     .pt_3()
+                    .relative()
+                    .when(adwaita && window.viewport_size().width >= crate::root::INSPECTOR_MIN_WIDTH, |head| {
+                        head.child(div().absolute().right_2().top_2().child(
+                            icon_button("details-close", Icon::X).tooltip("Close Conversation Details").on_click(
+                                |_, window, cx| {
+                                    ui::dispatch(window, cx, ToggleInfo);
+                                },
+                            ),
+                        ))
+                    })
                     .child(ui::chat_avatar(&chat, 72.))
                     .child(text(title).font_weight(FontWeight::BOLD).text_size(theme.type_scale.headline))
                     .child(text(subtitle).text_size(theme.type_scale.caption).text_color(theme.text.secondary)),
@@ -514,6 +525,7 @@ impl Render for Details {
                 v_flex()
                     .px_3()
                     .gap_1()
+                    .when(adwaita, |rows| rows.gap_2())
                     .child(
                         toggle_row(
                             switch("details-pin")
@@ -555,7 +567,7 @@ impl Render for Details {
                     .ml_3(),
             )
             .child(v_flex().gap_1().px_1().children(people_rows))
-            .when(find_my == FindMyState::Unavailable, |col| {
+            .when(!adwaita && find_my == FindMyState::Unavailable, |col| {
                 col.child(label("Find My needs the Mac agent (see README).").secondary().wraps().mx_3())
             })
             .children(manage_fields)

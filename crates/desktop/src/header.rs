@@ -253,9 +253,20 @@ pub fn conversation_bar(cx: &mut App) -> Option<AnyElement> {
 /// view-more button at the end of a header.
 pub fn conversation_menu(chat: &Chat) -> AnyElement {
     let chat = chat.clone();
-    menu_button("conversation-menu", Icon::Ellipsis, move |menu, _, _| crate::sidebar::chat_menu(menu, &chat, false))
+    menu_button("conversation-menu", Icon::Ellipsis, move |menu, _, cx| conversation_items(menu, &chat, cx))
         .tooltip("More")
         .into_any_element()
+}
+
+fn assistant_available(cx: &App) -> bool {
+    bridge::config(cx).is_some_and(|c| c.canaryllm.as_ref().is_some_and(|l| !l.api_key.trim().is_empty()))
+}
+
+pub fn conversation_items(mut menu: ContextMenu, chat: &Chat, cx: &App) -> ContextMenu {
+    if ui::look(cx) == ui::Look::Adwaita && assistant_available(cx) {
+        menu = menu.item("Catch Me Up", CatchUp).separator();
+    }
+    crate::sidebar::chat_menu(menu, chat, false)
 }
 
 /// Messages' conversation over the transcript: a 40 pt avatar 6 pt from the window's top, the
@@ -276,10 +287,8 @@ pub fn toolbar_items(shown: bool, cx: &mut App) -> Vec<AnyElement> {
         (state.selected_chat.as_deref().and_then(|g| state.chat(g)).cloned(), state.capabilities)
     };
     let Some(chat) = chat else { return Vec::new() };
-    let assistant =
-        bridge::config(cx).is_some_and(|c| c.canaryllm.as_ref().is_some_and(|l| !l.api_key.trim().is_empty()));
     let mut items = Vec::new();
-    if assistant {
+    if ui::look(cx) != ui::Look::Adwaita && assistant_available(cx) {
         items.push(
             button("catch-up", "Catch Me Up")
                 .tooltip("Summarize what you missed")

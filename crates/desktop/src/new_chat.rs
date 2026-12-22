@@ -150,8 +150,14 @@ impl NewChat {
 
 impl Render for NewChat {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.focus && crate::ui::focus_id(window, cx, "new-chat-to") {
-            self.focus = false;
+        let adwaita = crate::ui::look(cx) == crate::ui::Look::Adwaita;
+        if self.focus {
+            if adwaita {
+                window.focus("new-chat-to");
+                self.focus = false;
+            } else if crate::ui::focus_id(window, cx, "new-chat-to") {
+                self.focus = false;
+            }
         }
         let theme = cx.theme().clone();
         let suggestions = self.suggestions(cx);
@@ -181,6 +187,9 @@ impl Render for NewChat {
             let pick = s.clone();
             h_flex()
                 .id(format!("suggestion-{}", s.address))
+                .when(adwaita, |row| {
+                    row.mx_2().rounded(theme.radius.md).hover(|style| style.bg(theme.hover(theme.surface.base)))
+                })
                 .gap_2()
                 .px_4()
                 .py_2()
@@ -199,19 +208,23 @@ impl Render for NewChat {
         v_flex()
             .id("new-chat-view")
             .size_full()
-            .child(
-                h_flex()
-                    .h(px(52.))
-                    .px_4()
-                    .gap_2()
-                    .child(label("New Message").text_style(TextStyle::Headline).flex_1())
-                    .child(button("new-chat-cancel", "Cancel").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        if let Some(root) = this.root.upgrade() {
-                            root.update(cx, |root, cx| root.close_new_chat(cx));
-                        }
-                    }))),
-            )
-            .child(separator())
+            .when(!adwaita, |view| {
+                view.child(
+                    h_flex()
+                        .h(px(52.))
+                        .px_4()
+                        .gap_2()
+                        .child(label("New Message").text_style(TextStyle::Headline).flex_1())
+                        .child(button("new-chat-cancel", "Cancel").on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
+                                if let Some(root) = this.root.upgrade() {
+                                    root.update(cx, |root, cx| root.close_new_chat(cx));
+                                }
+                            },
+                        ))),
+                )
+                .child(separator())
+            })
             .child(
                 h_flex()
                     .px_4()
@@ -267,7 +280,7 @@ impl Render for NewChat {
                                 .child(text(format!("Message {}", format_address(&address)))),
                         )
                     })
-                    .when(self.recipients.is_empty() && self.query.is_empty(), |col| {
+                    .when(!adwaita && self.recipients.is_empty() && self.query.is_empty(), |col| {
                         col.child(
                             v_flex()
                                 .items_center()

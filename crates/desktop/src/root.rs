@@ -28,6 +28,7 @@ const COMPACT_WIDTH: f32 = 600.;
 const FLUENT_SEARCH: f32 = 320.;
 /// The narrowest the transcript gets beside the open details before the sidebar steps aside.
 const TRANSCRIPT_MIN_WIDTH: f32 = 420.;
+pub(crate) const INSPECTOR_MIN_WIDTH: f32 = INFO_WIDTH + TRANSCRIPT_MIN_WIDTH;
 
 enum StoreStatus {
     Loading,
@@ -93,6 +94,7 @@ pub struct Root {
     store: StoreStatus,
     config: Config,
     info_open: bool,
+    focus_search: bool,
     new_chat: Option<Entity<new_chat::NewChat>>,
     switcher: switcher::Switcher,
     toast: Option<(String, SharedString)>,
@@ -129,6 +131,7 @@ impl Root {
             store: StoreStatus::Loading,
             config: Config::default(),
             info_open: false,
+            focus_search: false,
             new_chat: None,
             switcher: switcher::Switcher::default(),
             toast: None,
@@ -240,7 +243,10 @@ impl Root {
     }
 
     pub fn start_new_chat(&mut self, cx: &mut Context<Self>) {
-        self.info_open = false;
+        if crate::ui::look(cx) == Look::Adwaita && (self.new_chat.is_some() || self.store().is_none()) {
+            return;
+        }
+        self.set_info(false, cx);
         let root = cx.weak_entity();
         self.new_chat = Some(cx.new(|cx| new_chat::NewChat::new(root, cx)));
         cx.notify();
@@ -254,7 +260,9 @@ impl Root {
     /// Back from the conversation (or the new message) to the list, in a window too narrow for
     /// both.
     pub fn go_back(&mut self, cx: &mut Context<Self>) {
-        if self.new_chat.is_some() {
+        if self.info_open && crate::ui::look(cx) == Look::Adwaita {
+            self.set_info(false, cx);
+        } else if self.new_chat.is_some() {
             self.close_new_chat(cx);
         } else if let Some(store) = self.store().cloned() {
             crate::rt::detach(async move { store.select_chat(None).await });
@@ -538,9 +546,58 @@ impl Root {
             cx.notify();
         }))
         .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-            this.sidebar.update(cx, |sidebar, cx| sidebar.focus_search(window, cx));
+            if crate::ui::look(cx) != Look::Adwaita {
+                this.sidebar.update(cx, |sidebar, cx| sidebar.focus_search(window, cx));
+                return;
+            }
+            if window.viewport_size().width < COMPACT_WIDTH {
+                if this.new_chat.is_some() {
+                    return;
+                }
+                this.set_info(false, cx);
+                if this.selected().is_some() {
+                    this.go_back(cx);
+                }
+            } else if window.viewport_size().width < INSPECTOR_MIN_WIDTH + SIDEBAR_WIDTH_COMPACT {
+                this.set_info(false, cx);
+            }
+            this.focus_search = true;
+            cx.notify();
         }))
-        .on_action(cx.listener(|this, _: &ToggleInfo, _, cx| this.set_info(!this.info_open, cx)))
+        .on_action(cx.listener(|this, _: &NavigateBack, window, cx| {
+            if this.info_open || this.new_chat.is_some() || window.viewport_size().width < COMPACT_WIDTH {
+                this.go_back(cx);
+            } else {
+                cx.propagate();
+            }
+        }))
+        .on_action(cx.listener(|this, _: &OpenMenu, window, _| {
+            let id = window.id();
+            let chat = this.selected_chat();
+            // The window tree is borrowed during action dispatch.
+            nd::system::spawn(async {}, move |(), cx| {
+                let menu = ContextMenu::default();
+                let (node, frame, items) = if let Some((node, frame)) = cx.node_with_id(id, "primary-menu") {
+                    (node, frame, primary_items(menu))
+                } else if let Some((node, frame)) = cx.node_with_id(id, "conversation-menu")
+                    && let Some(chat) = chat
+                {
+                    (node, frame, header::conversation_items(menu, &chat, cx))
+                } else {
+                    return;
+                };
+                let below = frame.map_or(0., |f| f.size.height);
+                nd::components::services::show_context_menu(cx, id, node, 0., below, items);
+            });
+        }))
+        .on_action(cx.listener(|this, _: &CatchUp, _, cx| {
+            this.header.update(cx, |header, cx| header.catch_me_up(cx));
+        }))
+        .on_action(cx.listener(|this, _: &ToggleInfo, _, cx| {
+            if this.new_chat.is_none() && this.selected().is_some() {
+                this.set_info(!this.info_open, cx);
+            }
+        }))
         .on_action(cx.listener(|_, _: &OpenSettings, _, cx| connect::open_settings_window(cx)))
         .on_action(cx.listener(|this, _: &MarkUnread, _, _| {
             if let (Some(store), Some(guid)) = (this.store().cloned(), this.selected()) {
@@ -645,7 +702,29 @@ pub fn build_store(config: &Config, runtime: tokio::runtime::Handle) -> Messages
     MessagesStore::new(transport, options, runtime)
 }
 
-fn empty_state(status: ConnectionStatus, reason: Option<String>) -> AnyElement {
+fn empty_state(status: ConnectionStatus, reason: Option<String>, look: Look) -> AnyElement {
+    if look == Look::Adwaita {
+        if status == ConnectionStatus::Connecting {
+            return v_flex()
+                .id("empty-state")
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .child(spinner().label("Connecting"))
+                .child(label("Connecting to Your Mac…").secondary())
+                .into_any_element();
+        }
+        if status == ConnectionStatus::Online {
+            return status_page("No Conversation Selected")
+                .id("empty-state")
+                .icon(Icon::Mail)
+                .child(button("empty-new", "New Message").primary().on_click(|_, window, cx| {
+                    crate::ui::dispatch(window, cx, NewChat);
+                }))
+                .into_any_element();
+        }
+    }
     let (title, body) = match status {
         ConnectionStatus::Online => {
             ("No Conversation Selected", "Pick one on the left, or start a new one.".to_owned())
@@ -706,12 +785,24 @@ impl Render for Root {
         // navigation split view collapses and WinUI's list/details pattern stacks: the list
         // fills the window, an open conversation covers it with a back button to return.
         let compact = look != Look::Mac && width > 0. && width < COMPACT_WIDTH;
+        let adwaita = look == Look::Adwaita;
+        let info = self.info_open && shown;
+        let pairing =
+            adwaita && (unconfigured || offline_empty || (!has_chats && status == ConnectionStatus::Connecting));
+        let details_page = adwaita && info && width > 0. && width < INSPECTOR_MIN_WIDTH;
+        let fold_for_info =
+            look != Look::Mac && info && width > 0. && width < INSPECTOR_MIN_WIDTH + SIDEBAR_WIDTH_COMPACT;
         let paged = compact && (selected.is_some() || self.new_chat.is_some());
-        let back = paged.then(|| {
+        let list_page = adwaita && compact && !paged && !pairing;
+        if self.focus_search && !paged && !fold_for_info && !pairing {
+            window.focus("sidebar-search");
+            self.focus_search = false;
+        }
+        let back = || {
             icon_button("back", if look == Look::Fluent { Icon::ArrowLeft } else { Icon::ChevronLeft })
                 .tooltip("Back")
                 .on_click(|_, _, cx| with_root(cx, |root, cx| root.go_back(cx)))
-        });
+        };
         // The transcript runs up under the toolbar while nothing sits above it in the content;
         // the conversation then stands over it, avatar over name, as in Messages. WinUI heads
         // the conversation inside the content and GNOME in its header bar, so only macOS does
@@ -721,6 +812,12 @@ impl Render for Root {
         let stacked = if under { header::identity(true, true, cx) } else { None };
         let content = if unconfigured || offline_empty {
             self.connect.clone().into_any_element()
+        } else if pairing {
+            empty_state(status, reason, look)
+        } else if details_page {
+            self.details.clone().into_any_element()
+        } else if list_page {
+            self.sidebar.clone().into_any_element()
         } else if let Some(new_chat) = self.new_chat.clone() {
             new_chat.into_any_element()
         } else if selected.is_some() {
@@ -743,11 +840,10 @@ impl Render for Root {
             // The list fills the window; nothing stands beside it.
             div().into_any_element()
         } else {
-            empty_state(status, reason)
+            empty_state(status, reason, look)
         };
 
         let toasts = self.toast.as_ref().map(|(_, text)| toast("error", text.clone()).timeout(TOAST_FOR));
-        let info = self.info_open && selected.is_some() && self.new_chat.is_none();
         let switcher = self.switcher.element(self.store(), cx);
         let bar = match look {
             Look::Mac => {
@@ -774,8 +870,8 @@ impl Render for Root {
             // name, the search box in the middle.
             Look::Fluent => {
                 let mut bar = toolbar().hide_title();
-                if let Some(back) = back {
-                    bar = bar.item(back);
+                if paged {
+                    bar = bar.item(back());
                 }
                 bar.item(
                     h_flex()
@@ -788,23 +884,37 @@ impl Render for Root {
                 )
                 .item(sidebar::Sidebar::search_field(&self.sidebar, cx).w(px(FLUENT_SEARCH)))
             }
-            // libadwaita's split header bars: compose, search and the primary menu over the
-            // conversation list; the conversation as the content's title, its actions at the
-            // end. Collapsed, the open page's header leads with the back button instead.
+            Look::Adwaita if pairing => toolbar().title("Messages"),
+            Look::Adwaita if details_page => toolbar().title("Conversation Details").navigation(back()),
             Look::Adwaita => {
                 let mut bar = toolbar().hide_title();
-                bar = match back {
-                    Some(back) => bar.item(back),
-                    None => bar
-                        .leading(
-                            icon_button("new-chat", Icon::SquarePen)
-                                .tooltip("New Message")
-                                .on_click(|_, window, cx| crate::ui::dispatch(window, cx, NewChat)),
-                        )
-                        .flexible_space()
-                        .leading(sidebar::Sidebar::search_field(&self.sidebar, cx))
-                        .leading(primary_menu()),
-                };
+                if paged || fold_for_info {
+                    bar = bar.navigation(back());
+                } else {
+                    let compose = icon_button("new-chat", Icon::SquarePen)
+                        .tooltip("New Message (Ctrl+N)")
+                        .on_click(|_, window, cx| crate::ui::dispatch(window, cx, NewChat));
+                    let search = sidebar::Sidebar::search_field(&self.sidebar, cx).w_full();
+                    let title = label("Messages").font_weight(FontWeight::BOLD);
+                    bar = if list_page {
+                        bar.item(compose).centered_item(title).item(search).item(primary_menu())
+                    } else {
+                        bar.leading(compose)
+                            .flexible_space()
+                            .leading(title)
+                            .flexible_space()
+                            .leading(search)
+                            .leading(primary_menu())
+                    };
+                }
+                if self.new_chat.is_some() {
+                    bar = bar.centered_item(label("New Message").font_weight(FontWeight::BOLD));
+                    if !compact {
+                        bar = bar.item(button("new-chat-cancel", "Cancel").on_click(|_, _, cx| {
+                            with_root(cx, |root, cx| root.close_new_chat(cx));
+                        }));
+                    }
+                }
                 if let Some(identity) = header::identity(shown, false, cx) {
                     bar = bar.centered_item(identity);
                 }
@@ -826,64 +936,61 @@ impl Render for Root {
         let root = root
             .key_context(CONTEXT)
             .toolbar(bar)
-            .sidebar(
-                sidebar()
-                    // With the details open in a narrow window the sidebar folds away, as
-                    // Messages and WinUI's navigation view give the conversation the room;
-                    // AppKit's split view does that itself.
-                    .collapsed(
-                        paged
-                            || (look != Look::Mac
-                                && info
-                                && width > 0.
-                                && width - SIDEBAR_WIDTH_COMPACT - INFO_WIDTH < TRANSCRIPT_MIN_WIDTH),
-                    )
-                    .width(px(if compact {
-                        width
-                    } else if wide {
-                        SIDEBAR_WIDTH
-                    } else {
-                        SIDEBAR_WIDTH_COMPACT
-                    }))
-                    .min_w(px(SIDEBAR_WIDTH_COMPACT))
-                    // The list scrolls under the toolbar and the search field (52 pt of toolbar,
-                    // then the band down to sidebar::SIDEBAR_BAND).
-                    .when(look == Look::Mac, |pane| {
-                        pane.under_toolbar().toolbar_extension(sidebar::SIDEBAR_BAND - 52.)
-                    })
-                    .child(self.sidebar.clone()),
-            )
+            .when(!list_page && !pairing, |root| {
+                root.sidebar(
+                    sidebar()
+                        .collapsed(paged || fold_for_info)
+                        .width(px(if compact {
+                            width
+                        } else if wide && !(adwaita && info && width < SIDEBAR_WIDTH + INSPECTOR_MIN_WIDTH) {
+                            SIDEBAR_WIDTH
+                        } else {
+                            SIDEBAR_WIDTH_COMPACT
+                        }))
+                        .min_w(px(SIDEBAR_WIDTH_COMPACT))
+                        // The list scrolls under the toolbar and the search field (52 pt of toolbar,
+                        // then the band down to sidebar::SIDEBAR_BAND).
+                        .when(look == Look::Mac, |pane| {
+                            pane.under_toolbar().toolbar_extension(sidebar::SIDEBAR_BAND - 52.)
+                        })
+                        .child(self.sidebar.clone()),
+                )
+            })
             .content(content)
-            .inspector(
-                inspector()
-                    .width(px(INFO_WIDTH))
-                    .collapsed(!info)
-                    .on_collapse_change(cx.listener(|this, e: &PaneCollapsed, _, cx| this.set_info(!e.collapsed, cx)))
-                    .child(self.details.clone()),
-            )
-            .on_action(nd::hud::frame_hud_toggle(&self.hud))
-            .overlay(
-                div().size_full().child(switcher).child(self.hud.clone()).child(
-                    toast_overlay("toasts")
-                        .toasts(toasts)
-                        .on_dismiss(cx.listener(|this, _: &ToastDismissed, _, cx| this.clear_toast(cx))),
-                ),
-            );
-        let _ = demo;
+            .when(!details_page, |root| {
+                root.inspector(
+                    inspector()
+                        .width(px(INFO_WIDTH))
+                        .collapsed(!info)
+                        .on_collapse_change(
+                            cx.listener(|this, e: &PaneCollapsed, _, cx| this.set_info(!e.collapsed, cx)),
+                        )
+                        .child(self.details.clone()),
+                )
+            })
+            .on_action(nd::hud::frame_hud_toggle(&self.hud));
+        let overlay = div().size_full().child(switcher).child(self.hud.clone()).child(
+            toast_overlay("toasts")
+                .toasts(toasts)
+                .on_dismiss(cx.listener(|this, _: &ToastDismissed, _, cx| this.clear_toast(cx))),
+        );
+        let root = if adwaita { adwaita_window(root, overlay) } else { root.overlay(overlay) };
         self.actions(root, cx)
     }
 }
 
 /// libadwaita's primary menu at the end of the sidebar's header bar.
 fn primary_menu() -> AnyElement {
-    menu_button("primary-menu", Icon::Menu, |menu, _, _| {
-        menu.item("New Message", NewChat)
-            .separator()
-            .item("Preferences", OpenSettings)
-            .item("Report an Issue\u{2026}", ReportIssue)
-    })
-    .tooltip("Main Menu")
-    .into_any_element()
+    menu_button("primary-menu", Icon::Menu, |menu, _, _| primary_items(menu))
+        .tooltip("Main Menu (F10)")
+        .into_any_element()
+}
+
+fn primary_items(menu: ContextMenu) -> ContextMenu {
+    menu.item("Go to Conversation…", OpenSwitcher)
+        .separator()
+        .item("Preferences", OpenSettings)
+        .item("Report an Issue…", ReportIssue)
 }
 
 /// The app's icon, as WinUI's title bar shows it beside the name.
@@ -892,20 +999,13 @@ fn app_icon() -> ImageSource {
     ImageSource::bytes("app-icon", ICON.to_vec())
 }
 
-/// Switching conversations brings the transcript in the way the platform brings in a page:
-/// WinUI's page entrance (a short rise on "fast out, slow in" over 167 ms), the look's own
-/// ease-out elsewhere. Keyed by the conversation, so each switch enters afresh. AppKit's split
-/// view swaps content without motion, as Messages does.
+/// WinUI brings in each new page with a short rise.
 fn page_transition(page: Div, chat: &str, cx: &App) -> AnyElement {
-    if crate::ui::look(cx) == Look::Mac {
+    if crate::ui::look(cx) != Look::Fluent {
         return page.into_any_element();
     }
     let theme = cx.theme();
-    let curve = if theme.preset == nd::theme::Preset::Fluent {
-        nd::prelude::Curve::Bezier(0., 0., 0., 1.)
-    } else {
-        nd::prelude::Curve::EaseOut
-    };
+    let curve = nd::prelude::Curve::Bezier(0., 0., 0., 1.);
     page.id(format!("page-{chat}"))
         .animate(nd::prelude::Animation::timed(theme.motion.normal, curve))
         .enter_from(|pose| nd::prelude::Pose { opacity: Some(0.), offset: Some((0., 12.)), ..pose })

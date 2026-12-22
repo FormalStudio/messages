@@ -16,6 +16,7 @@ pub struct Connect {
     /// The password shows as plain text (the eye in the field).
     revealed: bool,
     loaded: bool,
+    in_settings: bool,
 }
 
 /// `^https?://\S+$` and a password.
@@ -29,7 +30,13 @@ impl Connect {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let weak = cx.weak_entity();
         crate::bridge::Bridge::watch(cx, crate::bridge::Topic::Connection, &weak);
-        Self { url: SharedString::default(), password: SharedString::default(), revealed: false, loaded: false }
+        Self {
+            url: SharedString::default(),
+            password: SharedString::default(),
+            revealed: false,
+            loaded: false,
+            in_settings: false,
+        }
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
@@ -122,19 +129,34 @@ impl Render for Connect {
         };
         let connecting = status == ConnectionStatus::Connecting && bridge::store(cx).is_some();
         let ready = valid(&self.url, &self.password) && !connecting;
-        v_flex().id("connect").size_full().items_center().justify_center().child(
+        let adwaita = crate::ui::look(cx) == crate::ui::Look::Adwaita;
+        let embedded = adwaita && self.in_settings;
+        let mut panel = v_flex().id("connect").w_full().items_center();
+        if !embedded {
+            panel = panel.h_full().justify_center();
+        }
+        let description = if adwaita {
+            "Enter the server address and password from BlueBubbles on your Mac."
+        } else {
+            "Messages talks to BlueBubbles, a free server that runs on your Mac and reads iMessage there."
+        };
+        panel.child(
             v_flex()
-                .w(px(420.))
-                .gap_4()
-                .p_6()
-                .child(label("Connect to Your Mac").text_style(TextStyle::Title2))
-                .child(
-                    label(
-                        "Messages talks to BlueBubbles, a free server that runs on your Mac and reads iMessage there.",
-                    )
-                    .secondary()
-                    .wraps(),
-                )
+                .map(|form| {
+                    if embedded {
+                        form.w_full().gap_3()
+                    } else if adwaita {
+                        form.w_full().max_w(px(420.)).gap_3().p_6()
+                    } else {
+                        form.w(px(420.)).gap_4().p_6()
+                    }
+                })
+                .child(label(if embedded { "Connection" } else { "Connect to Your Mac" }).text_style(if embedded {
+                    TextStyle::Headline
+                } else {
+                    TextStyle::Title2
+                }))
+                .child(label(description).secondary().wraps())
                 .child(
                     text_field("server-url")
                         .text(self.url.clone())
@@ -166,7 +188,8 @@ impl Render for Connect {
                         .on_submit(cx.listener(|this, _: &TextSubmitted, _, cx| this.submit(cx))),
                 )
                 .when_some(error.filter(|_| status == ConnectionStatus::Offline), |col, error| {
-                    col.child(label(error).tone(LabelTone::Danger).wraps().id("connect-error"))
+                    let message = if adwaita { crate::root::toast_text(&error) } else { error.into() };
+                    col.child(label(message).tone(LabelTone::Danger).wraps().id("connect-error"))
                 })
                 .child(
                     h_flex()
@@ -177,7 +200,7 @@ impl Render for Connect {
                                 .disabled(!ready)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.submit(cx))),
                         )
-                        .when(first_run, |row| {
+                        .when(first_run && !embedded, |row| {
                             row.child(
                                 button("connect-demo", "Use Demo Data")
                                     .on_click(|_, _, cx| connect(String::new(), String::new(), true, cx)),
@@ -196,21 +219,28 @@ pub struct SettingsWindow {
 }
 
 impl Render for SettingsWindow {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let adwaita = crate::ui::look(cx) == crate::ui::Look::Adwaita;
+        let body = v_flex()
             .id("settings")
             .size_full()
             .overflow_y_scroll()
             .gap_4()
             .p_4()
             .child(self.connect.clone())
-            .child(settings_form::<MessagesSettings>())
+            .child(settings_form::<MessagesSettings>());
+        if adwaita {
+            let frame = scaffold().toolbar(toolbar().title("Preferences")).content(body);
+            crate::actions::adwaita_window(frame, div().size_full()).into_any_element()
+        } else {
+            body.into_any_element()
+        }
     }
 }
 
 pub fn open_settings_window(cx: &mut App) {
     open_settings(cx, |_, cx| {
-        let connect = cx.new(|cx| Connect::new(cx));
+        let connect = cx.new(|cx| Connect { in_settings: true, ..Connect::new(cx) });
         cx.new(|_| SettingsWindow { connect })
     });
 }
