@@ -17,6 +17,23 @@ pub struct Request {
     pub connection: usize,
 }
 
+/// What the app reads, `*` for one segment. The server takes its queries as POSTs, and some
+/// of its GETs do something, so nothing else counts as a read.
+const READS: [(&str, &str); 12] = [
+    ("GET", "server/info"),
+    ("GET", "server/statistics/totals"),
+    ("GET", "contact"),
+    ("GET", "chat/*"),
+    ("GET", "chat/*/message"),
+    ("GET", "chat/*/icon"),
+    ("GET", "message/schedule"),
+    ("GET", "attachment/*/download"),
+    ("GET", "handle/*/focus"),
+    ("POST", "chat/query"),
+    ("POST", "message/query"),
+    ("POST", "handle/query"),
+];
+
 impl Request {
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str())
@@ -26,9 +43,12 @@ impl Request {
         self.target.split('?').next().unwrap_or("")
     }
 
-    /// The server takes its queries as POSTs.
     pub fn reads(&self) -> bool {
-        self.method == "GET" || (self.method == "POST" && self.path().ends_with("/query"))
+        let Some(path) = self.path().strip_prefix("/api/v1/") else { return false };
+        let matches = |route: &str| {
+            route.split('/').count() == path.split('/').count() && route.split('/').zip(path.split('/')).all(|(route, sent)| route == "*" || route == sent)
+        };
+        self.header("upgrade").is_none() && READS.iter().any(|(method, route)| *method == self.method && matches(route))
     }
 
     pub fn json(&self) -> serde_json::Value {
@@ -159,7 +179,7 @@ async fn read_request(socket: &mut TcpStream, connection: usize) -> Option<Reque
 }
 
 /// Stands in front of the real server at `upstream`, plain http, and lets through only what
-/// reads. The rest is refused here, and `requests` has all of it.
+/// reads. The rest is refused here, a WebSocket too, and `requests` has all of it.
 pub async fn read_only(upstream: &str) -> Server {
     let host = upstream.strip_prefix("http://").expect("a server without TLS").trim_end_matches('/').to_owned();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -178,19 +198,18 @@ pub async fn read_only(upstream: &str) -> Server {
                     return;
                 }
                 let Ok(mut server) = TcpStream::connect(&host).await else { return };
-                let upgrade = request.header("upgrade").is_some();
                 let mut head = format!("{} {} HTTP/1.1\r\n", request.method, request.target);
                 for (key, value) in &request.headers {
                     match key.to_ascii_lowercase().as_str() {
                         "host" => head += &format!("Host: {host}\r\n"),
                         // One request per connection, so that none goes by unseen.
-                        "connection" if !upgrade => {}
+                        "connection" => {}
                         _ => head += &format!("{key}: {value}\r\n"),
                     }
                 }
-                head += if upgrade { "\r\n" } else { "Connection: close\r\n\r\n" };
+                head += "Connection: close\r\n\r\n";
                 if server.write_all(head.as_bytes()).await.is_ok() && server.write_all(&request.body).await.is_ok() {
-                    let _ = tokio::io::copy_bidirectional(&mut socket, &mut server).await;
+                    let _ = tokio::io::copy(&mut server, &mut socket).await;
                 }
             });
         }
@@ -203,4 +222,39 @@ pub fn temp_dir(label: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("messages-{label}-{}", fastrand::u64(..)));
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+#[tokio::test]
+async fn the_relay_lets_the_reads_through_and_nothing_else() {
+    let server = serve(|_| Response::json(200, serde_json::json!({}))).await;
+    let relay = read_only(&server.url).await;
+    let http = reqwest::Client::new();
+    let ask = async |method: &str, path: &str, upgrade: bool| {
+        let request = http.request(method.parse().unwrap(), format!("{}/{path}", relay.url));
+        let request = if upgrade { request.header("Connection", "Upgrade").header("Upgrade", "websocket") } else { request };
+        request.send().await.unwrap().status().as_u16()
+    };
+    for (method, route) in READS {
+        assert_eq!(ask(method, &format!("api/v1/{}?password=p", route.replace('*', "any%3B-%3Ba")), false).await, 200, "{method} {route}");
+    }
+    let through = server.requests.lock().len();
+    assert_eq!(through, READS.len());
+    let changes = [
+        ("GET", "api/v1/mac/imessage/restart"),
+        ("GET", "api/v1/server/restart/soft"),
+        ("GET", "api/v1/chat/a/message/more"),
+        ("GET", "socket.io/?EIO=4&transport=polling"),
+        ("POST", "api/v1/message/text"),
+        ("POST", "api/v1/chat/new"),
+        ("POST", "api/v1/chat/a/query"),
+        ("POST", "api/v1/server/info"),
+        ("PUT", "api/v1/chat/a"),
+        ("DELETE", "api/v1/chat/a"),
+    ];
+    for (method, path) in changes {
+        assert_eq!(ask(method, path, false).await, 403, "{method} {path}");
+    }
+    assert_eq!(ask("GET", "socket.io/?EIO=4&transport=websocket", true).await, 403);
+    assert_eq!(ask("GET", "api/v1/server/info", true).await, 403);
+    assert_eq!(server.requests.lock().len(), through);
 }

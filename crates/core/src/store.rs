@@ -1118,9 +1118,13 @@ impl MessagesStore {
         let from_cache = self.restore().await;
         self.spawn_event_loop();
         let passes = self.inner.private.lock().reconcile_passes;
-        if self.connect_until_up().await.is_none() {
-            return;
+        if self.connect_until_up().await.is_some() {
+            self.catch_up(from_cache, passes).await;
         }
+    }
+
+    /// The rest of the launch, once there is a server: `passes` had begun before.
+    async fn catch_up(&self, from_cache: bool, passes: u64) {
         if from_cache && !self.inner.state.read().chats.is_empty() {
             // Painted from disk already; bring the list and the open thread up to date.
             // The transition to online usually started a pass already; a second would re-read the open thread for nothing.
@@ -9131,6 +9135,15 @@ mod tests {
             (seen, missing)
         }
 
+        /// `start` without the socket, which the relay refuses.
+        async fn launch(store: &MessagesStore) {
+            let from_cache = store.restore().await;
+            store.spawn_event_loop();
+            store.know_server(store.transport().server_info().await.unwrap());
+            store.handle(TransportEvent::Connection { status: ConnectionStatus::Online, error: None });
+            store.catch_up(from_cache, 0).await;
+        }
+
         fn guids_in(cached: &CachedState) -> HashSet<String> {
             let last = cached.chats.iter().filter_map(|chat| chat.last_message.as_ref());
             cached.messages.values().flatten().map(|row| &**row).chain(last).map(|row| row.guid.clone()).collect()
@@ -9182,7 +9195,7 @@ mod tests {
         let mut events = store.events();
         let launched_at = now_ms();
         let began = std::time::Instant::now();
-        store.start().await;
+        launch(&store).await;
         store.reconcile().await;
         store.sync_events().await;
         println!("started in {:?}: {} chats, {} contacts, {} threads paged", began.elapsed(), store.state().chats.len(), store.state().contacts.len(), store.state().reach.len());
@@ -9235,7 +9248,7 @@ mod tests {
         let store = MessagesStore::new(transport.clone(), options, tokio::runtime::Handle::current());
         let mut events = store.events();
         let relaunched_at = now_ms();
-        store.start().await;
+        launch(&store).await;
         store.reconcile().await;
         store.sync_events().await;
         let (announced, old, again) = news(&mut events, relaunched_at - NEWS_MS, &known);
@@ -9251,7 +9264,7 @@ mod tests {
             let kind = if request.reads() { request.method.clone() } else { format!("{} {} REFUSED", request.method, request.path()) };
             *asked.entry(kind).or_default() += 1;
         }
-        println!("requests: {asked:?}, every POST a query");
+        println!("requests: {asked:?}");
         assert!(server.requests.lock().iter().all(|request| request.reads()));
     }
 }
