@@ -3,7 +3,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -40,6 +40,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const ICON_TIMEOUT: Duration = Duration::from_secs(3);
 const ICON_SLOTS: usize = 6;
+const ICONS_DOUBTED: &str = "chat-icons-doubted";
 /// Every contact photo is a full RGBA bitmap while it is cut square.
 const CONTACT_AVATARS: usize = 4;
 const THUMBNAIL_SIDE: u32 = 256;
@@ -74,6 +75,13 @@ pub(crate) fn server_base(url: &str) -> Result<Url, String> {
 }
 
 /// reqwest puts the URL, password included, in its message; the cause chain says what went wrong.
+fn avatars_beside(attachments: &Path) -> PathBuf {
+    match attachments.parent() {
+        Some(parent) => parent.join("avatars"),
+        None => attachments.join("..").join("avatars"),
+    }
+}
+
 fn network(err: reqwest::Error) -> TransportError {
     let err = err.without_url();
     let mut message = err.to_string();
@@ -240,8 +248,10 @@ struct Inner {
     people: RwLock<HashMap<i64, RawHandle>>,
     /// Group photos looked up this session, None for a group without one, so no chat is asked again every pass.
     icons: Mutex<HashMap<String, Option<String>>>,
-    /// False once rows were skipped, since one of them can have said that a group's photo changed.
-    icons_on_disk_current: AtomicBool,
+    /// When rows were last skipped: one of them can have said that a group's photo
+    /// changed, so a photo saved before this is asked for again. It is the date of
+    /// a file beside them, for a relaunch to know as well.
+    icons_doubted: Mutex<Option<SystemTime>>,
     icon_slots: Semaphore,
     avatars_ready: tokio::sync::OnceCell<()>,
     ffmpeg: tokio::sync::OnceCell<bool>,
@@ -256,6 +266,7 @@ pub struct BlueBubblesTransport {
 
 impl BlueBubblesTransport {
     pub fn new(options: BlueBubblesOptions, http: reqwest::Client) -> Self {
+        let doubted = std::fs::metadata(avatars_beside(&options.attachments_dir).join(ICONS_DOUBTED)).and_then(|file| file.modified()).ok();
         let base = server_base(&options.url).unwrap_or_else(|_| Url::parse("http://invalid.invalid").expect("static URL"));
         BlueBubblesTransport {
             inner: Arc::new(Inner {
@@ -273,7 +284,7 @@ impl BlueBubblesTransport {
                 chat_services: RwLock::new(HashMap::new()),
                 people: RwLock::new(HashMap::new()),
                 icons: Mutex::new(HashMap::new()),
-                icons_on_disk_current: AtomicBool::new(true),
+                icons_doubted: Mutex::new(doubted),
                 icon_slots: Semaphore::new(ICON_SLOTS),
                 avatars_ready: tokio::sync::OnceCell::new(),
                 ffmpeg: tokio::sync::OnceCell::new(),
@@ -498,10 +509,7 @@ impl Inner {
     }
 
     fn avatars_dir(&self) -> PathBuf {
-        match self.attachments_dir.parent() {
-            Some(parent) => parent.join("avatars"),
-            None => self.attachments_dir.join("..").join("avatars"),
-        }
+        avatars_beside(&self.attachments_dir)
     }
 
     async fn ensure_avatars_dir(&self) -> std::io::Result<()> {
@@ -622,6 +630,26 @@ impl Inner {
         files
     }
 
+    async fn doubt_icons(&self) {
+        let marker = self.avatars_dir().join(ICONS_DOUBTED);
+        let written = async {
+            self.ensure_avatars_dir().await?;
+            tokio::fs::write(&marker, b"").await?;
+            tokio::fs::metadata(&marker).await?.modified()
+        }
+        .await;
+        if let Err(error) = &written {
+            tracing::warn!("group photos: {error}");
+        }
+        *self.icons_doubted.lock() = Some(written.unwrap_or_else(|_| SystemTime::now()));
+        self.icons.lock().clear();
+    }
+
+    async fn icon_is_current(&self, file: &str) -> bool {
+        let Some(doubted) = *self.icons_doubted.lock() else { return true };
+        tokio::fs::metadata(file).await.and_then(|file| file.modified()).is_ok_and(|saved| saved > doubted)
+    }
+
     /// The group has another photo now, or none.
     async fn forget_chat_icon(&self, chat_guid: &str) {
         for file in self.icon_files(chat_guid).await {
@@ -638,10 +666,13 @@ impl Inner {
         }
         let files = self.icon_files(chat_guid).await;
         let saved = files.iter().find(|file| file.extension().is_some_and(|extension| extension == "png")).or(files.first()).map(|file| path_string(file));
-        if saved.is_some() && self.icons_on_disk_current.load(Ordering::Acquire) {
-            self.icons.lock().insert(chat_guid.to_owned(), saved.clone());
-            return saved;
+        if let Some(saved) = &saved
+            && self.icon_is_current(saved).await
+        {
+            self.icons.lock().insert(chat_guid.to_owned(), Some(saved.clone()));
+            return Some(saved.clone());
         }
+        let doubted = *self.icons_doubted.lock();
         let _slot = self.icon_slots.acquire().await.ok()?;
         if let Some(known) = known() {
             return known;
@@ -658,6 +689,10 @@ impl Inner {
         .flatten();
         // Without an answer the photo from last time stands, and the next pass asks again.
         let Some((status, bytes)) = fetched else { return saved };
+        // An answer from before the doubt says nothing about it.
+        if *self.icons_doubted.lock() != doubted {
+            return saved;
+        }
         if status == reqwest::StatusCode::NOT_FOUND {
             self.forget_chat_icon(chat_guid).await;
             self.icons.lock().insert(chat_guid.to_owned(), None);
@@ -1073,8 +1108,7 @@ impl Transport for BlueBubblesTransport {
     /// Whoever asks skips the rows up to it, or has another table in front of them,
     /// so the group photos and the handle rows are asked for again.
     async fn latest_row(&self) -> TransportResult<RowCursor> {
-        self.inner.icons_on_disk_current.store(false, Ordering::Release);
-        self.inner.icons.lock().clear();
+        self.inner.doubt_icons().await;
         self.inner.people.write().clear();
         let totals: Value = self.inner.data(reqwest::Method::GET, "/server/statistics/totals", &[], Body::None).await?;
         let mut cursor = RowCursor { row: totals.get("messages").and_then(Value::as_i64).unwrap_or(0), guid: None };
@@ -1535,6 +1569,36 @@ mod tests {
         photo.lock().0 = 404;
         inner.forget_chat_icon("group").await;
         assert_eq!(inner.fetch_chat_icon("group").await, None);
+    }
+
+    #[tokio::test]
+    async fn a_doubted_group_photo_stays_doubted_across_a_relaunch_until_the_server_answers() {
+        let answer = Arc::new(Mutex::new((200, b"first".to_vec())));
+        let current = answer.clone();
+        let server = serve(move |request| {
+            let (status, body) = current.lock().clone();
+            if request.path().ends_with("/icon") { Response { status, content_type: "image/jpeg", body } } else { Response::json(404, json!({ "status": 404 })) }
+        })
+        .await;
+        let dir = crate::dedupe::tests::TestDir::new("icon-doubt");
+        let launch = || transport_at(&server.url, &dir.join("cache"));
+        let asked = || server.requests.lock().iter().filter(|request| request.path().ends_with("/icon")).count();
+        let first = launch().inner.fetch_chat_icon("chat").await.unwrap();
+        assert_eq!(launch().inner.fetch_chat_icon("chat").await.as_ref(), Some(&first));
+        assert_eq!(asked(), 1);
+
+        launch().inner.doubt_icons().await;
+        *answer.lock() = (500, Vec::new());
+        assert_eq!(launch().inner.fetch_chat_icon("chat").await.as_ref(), Some(&first));
+        *answer.lock() = (200, b"second".to_vec());
+        let second = launch().inner.fetch_chat_icon("chat").await.unwrap();
+        assert_ne!(first, second);
+        assert_eq!(launch().inner.fetch_chat_icon("chat").await, Some(second));
+        assert_eq!(asked(), 3);
+
+        launch().inner.doubt_icons().await;
+        *answer.lock() = (404, Vec::new());
+        assert_eq!(launch().inner.fetch_chat_icon("chat").await, None);
     }
 
     #[tokio::test]
