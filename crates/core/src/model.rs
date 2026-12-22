@@ -197,14 +197,19 @@ pub enum FocusStatus {
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum GroupEvent {
     Rename { title: String },
+    /// The sender added `who`.
     Join {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         who: Option<Handle>,
     },
-    Leave {
+    /// The sender removed `who`.
+    Remove {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         who: Option<Handle>,
     },
+    /// The sender left.
+    Leave,
+    /// The sender set another photo, or took it away.
     Photo,
 }
 

@@ -16,11 +16,9 @@ fn day_heading(ms: Millis) -> String {
 fn group_event_text(event: &GroupEvent) -> String {
     match event {
         GroupEvent::Rename { title } => format!("named the conversation \"{title}\""),
-        GroupEvent::Join { who } => format!("added {}", who.as_ref().map_or("someone".to_owned(), |h| handle_name(h).to_owned())),
-        GroupEvent::Leave { who } => match who {
-            Some(who) => format!("removed {}", handle_name(who)),
-            None => "left the conversation".to_owned(),
-        },
+        GroupEvent::Join { who } => format!("added {}", who.as_ref().map_or("someone", handle_name)),
+        GroupEvent::Remove { who } => format!("removed {}", who.as_ref().map_or("someone", handle_name)),
+        GroupEvent::Leave => "left the conversation".to_owned(),
         GroupEvent::Photo => "changed the group photo".to_owned(),
     }
 }

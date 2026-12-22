@@ -227,6 +227,8 @@ struct Inner {
     /// `any;` chat guids on macOS 26 carry no service, and a message I sent has no
     /// handle to read one from, so every mapped chat records its service here.
     chat_services: RwLock<HashMap<String, Service>>,
+    /// Handles by their row in chat.db, read when a group event names one by it.
+    people: RwLock<HashMap<i64, RawHandle>>,
     /// Group photos looked up this session, None for a group without one, so no chat is asked again every pass.
     icons: Mutex<HashMap<String, Option<String>>>,
     /// False once rows were skipped, since one of them can have said that a group's photo changed.
@@ -260,6 +262,7 @@ impl BlueBubblesTransport {
                 listeners: Mutex::new(Vec::new()),
                 downloads: Mutex::new(HashMap::new()),
                 chat_services: RwLock::new(HashMap::new()),
+                people: RwLock::new(HashMap::new()),
                 icons: Mutex::new(HashMap::new()),
                 icons_on_disk_current: AtomicBool::new(true),
                 icon_slots: Semaphore::new(ICON_SLOTS),
@@ -401,8 +404,38 @@ impl Inner {
         .unwrap_or_default()
     }
 
+    /// The people added to or removed from a group by `raws`. Someone who was
+    /// removed is in no chat's list, so the handles themselves are asked for.
+    async fn people_in<'a>(&self, raws: impl IntoIterator<Item = &'a RawMessage>) -> HashMap<i64, RawHandle> {
+        let rows: Vec<i64> = raws.into_iter().filter(|raw| raw.item_type == 1 && raw.other_handle > 0).map(|raw| raw.other_handle).collect();
+        let known = |people: &HashMap<i64, RawHandle>| rows.iter().filter_map(|row| Some((*row, people.get(row)?.clone()))).collect::<HashMap<_, _>>();
+        let found = known(&self.people.read());
+        if rows.iter().all(|row| found.contains_key(row)) {
+            return found;
+        }
+        match self.fetch_people().await {
+            Ok(people) => *self.people.write() = people,
+            Err(err) => tracing::warn!("BlueBubbles: failed to load the handles: {err}"),
+        }
+        known(&self.people.read())
+    }
+
+    async fn fetch_people(&self) -> TransportResult<HashMap<i64, RawHandle>> {
+        let mut people = HashMap::new();
+        loop {
+            let body = json!({ "limit": PAGE_LIMIT, "offset": people.len() });
+            let page: Vec<RawHandle> = self.data(reqwest::Method::POST, "/handle/query", &[], Body::Json(body)).await?;
+            let last = page.len() < PAGE_LIMIT as usize;
+            people.extend(page.into_iter().map(|handle| (handle.original_rowid, handle)));
+            if last {
+                return Ok(people);
+            }
+        }
+    }
+
     async fn map_messages(&self, raws: &[RawMessage], chat_guid: Option<&str>) -> Vec<Message> {
         let paths = self.resolve_attachment_paths(raws).await;
+        let people = self.people_in(raws).await;
         let contacts = self.contacts();
         raws.iter()
             .map(|raw| {
@@ -412,6 +445,7 @@ impl Inner {
                     attachment_paths: Some(&paths),
                     chat_service: self.chat_service(resolved),
                     chat_icon: None,
+                    people: Some(&people),
                 };
                 to_message(raw, chat_guid, &options)
             })
@@ -424,6 +458,7 @@ impl Inner {
 
     async fn map_chats(&self, raws: &[RawChat]) -> Vec<Chat> {
         let paths = self.resolve_attachment_paths(raws.iter().filter_map(|chat| chat.last_message.as_deref())).await;
+        let people = self.people_in(raws.iter().filter_map(|chat| chat.last_message.as_deref())).await;
         let icons = join_all(raws.iter().map(|raw| async move {
             if raw.style == 43 { self.fetch_chat_icon(&raw.guid).await } else { None }
         }))
@@ -433,7 +468,8 @@ impl Inner {
             .iter()
             .zip(icons)
             .map(|(raw, chat_icon)| {
-                to_chat(raw, &MapOptions { contacts: Some(&contacts), attachment_paths: Some(&paths), chat_service: None, chat_icon })
+                let options = MapOptions { contacts: Some(&contacts), attachment_paths: Some(&paths), people: Some(&people), chat_service: None, chat_icon };
+                to_chat(raw, &options)
             })
             .collect();
         let mut services = self.chat_services.write();
@@ -1015,10 +1051,12 @@ impl Transport for BlueBubblesTransport {
 
     /// The server has no "highest row" to ask for. The message count is never past
     /// it, since row numbers are not reused, and what lies beyond is one page.
-    /// Whoever asks skips the rows up to it, so the group photos are asked for again.
+    /// Whoever asks skips the rows up to it, or has another table in front of them,
+    /// so the group photos and the handle rows are asked for again.
     async fn latest_row(&self) -> TransportResult<RowCursor> {
         self.inner.icons_on_disk_current.store(false, Ordering::Release);
         self.inner.icons.lock().clear();
+        self.inner.people.write().clear();
         let totals: Value = self.inner.data(reqwest::Method::GET, "/server/statistics/totals", &[], Body::None).await?;
         let mut cursor = RowCursor { row: totals.get("messages").and_then(Value::as_i64).unwrap_or(0), guid: None };
         loop {
@@ -1467,6 +1505,41 @@ mod tests {
         let second = transport.inner.fetch_chat_icon("group").await.unwrap();
         assert_eq!(std::fs::read(&second).unwrap(), b"second");
         assert!(!Path::new(&first).exists());
+    }
+
+    #[tokio::test]
+    async fn names_the_person_added_to_a_group_by_their_handle_row() {
+        let server = serve(|request| match request.path() {
+            "/api/v1/handle/query" => Response::json(
+                200,
+                json!({ "status": 200, "message": "Success", "data": [
+                    { "originalROWID": 2, "address": "+15555550102", "service": "iMessage", "uncanonicalizedId": null, "country": "us" },
+                    { "originalROWID": 7, "address": "+15555550107", "service": "iMessage", "uncanonicalizedId": null, "country": "us" },
+                ], "metadata": { "total": 2, "offset": 0, "limit": 1000, "count": 2 } }),
+            ),
+            _ => Response::json(404, json!({ "status": 404, "message": "Not Found" })),
+        })
+        .await;
+        let dir = crate::dedupe::tests::TestDir::new("group-join");
+        let transport = transport_at(&server.url, &dir.join("cache"));
+        let mut events = transport.subscribe();
+        // What MessageSerializer.ts sends for `participant-added`.
+        let added = json!({
+            "originalROWID": 40, "guid": "added", "text": null, "attributedBody": null,
+            "handle": { "originalROWID": 2, "address": "+15555550102", "service": "iMessage", "uncanonicalizedId": null, "country": "us" },
+            "handleId": 2, "otherHandle": 7, "attachments": [], "subject": null, "error": 0, "dateCreated": 1_700_000_000_000_i64, "dateRead": null, "dateDelivered": null,
+            "isFromMe": false, "isArchived": false, "itemType": 1, "groupTitle": null, "groupActionType": 0, "balloonBundleId": null, "associatedMessageGuid": null,
+            "associatedMessageType": null, "expressiveSendStyleId": null, "threadOriginatorGuid": null, "hasPayloadData": false,
+            "chats": [{ "originalROWID": 3, "guid": "iMessage;+;chat1", "style": 43, "chatIdentifier": "chat1", "isArchived": false, "displayName": "" }],
+        });
+        for _ in 0..2 {
+            transport.inner.handle_event("participant-added", vec![added.clone()]).await;
+            let Some(TransportEvent::Message(message)) = events.recv().await else { panic!("no message") };
+            assert_eq!(message.sender.unwrap().address, "+15555550102");
+            let Some(crate::model::GroupEvent::Join { who: Some(who) }) = message.group_event else { panic!("nobody joined") };
+            assert_eq!(who.address, "+15555550107");
+        }
+        assert_eq!(server.requests.lock().iter().filter(|request| request.path() == "/api/v1/handle/query").count(), 1);
     }
 
     #[tokio::test]

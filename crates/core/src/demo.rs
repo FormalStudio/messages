@@ -1137,14 +1137,14 @@ impl Transport for DemoTransport {
         let mut next = chat.clone();
         next.participants.retain(|item| item.address != address);
         self.inner.state.lock().chats.insert(chat_guid.into(), next.clone());
-        self.inner.push(self.inner.group_event(&chat, GroupEvent::Leave { who }), true);
+        self.inner.push(self.inner.group_event(&chat, GroupEvent::Remove { who }), true);
         self.inner.replace_chat(next);
         Ok(())
     }
 
     async fn leave_group(&self, chat_guid: &str) -> TransportResult<()> {
         let chat = self.inner.chat(chat_guid)?;
-        self.inner.push(self.inner.group_event(&chat, GroupEvent::Leave { who: None }), true);
+        self.inner.push(self.inner.group_event(&chat, GroupEvent::Leave), true);
         Ok(())
     }
 

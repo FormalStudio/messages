@@ -73,9 +73,10 @@ pub fn event_text(message: &Message) -> Option<String> {
         GroupEvent::Join { who: added } => {
             format!("{who} added {}.", added.as_ref().map(handle_name).unwrap_or("someone"))
         }
-        GroupEvent::Leave { who: left } => {
-            format!("{} left the conversation.", left.as_ref().map(handle_name).unwrap_or(who))
+        GroupEvent::Remove { who: removed } => {
+            format!("{who} removed {}.", removed.as_ref().map(handle_name).unwrap_or("someone"))
         }
+        GroupEvent::Leave => format!("{who} left the conversation."),
         GroupEvent::Photo => format!("{who} changed the group photo."),
     })
 }
@@ -287,6 +288,16 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_group_event_names_who_did_it_and_who_it_was_about() {
+        let person = |name: &str| Some(messages_core::Handle { address: name.into(), service: Service::IMessage, name: Some(name.into()), avatar: None });
+        let text = |event| event_text(&message("", 0, |m| (m.sender, m.group_event) = (person("Alex"), Some(event)))).unwrap();
+        assert_eq!(text(GroupEvent::Join { who: person("Casey") }), "Alex added Casey.");
+        assert_eq!(text(GroupEvent::Join { who: None }), "Alex added someone.");
+        assert_eq!(text(GroupEvent::Remove { who: person("Casey") }), "Alex removed Casey.");
+        assert_eq!(text(GroupEvent::Leave), "Alex left the conversation.");
     }
 
     #[test]

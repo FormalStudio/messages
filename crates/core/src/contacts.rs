@@ -210,7 +210,7 @@ impl ContactIndex {
         for handle in next.sender.iter_mut().chain(next.tapbacks.iter_mut().filter_map(|tapback| tapback.sender.as_mut())) {
             self.label(handle);
         }
-        if let Some(GroupEvent::Join { who: Some(who) } | GroupEvent::Leave { who: Some(who) }) = &mut next.group_event {
+        if let Some(GroupEvent::Join { who: Some(who) } | GroupEvent::Remove { who: Some(who) }) = &mut next.group_event {
             self.label(who);
         }
         Some(next)
@@ -233,7 +233,7 @@ impl ContactIndex {
 
 fn handles(message: &Message) -> impl Iterator<Item = &Handle> {
     let who = match &message.group_event {
-        Some(GroupEvent::Join { who } | GroupEvent::Leave { who }) => who.as_ref(),
+        Some(GroupEvent::Join { who } | GroupEvent::Remove { who }) => who.as_ref(),
         _ => None,
     };
     message.sender.iter().chain(message.tapbacks.iter().filter_map(|tapback| tapback.sender.as_ref())).chain(who)

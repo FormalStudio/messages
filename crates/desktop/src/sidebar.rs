@@ -96,9 +96,10 @@ pub fn preview_text(message: Option<&Message>, chat: &Chat) -> String {
             GroupEvent::Join { who: joined } => {
                 format!("{who} added {}", joined.as_ref().map(|h| handle_name(h)).unwrap_or("someone"))
             }
-            GroupEvent::Leave { who: left } => {
-                format!("{} left the conversation", left.as_ref().map(|h| handle_name(h)).unwrap_or(who.as_str()))
+            GroupEvent::Remove { who: removed } => {
+                format!("{who} removed {}", removed.as_ref().map(|h| handle_name(h)).unwrap_or("someone"))
             }
+            GroupEvent::Leave => format!("{who} left the conversation"),
             GroupEvent::Photo => format!("{who} changed the group photo"),
         };
     }

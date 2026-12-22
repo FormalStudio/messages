@@ -168,6 +168,9 @@ pub struct RawMessage {
     pub handle: Option<RawHandle>,
     #[serde(default, deserialize_with = "int_or_zero")]
     pub handle_id: i64,
+    /// The row of the handle added to or removed from a group; `handle` is who did it.
+    #[serde(default, deserialize_with = "int_or_zero")]
+    pub other_handle: i64,
     #[serde(default)]
     pub chats: Option<Vec<RawChat>>,
     #[serde(default)]
@@ -288,6 +291,8 @@ pub struct MapOptions<'a> {
     pub contacts: Option<&'a ContactIndex>,
     /// Attachment guid to local path, precomputed by the transport.
     pub attachment_paths: Option<&'a HashMap<String, PathBuf>>,
+    /// Handles by their row, for the people group events are about.
+    pub people: Option<&'a HashMap<i64, RawHandle>>,
     /// Service for a message with no handle (sent by me).
     pub chat_service: Option<Service>,
     /// Local path to the group photo.
@@ -478,14 +483,15 @@ fn parse_associated_message(raw: &RawMessage) -> (Option<Reaction>, Option<Strin
     (Some(reaction), None)
 }
 
-fn parse_group_event(raw: &RawMessage, who: Option<&Handle>) -> Option<GroupEvent> {
-    let who = who.cloned();
-    match raw.item_type {
-        1 if raw.group_action_type == 1 => Some(GroupEvent::Leave { who }),
-        1 => Some(GroupEvent::Join { who }),
-        2 => Some(GroupEvent::Rename { title: raw.group_title.clone().unwrap_or_default() }),
-        3 if raw.group_action_type == 1 => Some(GroupEvent::Photo),
-        3 => Some(GroupEvent::Leave { who }),
+/// packages/server/src/server/databases/imessage/pollers/MessagePoller.ts
+fn parse_group_event(raw: &RawMessage, options: &MapOptions<'_>) -> Option<GroupEvent> {
+    let who = || options.people?.get(&raw.other_handle).map(|handle| to_handle(handle, options.contacts));
+    match (raw.item_type, raw.group_action_type) {
+        (1, 1) => Some(GroupEvent::Remove { who: who() }),
+        (1, _) => Some(GroupEvent::Join { who: who() }),
+        (2, _) => Some(GroupEvent::Rename { title: raw.group_title.clone().unwrap_or_default() }),
+        (3, 0) => Some(GroupEvent::Leave),
+        (3, _) => Some(GroupEvent::Photo),
         _ => None,
     }
 }
@@ -891,7 +897,7 @@ pub fn to_message(raw: &RawMessage, chat_guid: Option<&str>, options: &MapOption
         effect: raw.expressive_send_style_id.clone(),
         error: (raw.error != 0).then(|| format!("Not delivered (error {})", raw.error)),
         is_audio: raw.is_audio_message.unwrap_or(false),
-        group_event: if raw.item_type != 0 { parse_group_event(raw, sender.as_ref()) } else { None },
+        group_event: if raw.item_type != 0 { parse_group_event(raw, options) } else { None },
         sender,
         reaction,
         balloon_bundle_id: raw.balloon_bundle_id.clone(),
@@ -912,6 +918,7 @@ pub fn to_chat(raw: &RawChat, options: &MapOptions<'_>) -> Chat {
             attachment_paths: options.attachment_paths,
             chat_service: Some(service),
             chat_icon: None,
+            people: options.people,
         };
         to_message(message, Some(&raw.guid), &options)
     });
@@ -1099,18 +1106,30 @@ mod tests {
     }
 
     #[test]
-    fn maps_a_participant_left_event_to_a_leave_group_event() {
-        let raw = raw_message(json!({
-            "guid": "leave-guid-1",
-            "text": "",
-            "handle": raw_handle(json!({ "address": "+15555550102" })),
-            "itemType": 1,
-            "groupActionType": 1,
-        }));
-        match message(&raw, Some(GROUP_GUID)).group_event {
-            Some(GroupEvent::Leave { who }) => assert_eq!(who.unwrap().address, "+15555550102"),
-            other => panic!("expected a leave, got {other:?}"),
-        }
+    fn a_group_event_is_about_the_other_handle_and_not_the_one_who_did_it() {
+        let people: HashMap<i64, RawHandle> =
+            [(7, serde_json::from_value(raw_handle(json!({ "originalROWID": 7, "address": "+15555550107" }))).unwrap())].into();
+        let event = |item_type: i64, action: i64, other_handle: i64| {
+            let raw = raw_message(json!({
+                "guid": "event-guid-1",
+                "text": null,
+                "handle": raw_handle(json!({ "originalROWID": 2, "address": "+15555550102" })),
+                "handleId": 2,
+                "otherHandle": other_handle,
+                "itemType": item_type,
+                "groupActionType": action,
+            }));
+            let mapped = to_message(&raw, Some(GROUP_GUID), &MapOptions { people: Some(&people), ..MapOptions::default() });
+            assert_eq!(mapped.sender.unwrap().address, "+15555550102");
+            mapped.group_event.unwrap()
+        };
+        let casey = Some(to_handle(&people[&7], None));
+        assert_eq!(event(1, 0, 7), GroupEvent::Join { who: casey.clone() });
+        assert_eq!(event(1, 1, 7), GroupEvent::Remove { who: casey });
+        assert_eq!(event(1, 0, 8), GroupEvent::Join { who: None });
+        assert_eq!(event(3, 0, 0), GroupEvent::Leave);
+        assert_eq!(event(3, 1, 0), GroupEvent::Photo);
+        assert_eq!(event(3, 2, 0), GroupEvent::Photo);
     }
 
     #[test]
