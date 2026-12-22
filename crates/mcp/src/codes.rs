@@ -123,7 +123,7 @@ static OF_THE_CODE: LazyLock<Regex> =
     LazyLock::new(|| re(&format!(r"(?ix)\b(?:for|of|to|para|de|del|voor|van)\s+(?:[\w'-]+\s+){{0,3}}{OTHER_NOUN}(?:\s+(?:is|es)\b|\W)\W*$")));
 
 // Between the word and the number, when nothing else is.
-pattern!(ONLY_JOINS, r#"(?i)^[\s:=#*"'“”«»<>()\[\]–—-]*(?:(?:is|es|are|son|luidt|number|n[uú]mero|nummer|sms|n[ºo°])[\s:=#*"'“”«»<>()\[\]–—-]+)*$"#);
+pattern!(ONLY_JOINS, r#"(?i)^[\s:=#*"'“”«»<>()\[\]\p{Pd}]*(?:(?:is|es|are|son|luidt|number|n[uú]mero|nummer|sms|n[ºo°])[\s:=#*"'“”«»<>()\[\]\p{Pd}]+)*$"#);
 pattern!(JOINED, r#"(?i)(?:[:=]|\b(?:is|es|luidt|zijn|are|son))[\s#*"'“”«»<>()\[\]]*$"#);
 // "expires at:", "sent to:", "changed:".
 pattern!(
@@ -131,12 +131,12 @@ pattern!(
     r"(?i)\b(?:at|on|by|to|from|until|till|hasta|vence|caduca|geldig|tot|aan|sent|expires?(?: in)?|arrives? in|changed|reset|updated|expired|blocked|accepted|cambiad[ao]|restablecid[ao]|caducad[ao]|gewijzigd|verlopen)[\s:]*$"
 );
 // Another subject takes over.
-pattern!(CLAUSE_END, r"(?i)[.!?;]\s|,\s|\s[–—-]\s|\b(?:and|but|or|y|pero|maar|en (?:je|jouw|uw|het|de|ons|onze))\b");
+pattern!(CLAUSE_END, r"(?i)[.!?;]\s|,\s|\s\p{Pd}\s|\b(?:and|but|or|y|pero|maar|en (?:je|jouw|uw|het|de|ons|onze))\b");
 
 // "is your Example verification", "as the", " - your": what stands between a number and the word for it.
 pattern!(
     NAMES_IT,
-    r#"(?i)^[*"'”»)\]]*\s*(?:(?:is|es|=|[–—-])\s+(?:the|your|a|an|tu|su|el|la|un|una|je|jouw|uw|de|het|een)\s+|(?:as|como|als)\s+(?:(?:the|your|a|an|tu|su|el|la|je|jouw|uw|de|het|een)\s+)?)(?:[\w'’.&+-]+\s+){0,4}$"#
+    r#"(?i)^[*"'”»)\]]*\s*(?:(?:is|es|=|\p{Pd})\s+(?:the|your|a|an|tu|su|el|la|un|una|je|jouw|uw|de|het|een)\s+|(?:as|como|als)\s+(?:(?:the|your|a|an|tu|su|el|la|je|jouw|uw|de|het|een)\s+)?)(?:[\w'’.&+-]+\s+){0,4}$"#
 );
 static OTHER_WORDS: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(r"(?ix)\b(?:{OTHER_NOUN}|for|with|of|to|in|on|and|or|but|not|para|con|del|por|y|o|voor|met|van|om|niet|last|old|previous|expired|anterior|[uú]ltim[ao]|vorige|oude|laatste)\b"))

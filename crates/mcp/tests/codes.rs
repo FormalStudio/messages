@@ -50,6 +50,7 @@ const CODES: &[(&str, &str)] = &[
     ("FB-48213 is your Facebook confirmation code", "48213"),
     ("<#> 739164 is your verification code. FA+9qCX9VSu", "739164"),
     ("739164 - your Example code", "739164"),
+    ("739164 \u{2013} your Example code", "739164"),
     ("Use 739164 as your Example verification code", "739164"),
     ("Usa 551200 como código de acceso", "551200"),
     ("551200 es tu contraseña temporal. No la compartas.", "551200"),
