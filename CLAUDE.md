@@ -118,7 +118,7 @@ HTTP, with a cache on disk).
 | Refusal | - | Failed | - | - | s `fails_a_send_the_server_refused_...` |
 | Lost or unreadable answer, redirect, timeout, "already queued" | - | waits | - | - | s `a_send_that_may_have_arrived_...`, o `a_send_answered_with_a_redirect_...` |
 | Connection for the POST never made | - | Failed, never left | - | - | s `a_request_that_never_left_...` |
-| File hangs, is gone or is over 250 MB | Failed, never left, after two minutes at most; later sends in its chat wait that long | - | - | - | o `a_file_that_hangs_...`, `a_file_that_is_gone_...` |
+| File hangs, is gone or is over 250 MB | Failed, never left, after two minutes at most; later sends in its chat, and attachments in every other, wait that long | - | - | - | o `a_file_that_hangs_...`, `a_file_that_is_gone_...` |
 | Echo with our temp guid | a row of its own | confirmed | confirmed | a row of its own | `an_echo_with_our_temp_guid` |
 | Echo without it | a row of its own | same | same | same | `an_echo_without_it` |
 | Online | sent, once the server has said who it is | - | - | - | `the_connection_comes_back` |
@@ -148,8 +148,8 @@ client that follows no redirect, reuses no connection and repeats nothing (`sing
 The reads that say who the server is use it too.
 Nothing in a thread tells mine from another device's, so there is no lookup after a lost
 answer. An attachment is read into memory, and a large GIF shrunk, on a task beside the
-queue (`prepare`, `Transport::prepare_attachment`): the queue itself reads no file of the
-user's. `flush_outbox` sends and runs only while there is a connection; `watch_deadlines`
+queue (`prepare`, `Transport::prepare_attachment`), one file at a time over all chats, and the
+next one once that is sent: the queue itself reads no file of the user's. `flush_outbox` sends and runs only while there is a connection; `watch_deadlines`
 ends what ran out of time and needs none.
 
 A send carries the `ServerIdentity` it was written for, and `transport::check` asks the server

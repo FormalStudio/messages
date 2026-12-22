@@ -729,6 +729,7 @@ enum Turn {
 
 /// The file of a queued attachment, None as long as it is not read. Given up on when dropped.
 struct Preparation {
+    temp_guid: String,
     task: AbortHandle,
     upload: Option<Upload>,
 }
@@ -899,8 +900,8 @@ struct Private {
     /// How often each message without its attachment was asked for again, and when last.
     pending_asked: HashMap<String, (u32, tokio::time::Instant)>,
     outbox: VecDeque<OutboxItem>,
-    /// By temp guid, for the oldest send of a chat at most.
-    preparations: HashMap<String, Preparation>,
+    /// The one file that is in memory, or on its way there. The next one waits until it is sent.
+    preparation: Option<Preparation>,
     /// Chats the server is being asked to delete. A second click asks nothing, and what is
     /// written in one of them waits for the answer.
     deleting: HashSet<String>,
@@ -1304,7 +1305,7 @@ impl MessagesStore {
                 handle.abort();
             }
             private.barrier = None;
-            private.preparations.clear();
+            private.preparation = None;
             for (_, handle) in private.typing_timers.drain().chain(private.typing_shown.drain()).chain(private.draft_sync_timers.drain()) {
                 handle.abort();
             }
@@ -2610,19 +2611,18 @@ impl MessagesStore {
         let state = self.inner.state.read();
         let mut guard = self.inner.private.lock();
         let private = &mut *guard;
-        let queued: HashSet<String> = private.outbox.iter().filter(|item| item.state == SendState::Queued).map(|item| item.temp_guid.clone()).collect();
-        private.preparations.retain(|temp_guid, _| queued.contains(temp_guid));
-        let queued = !queued.is_empty();
-        if self.stopped() || state.status != ConnectionStatus::Online || !queued {
+        let mut chats = HashSet::new();
+        let oldest = private.outbox.iter().filter(|item| !item.state.over() && chats.insert(item.chat_guid.as_str()));
+        let next: Vec<&OutboxItem> = oldest.filter(|item| item.state == SendState::Queued).collect();
+        private.preparation.take_if(|preparation| !next.iter().any(|item| item.temp_guid == preparation.temp_guid));
+        if self.stopped() || state.status != ConnectionStatus::Online || !private.outbox.iter().any(|item| item.state == SendState::Queued) {
             private.flushing = false;
             return Turn::Rest;
         }
-        let mut chats = HashSet::new();
-        let oldest = private.outbox.iter().filter(|item| !item.state.over() && chats.insert(item.chat_guid.as_str()));
-        for item in oldest.filter(|item| item.state == SendState::Queued && !item.rebinding && !private.deleting.contains(&item.chat_guid)) {
-            match (&item.send, private.preparations.get(&item.temp_guid)) {
+        for item in next.into_iter().filter(|item| !item.rebinding && !private.deleting.contains(&item.chat_guid)) {
+            match (&item.send, &private.preparation) {
                 (Outgoing::Attachment { path, .. }, None) => return Turn::Prepare(item.clone(), path.clone()),
-                (Outgoing::Attachment { .. }, Some(Preparation { upload: None, .. })) => {}
+                (Outgoing::Attachment { .. }, Some(preparation)) if preparation.temp_guid != item.temp_guid || preparation.upload.is_none() => {}
                 _ => return Turn::Send(item.clone()),
             }
         }
@@ -2657,8 +2657,8 @@ impl MessagesStore {
         }
     }
 
-    /// Has the file of `item` read on a task of its own: a disk that hangs keeps only the
-    /// chat it is for waiting, and not for ever.
+    /// Has the file of `item` read on a task of its own: a disk that hangs keeps only its own
+    /// chat and the other attachments waiting, and not for ever.
     fn prepare(&self, item: OutboxItem, path: PathBuf) {
         let store = self.clone();
         let mut private = self.inner.private.lock();
@@ -2667,7 +2667,7 @@ impl MessagesStore {
             let read = tokio::time::timeout(PREPARE_LIMIT, store.inner.transport.prepare_attachment(&path)).await;
             match read.map_err(|_| FILE_SLOW.to_owned()).and_then(|read| read.map_err(|error| error.to_string())) {
                 Ok(upload) => {
-                    if let Some(preparation) = store.inner.private.lock().preparations.get_mut(&item.temp_guid) {
+                    if let Some(preparation) = store.inner.private.lock().preparation.as_mut().filter(|preparation| preparation.temp_guid == item.temp_guid) {
                         preparation.upload = Some(upload);
                     }
                 }
@@ -2678,7 +2678,7 @@ impl MessagesStore {
             }
             store.inner.outbox_changed.notify_one();
         });
-        private.preparations.insert(temp_guid, Preparation { task, upload: None });
+        private.preparation = Some(Preparation { temp_guid, task, upload: None });
     }
 
     async fn attempt(&self, item: &OutboxItem) {
@@ -2723,7 +2723,7 @@ impl MessagesStore {
         let upload = {
             let mut private = self.inner.private.lock();
             private.outbox.iter_mut().filter(|queued| queued.temp_guid == begun.temp_guid).for_each(|queued| queued.writing = false);
-            private.preparations.remove(&begun.temp_guid).and_then(|mut preparation| preparation.upload.take())
+            private.preparation.take_if(|preparation| preparation.temp_guid == begun.temp_guid).and_then(|mut preparation| preparation.upload.take())
         };
         match self.run_send(cleared, begun, upload).await {
             // An answer that names another send is about that one.
@@ -5426,6 +5426,37 @@ mod tests {
             store.retry("a", &failed.guid);
             until("another try", || store.pending_sends() == 0).await;
             assert_eq!((transport.lock().send_calls.len(), errors(&store, "a")), (3, vec![]));
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn one_file_at_a_time_is_in_memory_whatever_the_number_of_chats() {
+            let dir = crate::dedupe::tests::TestDir::new("one-file");
+            let file = |name: &str| {
+                std::fs::write(dir.join(name), b"frames").unwrap();
+                dir.join(name)
+            };
+            let (slow, next, last) = (file("slow.mov"), file("next.mov"), file("last.mov"));
+            let transport = FakeTransport::new(vec![chat("a", 1000), chat("b", 900), chat("c", 800), chat("d", 700)]);
+            transport.lock().hanging_files.push(slow.clone());
+            let store = started(&transport, StoreOptions { warm_chats: Some(0), ..options() }).await;
+            for (chat, file) in [("a", &slow), ("b", &next), ("c", &last)] {
+                store.send_attachment(chat, file, None);
+            }
+            store.send("d", "text", None);
+            until("the text", || transport.lock().send_calls == ["text"]).await;
+            settle(&store).await;
+            assert_eq!(transport.lock().prepare_calls, [slow.clone()]);
+
+            transport.lock().send_delay_ms = 60_000;
+            tokio::time::sleep(PREPARE_LIMIT).await;
+            until("the next file", || transport.lock().send_calls.len() == 2).await;
+            settle(&store).await;
+            assert_eq!(transport.lock().prepare_calls, [slow.clone(), next.clone()]);
+            transport.lock().send_delay_ms = 0;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            until("the last file", || store.pending_sends() == 0).await;
+            assert_eq!(transport.lock().prepare_calls, [slow, next, last]);
             store.stop().await;
         }
 
