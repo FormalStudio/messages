@@ -1369,9 +1369,13 @@ impl MessagesStore {
     }
 
     async fn reconcile_pass(&self, started_at: Millis) -> Result<(), TransportError> {
-        if let Err(error) = self.inner.transport.refresh_contacts().await {
-            tracing::warn!("contacts: {error}");
-        }
+        // Beside the pass: the list with its photos can take minutes, and the transport reads one at a time.
+        let store = self.clone();
+        self.spawn(async move {
+            if let Err(error) = store.inner.transport.refresh_contacts().await {
+                tracing::warn!("contacts: {error}");
+            }
+        });
         let behind = self.rows_behind().await?;
         self.refresh_chats().await?;
         // The open thread comes before the sweep: after a long absence the sweep
@@ -3560,6 +3564,7 @@ mod tests {
         server_info: ServerInfo,
         /// What the address book reads as from the next refresh on.
         next_contacts: Option<Vec<Contact>>,
+        contacts_delay_ms: u64,
     }
 
     /// Every failure the network can produce and every answer the server can give, on demand.
@@ -3596,6 +3601,7 @@ mod tests {
                 scheduled_seq: 0,
                 server_info: info(),
                 next_contacts: None,
+                contacts_delay_ms: 0,
             })))
         }
 
@@ -3654,6 +3660,10 @@ mod tests {
         fn seed_contacts(&self, _contacts: &[Contact]) {}
 
         async fn refresh_contacts(&self) -> TransportResult<()> {
+            let delay = self.lock().contacts_delay_ms;
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
             let next = self.lock().next_contacts.take();
             if let Some(contacts) = next {
                 self.emit(TransportEvent::Contacts(contacts));
@@ -4954,6 +4964,19 @@ mod tests {
             }
             store.stop().await;
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn catches_up_while_the_address_book_is_still_being_read() {
+        let transport = FakeTransport::new(vec![chat("a", 2000)]);
+        let store = started(&transport, StoreOptions { warm_chats: Some(0), ..options() }).await;
+        transport.lock().contacts_delay_ms = 300_000;
+        transport.lock().messages.push(message("a", "hello", 5000, false));
+        let asked = tokio::time::Instant::now();
+        store.reconcile().await;
+        assert_eq!(texts(&store, "a"), ["hello"]);
+        assert_eq!(asked.elapsed(), Duration::ZERO);
+        store.stop().await;
     }
 
     mod conversations {
