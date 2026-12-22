@@ -212,6 +212,20 @@ fn slow(path: &'static str, time: Duration) -> impl Fn(&Request, Response) -> Re
     }
 }
 
+/// A Mac whose clock is `ahead` milliseconds ahead of this one.
+fn clock(ahead: i64) -> impl Fn(&Request, Response) -> Response {
+    move |_, response| {
+        let date = chrono::DateTime::from_timestamp_millis(now() + ahead).unwrap();
+        Response { date: Some(date.format("%a, %d %b %Y %H:%M:%S GMT").to_string()), ..response }
+    }
+}
+
+/// `message`, with the moment the Mac got it, which it notes for an SMS.
+fn delivered(mut message: Value) -> Value {
+    message["dateDelivered"] = message["dateCreated"].clone();
+    message
+}
+
 fn code(digits: &str) -> String {
     format!("Your Apple Account code is: {digits}. Don't share it with anyone.")
 }
@@ -322,6 +336,44 @@ async fn since_covers_the_time_between_the_request_and_the_call() {
     assert!(agent.refused("wait_for_code", json!({ "since": now() + 60_000 })).await.contains("future"));
     assert!(agent.refused("wait_for_code", json!({ "since": "yesterday" })).await.contains("since"));
     assert!(agent.refused("wait_for_code", json!({ "timeout_seconds": 301 })).await.contains("300"));
+}
+
+/// A Mac whose clock is `skew` off and dates its messages by it, with the moment it got them or not.
+async fn new_by_the_clock_of_the_mac(skew: i64, noted: bool) {
+    let row = |guid: &str, digits: &str, ago: i64| {
+        let row = message(guid, APPLE, "Apple", &code(digits), ago - skew);
+        if noted { delivered(row) } else { row }
+    };
+    let (_server, table, mut agent) = fixture_with(vec![row("old", "111111", 20_000)], clock(skew)).await;
+    let found = agent.ask("wait_for_code", json!({ "since": now() - 10_000, "timeout_seconds": 2 })).await;
+    assert!(codes(&found).is_empty(), "{skew}: from before `since`: {found}");
+    let found = agent.ask("wait_for_code", json!({ "timeout_seconds": 2 })).await;
+    assert!(codes(&found).is_empty(), "{skew}: from before the call: {found}");
+
+    table.lock().push(row("new", "222222", 5000));
+    let found = agent.ask("wait_for_code", json!({ "since": now() - 10_000, "timeout_seconds": 2 })).await;
+    assert_eq!(codes(&found), ["222222"], "{skew}: since");
+
+    agent.send("tools/call", json!({ "name": "wait_for_code", "arguments": { "timeout_seconds": 5 } })).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    table.lock().push(row("newer", "333333", 0));
+    assert_eq!(codes(&agent.read().await["result"]["structuredContent"]), ["333333"], "{skew}: during the call");
+}
+
+#[tokio::test]
+async fn a_mac_three_minutes_ahead_or_behind_gives_the_same_codes() {
+    tokio::join!(
+        new_by_the_clock_of_the_mac(180_000, false),
+        new_by_the_clock_of_the_mac(180_000, true),
+        new_by_the_clock_of_the_mac(-180_000, false),
+        new_by_the_clock_of_the_mac(-180_000, true),
+    );
+}
+
+#[tokio::test]
+async fn a_clock_that_is_hours_off_is_an_error() {
+    let (_server, _, mut agent) = fixture_with(Vec::new(), clock(-3 * 60 * 60_000)).await;
+    assert!(agent.refused("wait_for_code", json!({ "timeout_seconds": 5 })).await.contains("minutes behind"));
 }
 
 #[tokio::test]

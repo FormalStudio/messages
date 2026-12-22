@@ -15,7 +15,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
 
-use crate::reader::{Chats, Reader};
+use crate::reader::{Chats, Look, MAX_SKEW, Reader};
 use crate::wait::{Found, codes_in, wait_for_code};
 
 const DEFAULT_MINUTES: u32 = 10;
@@ -334,7 +334,8 @@ impl MessagesMcp {
         let minutes = within("minutes", params.minutes.unwrap_or(DEFAULT_MINUTES), 1, MAX_MINUTES)?;
         let reader = self.reader().await?;
         let after = chrono::Utc::now().timestamp_millis() - i64::from(minutes) * 60_000;
-        let messages = reader.since(after).await?.into_iter().filter(|message| message.date >= after).collect();
+        let Look { mut messages, skew } = reader.since(after - MAX_SKEW).await?;
+        messages.retain(|message| message.date >= after + skew.min(0));
         let found = codes_in(messages);
         let messages = reader.named(found.iter().map(|found| found.message.clone()).collect()).await;
         let codes: Vec<CodeEntry> = found.into_iter().zip(messages).map(|(found, message)| Found { message, ..found }.into()).collect();

@@ -35,6 +35,8 @@ pub struct Response {
     pub location: Option<String>,
     /// How much of the body is announced and never comes.
     pub missing: usize,
+    /// The server's clock, as an HTTP date.
+    pub date: Option<String>,
 }
 
 impl Response {
@@ -43,7 +45,7 @@ impl Response {
     }
 
     pub fn bytes(status: u16, body: &[u8]) -> Self {
-        Response { status, content_type: "application/octet-stream", body: body.to_vec(), location: None, missing: 0 }
+        Response { status, content_type: "application/octet-stream", body: body.to_vec(), location: None, missing: 0, date: None }
     }
 
     /// Hangs up without answering.
@@ -111,11 +113,12 @@ pub async fn serve(answer: impl Fn(&Request) -> Response + Send + Sync + 'static
                     return;
                 }
                 let head = format!(
-                    "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
+                    "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}{}Connection: close\r\n\r\n",
                     response.status,
                     response.content_type,
                     response.body.len() + response.missing,
-                    response.location.map(|to| format!("Location: {to}\r\n")).unwrap_or_default()
+                    response.location.map(|to| format!("Location: {to}\r\n")).unwrap_or_default(),
+                    response.date.map(|date| format!("Date: {date}\r\n")).unwrap_or_default()
                 );
                 let _ = socket.write_all(head.as_bytes()).await;
                 let _ = socket.write_all(&response.body).await;

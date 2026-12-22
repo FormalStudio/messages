@@ -71,6 +71,25 @@ struct Book {
     next_read: Option<Instant>,
 }
 
+/// How far apart the two clocks may be. More than this is a clock to set right.
+pub const MAX_SKEW: Millis = 10 * 60_000;
+
+/// What the server had, and how far its clock was ahead of this one.
+pub struct Look {
+    pub messages: Vec<Message>,
+    pub skew: Millis,
+}
+
+/// The least difference that explains `date`, the server's clock at some moment between `sent`
+/// and `received`. It is in whole seconds, and the server renews it about once a second.
+fn skew(date: Millis, sent: Millis, received: Millis) -> Millis {
+    0.max(date - received).min(date + 2000 - sent)
+}
+
+fn now() -> Millis {
+    chrono::Utc::now().timestamp_millis()
+}
+
 pub struct Reader {
     http: reqwest::Client,
     base: reqwest::Url,
@@ -122,6 +141,11 @@ impl Reader {
     }
 
     async fn ask<T: DeserializeOwned>(&self, route: Route, filters: Option<Value>) -> Result<T, String> {
+        self.ask_at(route, filters).await.map(|(data, _)| data)
+    }
+
+    /// The answer, and how far the server's clock is ahead of this one.
+    async fn ask_at<T: DeserializeOwned>(&self, route: Route, filters: Option<Value>) -> Result<(T, Millis), String> {
         // reqwest puts the URL, and so the password, in its errors.
         let plain = |error: reqwest::Error| {
             let error = error.without_url();
@@ -135,7 +159,10 @@ impl Reader {
         if let Some(filters) = filters {
             request = request.json(&filters);
         }
+        let sent = now();
         let response = request.send().await.map_err(plain)?;
+        let date = response.headers().get(reqwest::header::DATE).and_then(|date| chrono::DateTime::parse_from_rfc2822(date.to_str().ok()?).ok());
+        let skew = date.map_or(0, |date| skew(date.timestamp_millis(), sent, now()));
         let status = response.status();
         let body = response.bytes().await.map_err(plain)?;
         if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -148,7 +175,7 @@ impl Reader {
         if envelope.encrypted == Some(true) {
             return Err("Turn off \"Encrypt communications\" in the BlueBubbles server settings.".into());
         }
-        envelope.data.ok_or_else(|| "The Messages server sent no data.".into())
+        envelope.data.map(|data| (data, skew)).ok_or_else(|| "The Messages server sent no data.".into())
     }
 
     /// The address book, or what is left of the last one when the server does not give it.
@@ -182,7 +209,7 @@ impl Reader {
     }
 
     /// Newest first, one request. Senders carry no names yet.
-    async fn page(&self, text: Option<&str>, filters: &SearchFilters, limit: u32, offset: u32) -> Result<Vec<Message>, String> {
+    async fn page(&self, text: Option<&str>, filters: &SearchFilters, limit: u32, offset: u32) -> Result<Look, String> {
         let mut clauses: Vec<Value> =
             build_search_where(filters).into_iter().map(|clause| json!({ "statement": clause.statement, "args": clause.args.unwrap_or_else(|| json!({})) })).collect();
         if let Some(text) = text {
@@ -195,13 +222,18 @@ impl Reader {
         if let Some(after) = filters.after {
             body["after"] = json!(after);
         }
-        let raw: Vec<RawMessage> = self.ask(Route::Messages, Some(body)).await?;
-        Ok(raw.iter().map(|raw| to_message(raw, None, &MapOptions::default())).collect())
+        let (raw, skew) = self.ask_at::<Vec<RawMessage>>(Route::Messages, Some(body)).await?;
+        Ok(Look { messages: raw.iter().map(|raw| to_message(raw, None, &MapOptions::default())).collect(), skew })
     }
 
-    /// Everything dated from `after` on, newest first, up to `MESSAGE_LIMIT`.
-    pub async fn since(&self, after: Millis) -> Result<Vec<Message>, String> {
-        self.page(None, &SearchFilters { after: Some(after), ..SearchFilters::default() }, MESSAGE_LIMIT, 0).await
+    /// Everything dated from `after` on by the server's clock, newest first, up to `MESSAGE_LIMIT`.
+    pub async fn since(&self, after: Millis) -> Result<Look, String> {
+        let look = self.page(None, &SearchFilters { after: Some(after), ..SearchFilters::default() }, MESSAGE_LIMIT, 0).await?;
+        if look.skew.abs() > MAX_SKEW {
+            let side = if look.skew > 0 { "ahead of" } else { "behind" };
+            return Err(format!("The clock of the Mac is {} minutes {side} the one here, so what is new cannot be told. Set the wrong one right.", look.skew.abs() / 60_000));
+        }
+        Ok(look)
     }
 
     /// The newest `limit` messages that say something: a tapback is a row of its own on the server.
@@ -209,7 +241,7 @@ impl Reader {
         let filters = SearchFilters { chat_guids: chats, ..SearchFilters::default() };
         let mut found = Vec::new();
         for page in 0..PAGES {
-            let rows = self.page(text, &filters, PAGE, page * PAGE).await?;
+            let rows = self.page(text, &filters, PAGE, page * PAGE).await?.messages;
             let last = rows.len() < PAGE as usize;
             // `%` and `_` in the text are wildcards to the server.
             let said = |message: &Message| text.is_none_or(|text| message.text.to_lowercase().contains(&text.to_lowercase()));
@@ -225,5 +257,21 @@ impl Reader {
     /// `messages` with the senders' names from the address book.
     pub async fn named(&self, messages: Vec<Message>) -> Vec<Message> {
         name(messages, &ContactIndex::new(&self.contacts().await))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clocks_differ_only_by_what_a_date_cannot_explain() {
+        // Right, with the date rounded down and renewed late.
+        assert_eq!(skew(100_000, 100_900, 100_950), 0);
+        assert_eq!(skew(100_000, 101_900, 101_950), 0);
+        // Right, and slow to answer.
+        assert_eq!(skew(103_000, 100_000, 105_000), 0);
+        assert_eq!(skew(280_000, 100_000, 100_100), 179_900);
+        assert_eq!(skew(100_000, 280_000, 280_100), -178_000);
     }
 }
