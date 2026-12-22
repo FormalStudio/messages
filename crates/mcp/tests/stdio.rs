@@ -63,7 +63,7 @@ fn answer(request: &Request, table: &Table) -> Response {
             });
             rows.sort_by_key(|row| std::cmp::Reverse(row["dateCreated"].as_i64()));
             let number = |key: &str| body[key].as_u64().unwrap() as usize;
-            ok(rows.into_iter().skip(number("offset")).take(number("limit")).collect())
+            ok(rows.into_iter().skip(number("offset")).take(number("limit").min(1000)).collect())
         }
         _ => Response::json(404, json!({ "status": 404 })),
     }
@@ -78,7 +78,8 @@ struct Agent {
 }
 
 impl Agent {
-    async fn start(url: &str) -> Self {
+    /// The process, before anything is said to it.
+    fn spawn(url: &str) -> Self {
         let home = temp_dir("mcp");
         let mut child = Command::new(env!("CARGO_BIN_EXE_messages-mcp"))
             .env_clear()
@@ -93,7 +94,11 @@ impl Agent {
             .spawn()
             .unwrap();
         let (input, output) = (child.stdin.take(), BufReader::new(child.stdout.take().unwrap()).lines());
-        let mut agent = Agent { child, input, output, next: 0, home };
+        Agent { child, input, output, next: 0, home }
+    }
+
+    async fn start(url: &str) -> Self {
+        let mut agent = Self::spawn(url);
         let hello = json!({ "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } });
         let hello = agent.request("initialize", hello).await;
         assert_eq!(hello["result"]["serverInfo"]["name"], "messages");
@@ -149,11 +154,26 @@ impl Drop for Agent {
 }
 
 async fn fixture(rows: Vec<Value>) -> (Server, Table, Agent) {
+    fixture_with(rows, |_, response| response).await
+}
+
+/// `fixture`, with something done to each answer first.
+async fn fixture_with(rows: Vec<Value>, then: impl Fn(&Request, Response) -> Response + Send + Sync + 'static) -> (Server, Table, Agent) {
     let table: Table = Arc::new(Mutex::new(rows));
     let rows = table.clone();
-    let server = serve(move |request| answer(request, &rows)).await;
+    let server = serve(move |request| then(request, answer(request, &rows))).await;
     let agent = Agent::start(&server.url).await;
     (server, table, agent)
+}
+
+/// A server that takes `time` to answer on `path`. It blocks a thread, so its tests need the multi-thread runtime.
+fn slow(path: &'static str, time: Duration) -> impl Fn(&Request, Response) -> Response {
+    move |request, response| {
+        if request.path() == path {
+            tokio::task::block_in_place(|| std::thread::sleep(time));
+        }
+        response
+    }
 }
 
 fn code(digits: &str) -> String {
@@ -232,6 +252,28 @@ async fn a_code_that_arrives_during_the_call_ends_it() {
     assert_eq!(answer["id"], id);
     assert_eq!(codes(&answer["result"]["structuredContent"]), ["222222"]);
     assert!(started.elapsed() < Duration::from_secs(6));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_server_does_not_stretch_the_wait() {
+    let (_server, _, mut agent) = fixture_with(Vec::new(), slow("/api/v1/message/query", Duration::from_millis(1600))).await;
+    let started = Instant::now();
+    assert!(codes(&agent.ask("wait_for_code", json!({ "timeout_seconds": 3 })).await).is_empty());
+    assert!((Duration::from_secs(3)..Duration::from_millis(3500)).contains(&started.elapsed()), "{:?}", started.elapsed());
+
+    let started = Instant::now();
+    assert!(agent.refused("wait_for_code", json!({ "timeout_seconds": 1 })).await.contains("did not answer"));
+    assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_address_book_does_not_hold_up_the_code_past_the_timeout() {
+    let rows = vec![message("1", ANA, "+34600000001", &code("111111"), 1000)];
+    let (_server, _, mut agent) = fixture_with(rows, slow("/api/v1/contact", Duration::from_secs(3))).await;
+    let started = Instant::now();
+    let found = agent.ask("wait_for_code", json!({ "since": now() - 5000, "timeout_seconds": 1 })).await;
+    assert_eq!(codes(&found), ["111111"]);
+    assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
 }
 
 #[tokio::test]

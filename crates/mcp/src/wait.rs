@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use messages_core::{Message, Millis};
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout_at};
 
 use crate::codes::{self, Code};
 use crate::reader::Reader;
@@ -63,36 +63,48 @@ impl Arrivals {
     }
 }
 
+/// `found` with the senders' names, or without when the address book takes past `deadline`.
+async fn named(reader: &Reader, found: Vec<Found>, deadline: Instant) -> Vec<Found> {
+    let messages = found.iter().map(|found| found.message.clone()).collect();
+    match timeout_at(deadline, reader.named(messages)).await {
+        Ok(messages) => found.into_iter().zip(messages).map(|(found, message)| Found { message, ..found }).collect(),
+        Err(_) => found,
+    }
+}
+
 /// The codes that arrived since `since`, or since now, newest first, as soon as there is one.
-/// None when `timeout` passes without any.
+/// None when `timeout` passes without any. Every request ends at the timeout too.
 pub async fn wait_for_code(reader: &Reader, from: Option<&str>, since: Option<Millis>, timeout: Duration) -> Result<Option<Vec<Found>>, String> {
     let deadline = Instant::now() + timeout;
     let now = chrono::Utc::now().timestamp_millis();
     let start = since.unwrap_or(now);
     let mut arrivals = Arrivals { from: start, sent_from: start - if since.is_some() { CLOCKS } else { UNDER_WAY }, there: None };
     // A server that does not answer at all is worth knowing at once. Later it is waited out.
-    let mut answer = Ok(reader.since(arrivals.sent_from).await?);
+    let first = timeout_at(deadline, reader.since(arrivals.sent_from)).await;
+    let mut answer = Ok(first.map_err(|_| "The Messages server did not answer within the timeout.")??);
     loop {
         let missed = match answer {
             Ok(messages) => {
-                let (codes, messages): (Vec<Code>, Vec<Message>) = codes_in(arrivals.take(messages)).into_iter().map(|found| (found.code, found.message)).unzip();
-                if !codes.is_empty() {
-                    let mut found: Vec<Found> = codes.into_iter().zip(reader.named(messages).await).map(|(code, message)| Found { code, message }).collect();
+                let mut found = codes_in(arrivals.take(messages));
+                if !found.is_empty() {
+                    found = named(reader, found, deadline).await;
                     found.retain(|found| from.is_none_or(|from| is_from(found, from)));
-                    if !found.is_empty() {
-                        return Ok(Some(found));
-                    }
+                }
+                if !found.is_empty() {
+                    return Ok(Some(found));
                 }
                 None
             }
             Err(error) => Some(error),
         };
-        if Instant::now() + POLL > deadline {
-            tokio::time::sleep_until(deadline).await;
-            return missed.map_or(Ok(None), Err);
-        }
-        tokio::time::sleep(POLL).await;
-        answer = reader.since(arrivals.sent_from).await;
+        let next = async {
+            tokio::time::sleep(POLL).await;
+            reader.since(arrivals.sent_from).await
+        };
+        answer = match timeout_at(deadline, next).await {
+            Ok(answer) => answer,
+            Err(_) => return missed.map_or(Ok(None), Err),
+        };
     }
 }
 
