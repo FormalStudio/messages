@@ -288,6 +288,9 @@ pub struct Message {
     pub effect: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The `error` is that nobody knows: it may have arrived.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unconfirmed: bool,
     #[serde(default)]
     pub is_audio: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

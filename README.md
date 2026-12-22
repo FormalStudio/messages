@@ -22,8 +22,8 @@ running on your Mac.
 Threads update live, sends are optimistic and queue while offline, and the
 window opens on the last known state before the server answers. It idles at
 0% CPU. A message goes out once: one the Mac may already have is never sent again
-by itself, and one that may not have arrived, or was written for another Mac or Apple
-Account, waits for you to pick Try Again or Delete. A conversation you delete stays in the
+by itself. One the Mac did not confirm says that it may already have arrived and waits for you
+to pick Send Again or Delete, and one that did not go out says why and offers Try Again. A conversation you delete stays in the
 list until the Mac says it is gone. Deleting one that still has an unsent message, or while
 there is no connection, is refused.
 

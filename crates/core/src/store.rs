@@ -369,7 +369,8 @@ const DELETE_UNSENT: &str = "Not deleted: this conversation has a message that i
 const DELETE_OFFLINE: &str = "Not deleted: there is no connection to the Mac.";
 const DELETE_UNCONFIRMED: &str = "The Mac did not say whether it deleted this conversation. It stays here until the next update.";
 const FILE_SLOW: &str = "the file took too long to read";
-const SEND_UNCONFIRMED: &str = "The Mac did not confirm this message. Check the conversation before sending it again.";
+const SEND_UNCONFIRMED: &str = "Not confirmed. It may already have arrived.";
+const SCHEDULE_UNCONFIRMED: &str = "Not confirmed. It may already be scheduled.";
 const DRAFT_SYNC_DEBOUNCE_MS: u64 = 2000;
 const EXPORT_MAX_MESSAGES: usize = 2000;
 const CHAT_PAGE: u32 = 200;
@@ -617,6 +618,11 @@ fn yes() -> bool {
     true
 }
 
+/// Whether a request that ended this way can have done what it asked.
+fn may_have_arrived(error: &TransportError) -> bool {
+    matches!(error, TransportError::Queued(_) | TransportError::Network(_))
+}
+
 impl SendState {
     /// Builds before this enum did not write down what they had tried.
     fn untold() -> Self {
@@ -686,7 +692,7 @@ impl OutboxItem {
     }
 
     fn row(&self) -> Message {
-        Message { error: self.state.error(), ..self.optimistic.clone() }
+        Message { error: self.state.error(), unconfirmed: self.state == SendState::Unconfirmed, ..self.optimistic.clone() }
     }
 
     /// The chat it was written in, as far as its guid tells: `iMessage;-;address`, with a `+` for a group.
@@ -2446,7 +2452,7 @@ impl MessagesStore {
                 push_event(events, StoreEvent::Scheduled);
             }),
             Err(error) => {
-                self.inner.set_error(error.to_string());
+                self.inner.set_error(may_have_arrived(&error).then(|| SCHEDULE_UNCONFIRMED.to_owned()).unwrap_or_else(|| format!("Not scheduled: {error}")));
                 // Back in the composer, unless something else was typed there since.
                 if self.inner.state.read().drafts.get(chat_guid).is_none_or(String::is_empty) {
                     self.set_draft(chat_guid, text);
@@ -2724,8 +2730,8 @@ impl MessagesStore {
             Ok(sent) if self.claimed(begun, &sent) => {}
             Ok(sent) => self.settle_send(begun, sent),
             Err(TransportError::Unsent(error)) => self.conclude(begun, SendState::never_left(error)),
-            Err(error @ (TransportError::Queued(_) | TransportError::Network(_))) => tracing::warn!("outbox: {error}"),
-            Err(error @ TransportError::Server { .. }) => self.conclude(begun, SendState::Failed { error: error.to_string(), attempted: true }),
+            Err(error) if may_have_arrived(&error) => tracing::warn!("outbox: {error}"),
+            Err(error) => self.conclude(begun, SendState::Failed { error: error.to_string(), attempted: true }),
         }
     }
 
@@ -2843,7 +2849,7 @@ impl MessagesStore {
                 Some((path, name)) => Outgoing::Attachment { path, name },
                 None => Outgoing::Text { text: failed.text.clone(), reply_to: failed.reply_to.clone(), effect: failed.effect.clone() },
             };
-            let mut optimistic = Message { guid: temp_guid.clone(), temp_guid: Some(temp_guid.clone()), date: now_ms(), error: None, ..(*failed).clone() };
+            let mut optimistic = Message { guid: temp_guid.clone(), temp_guid: Some(temp_guid.clone()), date: now_ms(), error: None, unconfirmed: false, ..(*failed).clone() };
             for attachment in optimistic.attachments.iter_mut().filter(|attachment| attachment.guid == failed.guid) {
                 attachment.guid = temp_guid.clone();
             }
@@ -3213,9 +3219,8 @@ impl MessagesStore {
         self.may_delete(chat_guid)?;
         let cleared = self.clear().await.map_err(|why| format!("Not deleted: {why}"))?;
         self.may_delete(chat_guid)?;
-        self.inner.transport.delete_chat(cleared, chat_guid).await.map_err(|error| match error {
-            TransportError::Server { .. } | TransportError::Unsent(_) => format!("Not deleted: {error}"),
-            TransportError::Queued(_) | TransportError::Network(_) => DELETE_UNCONFIRMED.to_owned(),
+        self.inner.transport.delete_chat(cleared, chat_guid).await.map_err(|error| {
+            if may_have_arrived(&error) { DELETE_UNCONFIRMED.to_owned() } else { format!("Not deleted: {error}") }
         })
     }
 
@@ -3295,12 +3300,13 @@ impl MessagesStore {
     }
 
     /// Port of `createChat`. Sets `error` and returns it on failure so the new-chat screen stays open.
-    pub async fn create_chat(&self, addresses: &[String], first_message: &str) -> Result<(), crate::transport::TransportError> {
+    pub async fn create_chat(&self, addresses: &[String], first_message: &str) -> Result<(), String> {
         let chat = match async { self.inner.transport.create_chat(self.clear().await?, addresses, first_message, None).await }.await {
             Ok(chat) => chat,
             Err(error) => {
-                self.inner.set_error(error.to_string());
-                return Err(error);
+                let why = if may_have_arrived(&error) { SEND_UNCONFIRMED.to_owned() } else { format!("Not sent: {error}") };
+                self.inner.set_error(why.clone());
+                return Err(why);
             }
         };
         let guid = chat.guid.clone();
@@ -6223,6 +6229,8 @@ mod tests {
             host: Option<String>,
             /// What it says to a deletion, instead of that it worked.
             deletion: Option<fn() -> Response>,
+            /// Takes what it has no answer to and says nothing.
+            hangs_up: bool,
             /// From this connection on the address leads to somebody else's Mac. The ones before stay open.
             moved: Option<usize>,
         }
@@ -6303,6 +6311,7 @@ mod tests {
                         let refusal = shared.lock().deletion;
                         refusal.map_or_else(|| Response::json(200, json!({ "status": 200, "message": "Successfully deleted chat!" })), |answer| answer())
                     }
+                    _ if shared.lock().hangs_up => Response::lost(),
                     _ => Response::json(404, json!({ "status": 404, "message": "Not Found" })),
                 })
                 .await;
@@ -6754,6 +6763,40 @@ mod tests {
                 assert_eq!(asked, usize::from(same), "{change}, same server: {same}");
                 store.stop().await;
             }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn what_may_have_arrived_is_told_from_what_did_not() {
+            let fixture = Fixture::new([Fate::AnswerLost]).await;
+            let store = fixture.store().await;
+            let row = |store: &MessagesStore| store.state().messages["a"].last().map(|row| (row.error.clone().unwrap_or_default(), row.unconfirmed)).unwrap();
+            store.send("a", "lost", None);
+            run_out(&store).await;
+            assert_eq!(row(&store), (SEND_UNCONFIRMED.to_owned(), true));
+            let store = relaunched(&fixture, store).await;
+            assert_eq!(row(&store), (SEND_UNCONFIRMED.to_owned(), true));
+
+            fixture.mac.lock().hangs_up = true;
+            assert_eq!(store.create_chat(&["b".into()], "hi").await, Err(SEND_UNCONFIRMED.to_owned()));
+            store.schedule_send("a", "later", now_ms() + 60_000).await;
+            assert_eq!(store.state().error.as_deref(), Some(SCHEDULE_UNCONFIRMED));
+            fixture.mac.lock().hangs_up = false;
+            assert_eq!(store.create_chat(&["b".into()], "hi").await, Err("Not sent: Not Found".to_owned()));
+            store.schedule_send("a", "later", now_ms() + 60_000).await;
+            assert_eq!(store.state().error.as_deref(), Some("Not scheduled: Not Found"));
+
+            fixture.mac.lock().account = Some("you".into());
+            store.send("a", "for me", None);
+            turn(&store).await;
+            assert_eq!(row(&store), (format!("Not sent: {MAC_OTHER}"), false));
+
+            fixture.mac.lock().account = None;
+            store.handle(TransportEvent::Server(store.transport().server_info().await.unwrap()));
+            let lost = store.state().messages["a"].iter().find(|row| row.unconfirmed).unwrap().guid.clone();
+            store.retry("a", &lost);
+            turn(&store).await;
+            assert!(!store.state().messages["a"].iter().any(|row| row.unconfirmed));
+            store.stop().await;
         }
 
         #[tokio::test(start_paused = true)]

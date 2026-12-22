@@ -898,6 +898,7 @@ pub fn to_message(raw: &RawMessage, chat_guid: Option<&str>, options: &MapOption
         sticker_for,
         effect: raw.expressive_send_style_id.clone(),
         error: (raw.error != 0).then(|| format!("Not delivered (error {})", raw.error)),
+        unconfirmed: false,
         is_audio: raw.is_audio_message.unwrap_or(false),
         group_event: if raw.item_type != 0 { parse_group_event(raw, options) } else { None },
         sender,

@@ -169,7 +169,7 @@ pub fn build_rows(messages: &[Arc<Message>], options: &BuildOptions) -> Vec<Row>
         if message.from_me {
             let state = delivery_state(message);
             let text = if state == DeliveryState::Failed {
-                Some("Not delivered".to_owned())
+                message.error.clone()
             } else if state == DeliveryState::Sending {
                 Some(if options.online { "Sending\u{2026}" } else { "Waiting for connection\u{2026}" }.to_owned())
             } else if Some(index) == last_read && message.date_read.is_some() {
@@ -196,7 +196,7 @@ pub fn build_rows(messages: &[Arc<Message>], options: &BuildOptions) -> Vec<Row>
             } else {
                 None
             };
-            receipt = text.map(|text| Receipt { text, failed: state == DeliveryState::Failed });
+            receipt = text.map(|text| Receipt { text, failed: state == DeliveryState::Failed && !message.unconfirmed });
         }
         rows.push(Row::Message(MessageRowData {
             key,
@@ -396,16 +396,23 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_send_reads_not_delivered_and_a_pending_one_waits_offline() {
-        let failed = message("x", 0, |m| {
+    fn a_send_that_ended_says_why_and_a_pending_one_waits_offline() {
+        let refused = message("w", 0, |m| {
             m.from_me = true;
-            m.error = Some("Not delivered (error 22)".into());
+            m.error = Some("Not sent: another Mac or Apple Account is connected now".into());
         });
+        let lost = message("x", 5, |m| {
+            m.from_me = true;
+            m.error = Some("Not confirmed. It may already have arrived.".into());
+            m.unconfirmed = true;
+        });
+        assert_eq!(crate::message::retry_label(&refused), "Try Again");
+        assert_eq!(crate::message::retry_label(&lost), "Send Again");
         let pending = message("y", 10, |m| {
             m.from_me = true;
             m.temp_guid = Some(m.guid.clone());
         });
-        let rows = build_rows(&[failed, pending], &BuildOptions { online: false, ..options(None) });
+        let rows = build_rows(&[refused, lost, pending], &BuildOptions { online: false, ..options(None) });
         let receipts: Vec<Option<Receipt>> = rows
             .into_iter()
             .filter_map(|row| match row {
@@ -413,8 +420,9 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(receipts[0], Some(Receipt { text: "Not delivered".into(), failed: true }));
-        assert_eq!(receipts[1], Some(Receipt { text: "Waiting for connection\u{2026}".into(), failed: false }));
+        assert_eq!(receipts[0], Some(Receipt { text: "Not sent: another Mac or Apple Account is connected now".into(), failed: true }));
+        assert_eq!(receipts[1], Some(Receipt { text: "Not confirmed. It may already have arrived.".into(), failed: false }));
+        assert_eq!(receipts[2], Some(Receipt { text: "Waiting for connection\u{2026}".into(), failed: false }));
     }
 
     #[test]
