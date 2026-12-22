@@ -160,13 +160,15 @@ function decryptDb(dbPath: string, key: Uint8Array): Uint8Array | null {
  */
 function resolveDecryptedDb(dbPaths: string[], key: Uint8Array): Uint8Array | null {
   let best: { bytes: Uint8Array; modified: number } | null = null
-  for (const candidate of dbPaths) {
-    if (!existsSync(candidate)) continue
+  const present = dbPaths.filter((candidate) => existsSync(candidate))
+  for (const candidate of present) {
     const decrypted = decryptDb(candidate, key)
     if (!decrypted) continue
     const modified = statSync(candidate).mtimeMs
     if (!best || modified > best.modified) best = { bytes: decrypted, modified }
   }
+  // findmylocateagent makes a new key whenever it makes a new store.
+  if (!best && present.length > 0) throw new Error('findmy: LocalStorage.key does not open LocalStorage.db, extract the keys again')
   return best?.bytes ?? null
 }
 

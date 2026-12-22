@@ -134,19 +134,11 @@ describe('readFriendLocations', () => {
     expect(friends).toEqual([])
   })
 
-  test('returns nothing when the key does not decrypt any candidate to a valid SQLite header', async () => {
-    const plainPath = path.join(workDir, 'plain.db')
-    buildPlainDb(plainPath)
-    const encrypted = encryptWholeFile(new Uint8Array(readFileSync(plainPath)), KEY)
-    const home = path.join(workDir, 'home2')
-    const dbPaths = candidateDbPaths(home)
-    const groupContainerPath = dbPaths[dbPaths.length - 1]!
-    mkdirSync(path.dirname(groupContainerPath), { recursive: true })
-    writeFileSync(groupContainerPath, encrypted, { mode: 0o600 })
-
-    const wrongKey = new Uint8Array(32).fill(9)
-    const friends = await readFriendLocations(dbPaths, wrongKey, path.join(workDir, 'out2.sqlite'))
-    expect(friends).toEqual([])
+  test('says so when the key does not decrypt any candidate to a valid SQLite header', async () => {
+    const dbPath = path.join(workDir, 'another-key', 'LocalStorage.db')
+    mkdirSync(path.dirname(dbPath), { recursive: true })
+    writeFileSync(dbPath, Buffer.alloc(PAGE_SIZE, 7))
+    await expect(readFriendLocations([dbPath], KEY, path.join(workDir, 'out2.sqlite'))).rejects.toThrow(/does not open/)
   })
 
   test('overlays a WAL frame written by a real SQLite connection', async () => {
