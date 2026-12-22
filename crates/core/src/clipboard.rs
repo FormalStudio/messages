@@ -3,6 +3,7 @@
 //! Linux: wl-copy / wl-paste on Wayland, xclip on X11. macOS: osascript.
 //! Windows: PowerShell.
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -42,26 +43,23 @@ async fn command_lines(cmd: &str, args: &[&str]) -> Vec<String> {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-async fn save_clipboard_image(mime: &str, bytes: &[u8]) -> Vec<PathBuf> {
+async fn save_clipboard_image(dir: &Path, mime: &str, bytes: &[u8]) -> io::Result<PathBuf> {
     if bytes.is_empty() {
-        return vec![];
+        return Err(io::Error::other("the clipboard gave nothing"));
     }
     let ext = match mime.split('/').nth(1) {
         Some("jpeg") => "jpg".to_owned(),
         Some(other) => other.to_owned(),
         None => "png".to_owned(),
     };
-    let dir = attachments_dir();
-    let _ = tokio::fs::create_dir_all(&dir).await;
+    tokio::fs::create_dir_all(dir).await?;
     let target = dir.join(format!("paste-{}.{ext}", now_ms()));
-    match tokio::fs::write(&target, bytes).await {
-        Ok(()) => vec![target],
-        Err(_) => vec![],
-    }
+    tokio::fs::write(&target, bytes).await?;
+    Ok(target)
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-async fn linux_clipboard_attachments() -> Vec<PathBuf> {
+async fn linux_clipboard_attachments(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
     let types = if wayland { command_lines("wl-paste", &["--list-types"]).await } else { command_lines("xclip", &["-selection", "clipboard", "-t", "TARGETS", "-o"]).await };
 
@@ -73,13 +71,13 @@ async fn linux_clipboard_attachments() -> Vec<PathBuf> {
         };
         let paths = parse_uri_list(&String::from_utf8_lossy(&bytes));
         if !paths.is_empty() {
-            return paths;
+            return Ok(paths);
         }
     }
 
-    let Some(image_type) = types.into_iter().find(|t| t.starts_with("image/")) else { return vec![] };
+    let Some(image_type) = types.into_iter().find(|t| t.starts_with("image/")) else { return Ok(vec![]) };
     let bytes = if wayland { command_output("wl-paste", &["--type", &image_type]).await } else { command_output("xclip", &["-selection", "clipboard", "-t", &image_type, "-o"]).await };
-    save_clipboard_image(&image_type, &bytes).await
+    Ok(vec![save_clipboard_image(dir, &image_type, &bytes).await?])
 }
 
 #[cfg(target_os = "macos")]
@@ -93,58 +91,71 @@ async fn run_osascript(script: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
-async fn mac_clipboard_attachments() -> Vec<PathBuf> {
+async fn mac_clipboard_attachments(dir: &Path) -> io::Result<Vec<PathBuf>> {
     if let Some(file_path) = run_osascript("POSIX path of (the clipboard as \u{ab}class furl\u{bb})").await {
         if !file_path.is_empty() {
-            return vec![PathBuf::from(file_path)];
+            return Ok(vec![PathBuf::from(file_path)]);
         }
     }
 
-    let dir = attachments_dir();
-    let _ = tokio::fs::create_dir_all(&dir).await;
+    let made = tokio::fs::create_dir_all(dir).await;
     let target = dir.join(format!("paste-{}.png", now_ms()));
     let script = format!(
-        "set d to the clipboard as \u{ab}class PNGf\u{bb}\nset f to open for access POSIX file \"{}\" with write permission\nwrite d to f\nclose access f",
+        "try\nset d to the clipboard as \u{ab}class PNGf\u{bb}\non error\nreturn \"\"\nend try\n\
+         try\nset f to open for access POSIX file \"{0}\" with write permission\nwrite d to f\nclose access f\nreturn \"{0}\"\n\
+         on error reason\nreturn \"{UNSAVED}\" & reason\nend try",
         target.display()
     );
-    if run_osascript(&script).await.is_none() {
-        return vec![];
-    }
-    if tokio::fs::try_exists(&target).await.unwrap_or(false) {
-        vec![target]
-    } else {
-        vec![]
-    }
+    pasted(&run_osascript(&script).await.unwrap_or_default(), made)
 }
 
 #[cfg(windows)]
-async fn windows_clipboard_attachments() -> Vec<PathBuf> {
-    let _ = tokio::fs::create_dir_all(attachments_dir()).await;
-    let target = attachments_dir().join(format!("paste-{}.png", now_ms()));
-    let script = "Add-Type -AssemblyName System.Windows.Forms, System.Drawing\n\
-if ([Windows.Forms.Clipboard]::ContainsFileDropList()) { [Windows.Forms.Clipboard]::GetFileDropList() }\n\
-elseif ([Windows.Forms.Clipboard]::ContainsImage()) {\n\
-  [Windows.Forms.Clipboard]::GetImage().Save($env:MESSAGES_TARGET, [Drawing.Imaging.ImageFormat]::Png)\n\
-  $env:MESSAGES_TARGET\n\
-}";
+async fn windows_clipboard_attachments(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let made = tokio::fs::create_dir_all(dir).await;
+    let target = dir.join(format!("paste-{}.png", now_ms()));
+    let script = format!(
+        "Add-Type -AssemblyName System.Windows.Forms, System.Drawing\n\
+if ([Windows.Forms.Clipboard]::ContainsFileDropList()) {{ [Windows.Forms.Clipboard]::GetFileDropList() }}\n\
+elseif ([Windows.Forms.Clipboard]::ContainsImage()) {{\n\
+  try {{\n\
+    [Windows.Forms.Clipboard]::GetImage().Save($env:MESSAGES_TARGET, [Drawing.Imaging.ImageFormat]::Png)\n\
+    $env:MESSAGES_TARGET\n\
+  }} catch {{ '{UNSAVED}' + $_.Exception.GetBaseException().Message }}\n\
+}}"
+    );
     let env: std::collections::HashMap<&str, String> = [("MESSAGES_TARGET", target.to_string_lossy().into_owned())].into_iter().collect();
-    let out = crate::windows::powershell(script, &env).await.unwrap_or_default();
-    out.lines().map(str::trim).filter(|line| !line.is_empty()).map(PathBuf::from).filter(|path| path.exists()).collect()
+    pasted(&crate::windows::powershell(&script, &env).await.unwrap_or_default(), made)
 }
 
-/// Saves whatever the clipboard holds, files or an image, into the attachment cache and returns local paths. Empty when the clipboard holds only text.
-pub async fn clipboard_attachments() -> Vec<PathBuf> {
+/// What the scripts print before the reason when there is an image and it could not be written.
+#[cfg(any(test, windows, target_os = "macos"))]
+const UNSAVED: &str = "unsaved: ";
+
+/// The files a script printed, one per line. A folder that could not be `made` is why an image
+/// was not written, and says more than the script does.
+#[cfg(any(test, windows, target_os = "macos"))]
+fn pasted(printed: &str, made: io::Result<()>) -> io::Result<Vec<PathBuf>> {
+    if let Some(reason) = printed.trim().strip_prefix(UNSAVED) {
+        made?;
+        return Err(io::Error::other(reason.to_owned()));
+    }
+    Ok(printed.lines().map(str::trim).filter(|line| !line.is_empty()).map(PathBuf::from).filter(|path| path.exists()).collect())
+}
+
+/// Local paths of what the clipboard holds: its files, or its image, saved in `dir`. Empty when
+/// it holds neither, and an error when it holds an image that could not be saved.
+pub async fn clipboard_attachments(dir: PathBuf) -> io::Result<Vec<PathBuf>> {
     #[cfg(windows)]
     {
-        windows_clipboard_attachments().await
+        windows_clipboard_attachments(&dir).await
     }
     #[cfg(target_os = "macos")]
     {
-        mac_clipboard_attachments().await
+        mac_clipboard_attachments(&dir).await
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        linux_clipboard_attachments().await
+        linux_clipboard_attachments(&dir).await
     }
 }
 
@@ -354,6 +365,27 @@ mod tests {
         let uri = format!("file://{}", utf8_percent_encode(&existing.to_string_lossy(), ENCODE_URI_SAFE));
         let text = format!("# a comment\n\n{uri}\n");
         assert_eq!(parse_uri_list(&text), vec![existing]);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn an_image_that_cannot_be_saved_is_an_error() {
+        let dir = crate::testing::temp_dir("paste");
+        let saved = save_clipboard_image(&dir.join("new"), "image/jpeg", b"pixels").await.unwrap();
+        assert_eq!((saved.extension().unwrap().to_str(), std::fs::read(&saved).unwrap()), (Some("jpg"), b"pixels".to_vec()));
+        assert!(save_clipboard_image(&saved, "image/png", b"pixels").await.is_err());
+        assert!(save_clipboard_image(&dir, "image/png", b"").await.is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reads_what_a_clipboard_script_printed() {
+        let file = existing_file();
+        assert_eq!(pasted(&format!("{}\r\n/no/such/file\r\n", file.display()), Ok(())).unwrap(), [file]);
+        assert!(pasted("", Err(io::Error::other("no folder"))).unwrap().is_empty());
+        let unsaved = format!("{UNSAVED}the disk is full\r\n");
+        assert_eq!(pasted(&unsaved, Ok(())).unwrap_err().to_string(), "the disk is full");
+        assert_eq!(pasted(&unsaved, Err(io::Error::other("no folder"))).unwrap_err().to_string(), "no folder");
     }
 
     #[tokio::test]

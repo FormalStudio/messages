@@ -291,18 +291,25 @@ impl Composer {
     }
 
     fn paste_attachments(&mut self, cx: &mut Context<Self>) {
-        crate::rt::spawn_for(cx.weak_entity(), messages_core::clipboard::clipboard_attachments(), |this, paths, cx| {
-            if paths.is_empty() {
-                this.clipboard_notice = true;
-                let weak = cx.weak_entity();
-                crate::rt::after(std::time::Duration::from_millis(2500), move |cx| {
-                    weak.update(cx, |this, cx| {
-                        this.clipboard_notice = false;
-                        cx.notify();
+        let pasted = messages_core::clipboard::clipboard_attachments(self.dir.clone());
+        crate::rt::spawn_for(cx.weak_entity(), pasted, |this, pasted, cx| {
+            match pasted {
+                Ok(paths) if paths.is_empty() => {
+                    this.clipboard_notice = true;
+                    let weak = cx.weak_entity();
+                    crate::rt::after(std::time::Duration::from_millis(2500), move |cx| {
+                        weak.update(cx, |this, cx| {
+                            this.clipboard_notice = false;
+                            cx.notify();
+                        });
                     });
-                });
-            } else {
-                this.stage_files(paths, cx);
+                }
+                Ok(paths) => this.stage_files(paths, cx),
+                Err(error) => {
+                    if let Some(store) = bridge::store(cx) {
+                        store.report(format!("Not attached: the image could not be saved ({error})"));
+                    }
+                }
             }
             cx.notify();
         });
@@ -887,7 +894,9 @@ impl Render for Composer {
                 h_flex().pl(px(10.)).pr(px(11.)).py(px(11.)).items_end().child(extras).child(
                     composer("composer", &self.draft)
                         .placeholder(placeholder)
-                        .when(is_editing, |composer| composer.send_icon(Icon::CircleCheck, "Save Edit"))
+                        .when(is_editing, |composer| {
+                            composer.send_icon(Icon::symbolic("object-select-symbolic", Icon::CircleCheck), "Save Edit")
+                        })
                         .when_some(sms_fill, |composer, fill| composer.send_fill(fill))
                         .flex_1()
                         .on_event(cx.listener(|this, e: &ComposerEvent, window, cx| this.event(e, window, cx))),
@@ -923,6 +932,8 @@ mod tests {
         let run = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &format!("composer::tests::{name}")])
             .env(RUN, &dir)
+            .env("PATH", format!("{}:{}", dir.join("bin").display(), std::env::var("PATH").unwrap_or_default()))
+            .env("WAYLAND_DISPLAY", "none")
             .output()
             .unwrap();
         std::fs::remove_dir_all(&dir).ok();
@@ -1020,6 +1031,41 @@ mod tests {
         fixture.until("the send", |fixture| fixture.sent(FIRST, "look at these") == (1, 2));
         assert_eq!(fixture.draft(), (String::new(), 0));
         assert_eq!(std::fs::read_dir(dir.join("images")).unwrap().count(), 2);
+    }
+
+    /// `wl-paste` is a script of the test's own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_clipboard_image_that_cannot_be_saved_says_so_and_keeps_the_draft() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(dir) = alone("a_clipboard_image_that_cannot_be_saved_says_so_and_keeps_the_draft") else { return };
+        let script = dir.join("bin/wl-paste");
+        let clipboard = |types: &str| {
+            let _ = std::fs::create_dir(dir.join("bin"));
+            let body = format!("#!/bin/sh\n[ \"$1\" = --list-types ] && echo {types} || printf pixels\n");
+            std::fs::write(&script, body).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let in_the_way = dir.join("a file");
+        std::fs::write(&in_the_way, b"").unwrap();
+        let mut fixture = Fixture::new(&in_the_way);
+        fixture.write("look at these");
+
+        clipboard("image/png");
+        fixture.with(|composer, cx| composer.paste_attachments(cx));
+        fixture.until("the error", |fixture| !fixture.error().is_empty());
+        assert!(fixture.error().starts_with("Not attached: the image could not be saved ("), "{}", fixture.error());
+        assert!(!fixture.with(|composer, _| composer.clipboard_notice));
+        assert_eq!(fixture.draft(), ("look at these".to_owned(), 2));
+
+        fixture.with(|composer, _| composer.dir = dir.join("images"));
+        fixture.with(|composer, cx| composer.paste_attachments(cx));
+        fixture.until("the image", |fixture| fixture.draft().1 == 3);
+
+        clipboard("text/plain");
+        fixture.with(|composer, cx| composer.paste_attachments(cx));
+        fixture.until("the notice", |fixture| fixture.with(|composer, _| composer.clipboard_notice));
+        assert_eq!(fixture.draft(), ("look at these".to_owned(), 3));
     }
 
     #[test]
