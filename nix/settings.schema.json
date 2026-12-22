@@ -29,22 +29,28 @@
       "x-nd-reload": "restart"
     },
     "agent_url": {
-      "description": "The Mac agent for Find My and shared pins, for example `http://192.168.1.20:1236`. Its\ntoken comes from `config.json` or `MESSAGES_AGENT_TOKEN`.",
+      "description": "The Mac agent for Find My and shared pins, for example `http://192.168.1.20:1236`. Its\ntoken comes from `agent_token_file`, `config.json` or `MESSAGES_AGENT_TOKEN`.",
       "type": "string",
       "default": "",
       "x-nd-order": 4
+    },
+    "agent_token_file": {
+      "description": "A file that holds the Mac agent's token, for a secret manager that writes it. It wins over\nthe other two.",
+      "type": "string",
+      "default": "",
+      "x-nd-order": 5
     },
     "assistant_model": {
       "description": "CanaryLLM model for summaries, translations and transcripts, as `provider/model`. Empty\nuses the default.",
       "type": "string",
       "default": "",
-      "x-nd-order": 5
+      "x-nd-order": 6
     },
     "translate_to": {
       "description": "Language translations go into. Empty follows the system language.",
       "type": "string",
       "default": "",
-      "x-nd-order": 6
+      "x-nd-order": 7
     }
   },
   "additionalProperties": false

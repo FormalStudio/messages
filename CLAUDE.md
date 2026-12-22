@@ -111,7 +111,9 @@ saved cursor.
 
 `apps/mac-agent` (`@messages/mac-agent`) runs on the Mac as a launchd user
 agent (`scripts/install-mac-agent.sh`, label `es.canarycoders.messages.agent`,
-port 1236, token in `~/.config/messages/agent.json`). It decrypts the Find My
+port 1236, token in `~/.config/messages/agent.json` or in the file its `tokenFile`
+names). The client's `agent_token_file` setting reads the same kind of file, so a host
+spec can hand one secret to both. It decrypts the Find My
 caches with keys from `~/.config/messages/findmy/` and serves
 `/findmy/friends` and `/findmy/devices`; `/health` says which keys exist and
 whether Find My is running. It also keeps `~/.config/messages/prefs.json`, the

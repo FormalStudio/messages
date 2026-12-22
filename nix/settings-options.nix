@@ -15,7 +15,8 @@ in
   notifications = opt t.bool "Show a notification for messages that arrive while Messages is in the background.\n\nThe app's default is `true`; leave unset to keep it.";
   tray = opt t.bool "Keep an item in the menu bar or tray with the unread count.\n\nThe app's default is `true`; leave unset to keep it.";
   demo = opt t.bool "Run on the built-in fixtures instead of a server.\n\nThe app's default is `false`; leave unset to keep it.";
-  agent_url = opt t.str "The Mac agent for Find My and shared pins, for example `http://192.168.1.20:1236`. Its\ntoken comes from `config.json` or `MESSAGES_AGENT_TOKEN`.\n\nThe app's default is `\"\"`; leave unset to keep it.";
+  agent_url = opt t.str "The Mac agent for Find My and shared pins, for example `http://192.168.1.20:1236`. Its\ntoken comes from `agent_token_file`, `config.json` or `MESSAGES_AGENT_TOKEN`.\n\nThe app's default is `\"\"`; leave unset to keep it.";
+  agent_token_file = opt t.str "A file that holds the Mac agent's token, for a secret manager that writes it. It wins over\nthe other two.\n\nThe app's default is `\"\"`; leave unset to keep it.";
   assistant_model = opt t.str "CanaryLLM model for summaries, translations and transcripts, as `provider/model`. Empty\nuses the default.\n\nThe app's default is `\"\"`; leave unset to keep it.";
   translate_to = opt t.str "Language translations go into. Empty follows the system language.\n\nThe app's default is `\"\"`; leave unset to keep it.";
 }

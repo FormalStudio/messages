@@ -21,6 +21,8 @@ class BodyTooLargeError extends Error {}
 
 interface AgentConfig {
   token: string
+  /** Holds the token in place of `token`, for a secret manager that writes it. */
+  tokenFile?: string
   port: number
   host: string
   /** Keeps FindMy.app running hidden, which is the only thing that keeps its caches current. Set false to leave the app alone. */
@@ -30,14 +32,18 @@ interface AgentConfig {
 const configDir = path.join(homedir(), '.config', 'messages')
 const configPath = path.join(configDir, 'agent.json')
 
-async function loadOrCreateConfig(): Promise<AgentConfig> {
+export async function loadOrCreateConfig(configPath: string): Promise<AgentConfig> {
   const file = Bun.file(configPath)
   if (await file.exists()) {
     const stored = (await file.json()) as Partial<AgentConfig>
-    if (stored.token) return { token: stored.token, port: stored.port ?? 1236, host: stored.host ?? '0.0.0.0', keepFindMyOpen: stored.keepFindMyOpen ?? true }
+    // Thrown rather than replaced with a fresh token: no client would know that one, and launchd
+    // starts the agent again once the file is there.
+    const token = stored.tokenFile ? (await Bun.file(stored.tokenFile).text()).trim() : stored.token
+    if (stored.tokenFile && !token) throw new Error(`mac-agent: ${stored.tokenFile} is empty`)
+    if (token) return { token, port: stored.port ?? 1236, host: stored.host ?? '0.0.0.0', keepFindMyOpen: stored.keepFindMyOpen ?? true }
   }
   const config: AgentConfig = { token: randomBytes(32).toString('hex'), port: 1236, host: '0.0.0.0', keepFindMyOpen: true }
-  await mkdir(configDir, { recursive: true, mode: 0o700 })
+  await mkdir(path.dirname(configPath), { recursive: true, mode: 0o700 })
   await Bun.write(configPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 })
   console.log(`mac-agent: wrote a new config (with a fresh token) to ${configPath}`)
   return config
@@ -118,7 +124,7 @@ function prefsResponse(prefs: { chats: unknown; gifs: unknown }): Response {
 }
 
 export async function startAgent(): Promise<ReturnType<typeof Bun.serve>> {
-  const config = await loadOrCreateConfig()
+  const config = await loadOrCreateConfig(configPath)
   if (config.keepFindMyOpen !== false) keepFindMyOpen()
   const snapshots = new SnapshotCache(mapKitRenderer(path.join(configDir, 'bin')))
 

@@ -150,7 +150,8 @@ also holds per-chat pins and mutes):
 ```
 
 Environment overrides for the secrets: `MESSAGES_SERVER_PASSWORD`,
-`MESSAGES_AGENT_TOKEN`, `MESSAGES_KLIPY_KEY`, `MESSAGES_CANARYLLM_KEY`.
+`MESSAGES_AGENT_TOKEN`, `MESSAGES_KLIPY_KEY`, `MESSAGES_CANARYLLM_KEY`. The agent token can
+also come from a file, named by `agent_token_file` in `config.toml`.
 
 The first launch after the GPUI build (app id `es.canarycoders.messages`) moves the server,
 agent and notification settings out of `config.json` into `config.toml`; caches stay where
@@ -168,8 +169,18 @@ snapshots, and pins, mutes and GIF favorites synced across clients.
    (port 1236, token in `~/.config/messages/agent.json`).
 2. For Find My: boot with SIP off and
    `sudo nvram boot-args="amfi_get_out_of_my_way=1"`, then run
-   `scripts/findmy-keys-mac.sh` once to extract the keys.
-3. Add `agent` to the client config as above.
+   `scripts/findmy-keys-mac.sh` once to extract the keys. A Mac that was set up again
+   needs new ones: `/findmy/friends` then answers that the key does not open the database.
+3. Set `agent_url` and give the client the token, as above.
+
+To run it from a configuration manager, start `apps/mac-agent/src/agent.ts` with bun (it
+has no dependencies to install) and write `agent.json` yourself. `tokenFile` names a file
+that holds the token, so the same secret can go to `agent_token_file` on the clients. Over
+Tailscale in userspace mode the agent only has to listen on loopback:
+
+```json
+{ "tokenFile": "/var/run/secrets/messages-agent", "port": 1236, "host": "127.0.0.1", "keepFindMyOpen": false }
+```
 
 ## Keyboard
 

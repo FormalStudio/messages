@@ -22,6 +22,7 @@ _KEYS = {
     "tray": {"t": "bool"},
     "demo": {"t": "bool"},
     "agent_url": {"t": "str"},
+    "agent_token_file": {"t": "str"},
     "assistant_model": {"t": "str"},
     "translate_to": {"t": "str"},
 }

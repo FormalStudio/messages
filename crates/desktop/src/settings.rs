@@ -25,8 +25,11 @@ pub struct MessagesSettings {
     #[settings(reload = "restart")]
     pub demo: bool,
     /// The Mac agent for Find My and shared pins, for example `http://192.168.1.20:1236`. Its
-    /// token comes from `config.json` or `MESSAGES_AGENT_TOKEN`.
+    /// token comes from `agent_token_file`, `config.json` or `MESSAGES_AGENT_TOKEN`.
     pub agent_url: String,
+    /// A file that holds the Mac agent's token, for a secret manager that writes it. It wins over
+    /// the other two.
+    pub agent_token_file: String,
     /// CanaryLLM model for summaries, translations and transcripts, as `provider/model`. Empty
     /// uses the default.
     pub assistant_model: String,
@@ -42,6 +45,7 @@ impl Default for MessagesSettings {
             tray: true,
             demo: false,
             agent_url: String::new(),
+            agent_token_file: String::new(),
             assistant_model: String::new(),
             translate_to: String::new(),
         }
@@ -61,7 +65,10 @@ impl MessagesSettings {
         }
         let agent = self.agent_url.trim().trim_end_matches('/');
         if !agent.is_empty() {
-            let token = config.agent.as_ref().map(|a| a.token.clone()).unwrap_or_default();
+            let token = self
+                .agent_token()
+                .or_else(|| config.agent.as_ref().map(|a| a.token.clone()))
+                .unwrap_or_default();
             config.agent = Some(AgentConfig { url: agent.to_owned(), token });
         }
         if let Some(llm) = config.canaryllm.as_mut() {
@@ -73,6 +80,20 @@ impl MessagesSettings {
             }
         }
         config
+    }
+
+    fn agent_token(&self) -> Option<String> {
+        let file = self.agent_token_file.trim();
+        if file.is_empty() {
+            return None;
+        }
+        match std::fs::read_to_string(file) {
+            Ok(token) => Some(token.trim().to_owned()).filter(|token| !token.is_empty()),
+            Err(error) => {
+                tracing::warn!("settings: agent_token_file {file}: {error}");
+                None
+            }
+        }
     }
 }
 
@@ -151,6 +172,26 @@ mod tests {
         assert_eq!(config.server, Some(ServerConfig { url: "http://mac:1234".into(), password: "pw".into() }));
         assert!(!config.notifications);
         assert_eq!(config.canaryllm.and_then(|c| c.model).as_deref(), Some("openai/gpt-5"));
+    }
+
+    #[test]
+    fn the_agent_token_comes_from_its_file_when_there_is_one() {
+        let file = std::env::temp_dir().join(format!("messages-agent-token-{}", std::process::id()));
+        let settings = MessagesSettings {
+            agent_url: "http://mac:1236/".into(),
+            agent_token_file: file.to_string_lossy().into_owned(),
+            ..MessagesSettings::default()
+        };
+        let stored = || Config {
+            agent: Some(AgentConfig { url: "http://old:1".into(), token: "stored".into() }),
+            ..Config::default()
+        };
+        let agent = |token: &str| Some(AgentConfig { url: "http://mac:1236".into(), token: token.into() });
+        assert_eq!(settings.apply_to(stored()).agent, agent("stored"), "no file yet");
+        std::fs::write(&file, "from-the-file\n").expect("write token");
+        assert_eq!(settings.apply_to(stored()).agent, agent("from-the-file"));
+        assert_eq!(settings.apply_to(Config::default()).agent, agent("from-the-file"));
+        std::fs::remove_file(&file).ok();
     }
 
     /// The committed schema and the Nix options generated from it match this struct. Run with
