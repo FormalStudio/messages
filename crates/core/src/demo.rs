@@ -938,14 +938,18 @@ impl Transport for DemoTransport {
         self.inner.send_text(chat_guid, text, options).await
     }
 
-    async fn send_attachment(&self, chat_guid: &str, path: &Path, options: SendAttachmentOptions) -> TransportResult<Message> {
+    async fn prepare_attachment(&self, path: &Path) -> TransportResult<Upload> {
+        Upload::open(path).await.map_err(|error| TransportError::Unsent(error.to_string()))
+    }
+
+    async fn send_attachment(&self, chat_guid: &str, upload: Upload, options: SendAttachmentOptions) -> TransportResult<Message> {
         let chat = self.inner.chat(chat_guid)?;
+        let Upload { path, length: bytes, .. } = upload;
         let name = options
             .name
             .clone()
             .or_else(|| path.file_name().map(|name| name.to_string_lossy().into_owned()))
             .unwrap_or_else(|| "attachment".into());
-        let bytes = tokio::fs::metadata(path).await.map(|meta| meta.len()).unwrap_or(0);
         let guid = self.inner.next_guid();
         let seq = self.inner.state.lock().seq;
         let message = Message {
@@ -958,13 +962,13 @@ impl Transport for DemoTransport {
             attachments: vec![Attachment {
                 guid: format!("demo-upload-{seq}"),
                 name,
-                mime: mime_for_path(path),
+                mime: mime_for_path(&path),
                 bytes,
                 width: None,
                 height: None,
                 measured: false,
                 is_sticker: false,
-                local_path: Some(path.to_owned()),
+                local_path: Some(path),
                 hidden: false,
                 duration_ms: None,
             }],

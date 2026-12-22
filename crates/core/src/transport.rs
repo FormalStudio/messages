@@ -115,6 +115,23 @@ pub struct SendTextOptions {
     pub temp_guid: Option<String>,
 }
 
+/// A file that is open and as large as it is going to be, so that nothing but the network
+/// is left to wait for.
+#[derive(Debug)]
+pub struct Upload {
+    pub path: PathBuf,
+    pub file: tokio::fs::File,
+    pub length: u64,
+}
+
+impl Upload {
+    pub async fn open(path: &Path) -> std::io::Result<Self> {
+        let file = tokio::fs::File::open(path).await?;
+        let length = file.metadata().await?.len();
+        Ok(Self { path: path.to_owned(), file, length })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SendAttachmentOptions {
     pub name: Option<String>,
@@ -206,7 +223,10 @@ pub trait Transport: Send + Sync + 'static {
     async fn refresh_contacts(&self) -> TransportResult<()>;
 
     async fn send_text(&self, chat_guid: &str, text: &str, options: SendTextOptions) -> TransportResult<Message>;
-    async fn send_attachment(&self, chat_guid: &str, path: &Path, options: SendAttachmentOptions) -> TransportResult<Message>;
+    /// Opens the file, and makes a smaller one first where the server would refuse it. Sends
+    /// nothing, and can take as long as the disk does.
+    async fn prepare_attachment(&self, path: &Path) -> TransportResult<Upload>;
+    async fn send_attachment(&self, chat_guid: &str, upload: Upload, options: SendAttachmentOptions) -> TransportResult<Message>;
     /// Downloads into the attachment cache when needed and returns the shared local path.
     async fn attachment_path(&self, attachment_guid: &str, options: AttachmentPathOptions) -> TransportResult<PathBuf>;
 

@@ -1044,10 +1044,8 @@ fn service_name(service: Service) -> &'static str {
     }
 }
 
-async fn file_part(path: &Path, name: String) -> TransportResult<reqwest::multipart::Part> {
-    let file = tokio::fs::File::open(path).await.map_err(unreadable)?;
-    let length = file.metadata().await.map_err(unreadable)?.len();
-    Ok(reqwest::multipart::Part::stream_with_length(file, length).file_name(name))
+fn file_part(upload: Upload, name: String) -> reqwest::multipart::Part {
+    reqwest::multipart::Part::stream_with_length(upload.file, upload.length).file_name(name)
 }
 
 fn file_name(path: &Path) -> String {
@@ -1256,11 +1254,15 @@ impl Transport for BlueBubblesTransport {
         Ok(self.inner.map_message(&raw, Some(chat_guid)).await)
     }
 
-    async fn send_attachment(&self, chat_guid: &str, path: &Path, options: SendAttachmentOptions) -> TransportResult<Message> {
-        let name = options.name.unwrap_or_else(|| file_name(path));
-        let upload = crate::image::fit_gif_for_send(path, &self.inner.attachments_dir).await;
+    async fn prepare_attachment(&self, path: &Path) -> TransportResult<Upload> {
+        let fitted = crate::image::fit_gif_for_send(path, &self.inner.attachments_dir).await;
+        Upload::open(&fitted).await.map_err(unreadable)
+    }
+
+    async fn send_attachment(&self, chat_guid: &str, upload: Upload, options: SendAttachmentOptions) -> TransportResult<Message> {
+        let name = options.name.unwrap_or_else(|| file_name(&upload.path));
         let mut form = reqwest::multipart::Form::new()
-            .part("attachment", file_part(&upload, name.clone()).await?)
+            .part("attachment", file_part(upload, name.clone()))
             .text("chatGuid", chat_guid.to_owned())
             .text("method", self.inner.send_method())
             .text("name", name);
@@ -1412,7 +1414,7 @@ impl Transport for BlueBubblesTransport {
     }
 
     async fn set_group_icon(&self, chat_guid: &str, path: &Path) -> TransportResult<()> {
-        let form = reqwest::multipart::Form::new().part("icon", file_part(path, file_name(path)).await?);
+        let form = reqwest::multipart::Form::new().part("icon", file_part(Upload::open(path).await.map_err(unreadable)?, file_name(path)));
         self.inner.request_within::<IgnoredAny>(reqwest::Method::POST, &format!("/chat/{}/icon", enc(chat_guid)), &[], Body::Form(form), TRANSFER_TIMEOUT).await?;
         self.inner.forget_chat_icon(chat_guid).await;
         Ok(())

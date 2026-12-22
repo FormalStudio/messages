@@ -113,6 +113,7 @@ What happens in every state (`-` is nothing, "waits" is `Attempted` until its de
 | Refusal (4xx, 5xx with an envelope) | - | Failed, attempted | - | - | - |
 | "Already queued", redirect, lost or partial answer, timeout, success nobody can read | - | waits | - | - | - |
 | Connection never made, file unreadable (`Unsent`) | - | Queued, again after 2, 4 and 6 s, then Failed, never left | - | - | - |
+| The file of an attachment hangs, or its GIF takes for ever to shrink | its own chat waits, the others go on; Failed, never left, after five minutes | - | - | - | - |
 | Echo with our temp guid | a row of its own | confirmed | confirmed | confirmed | a row of its own |
 | Echo without it | a row of its own | a row of its own | a row of its own | a row of its own | a row of its own |
 | Online | who the server is, then sent; retries start over | - | - | - | - |
@@ -139,7 +140,9 @@ What happens in every state (`-` is nothing, "waits" is `Attempted` until its de
 connection of its own says when that connection was not made: sends have a client that
 follows no redirect, reuses no connection and repeats nothing (`sending_client`).
 Nothing in a thread tells mine from another device's, so there is no lookup after a lost
-answer. `flush_outbox` sends and runs only while there is a connection;
+answer. An attachment is opened, and a large GIF shrunk, on a task beside the queue
+(`prepare`, `Transport::prepare_attachment`), so nothing but the network is left to wait
+for once its turn comes. `flush_outbox` sends and runs only while there is a connection;
 `watch_deadlines` ends what ran out of time and needs none. A send carries the
 `ServerIdentity` it was written for, the iCloud account and the name of the Mac, and
 `verify` asks the server who it is right before each send: neither a tunnel that leads

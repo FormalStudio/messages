@@ -270,7 +270,8 @@ pub async fn fit_gif_for_send(source: &Path, dir: &Path) -> std::path::PathBuf {
     if tokio::fs::create_dir_all(dir).await.is_err() {
         return source.to_owned();
     }
-    let part = target.with_extension("gif.part");
+    // The same GIF can be on its way to two chats.
+    let part = Part(target.with_extension(format!("{:x}.part", fastrand::u64(..))));
     let mut fitted = false;
     for (fps, side) in GIF_STEPS {
         let mut filters = Vec::new();
@@ -285,7 +286,7 @@ pub async fn fit_gif_for_send(source: &Path, dir: &Path) -> std::path::PathBuf {
             .args(["-y", "-v", "error", "-i"])
             .arg(source)
             .args(["-filter_complex", &filters.join(","), "-f", "gif"])
-            .arg(&part)
+            .arg(&part.0)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -293,7 +294,7 @@ pub async fn fit_gif_for_send(source: &Path, dir: &Path) -> std::path::PathBuf {
             .status()
             .await;
         let Ok(status) = status else { break };
-        let Ok(encoded) = tokio::fs::metadata(&part).await else { break };
+        let Ok(encoded) = tokio::fs::metadata(&part.0).await else { break };
         if !status.success() {
             break;
         }
@@ -302,11 +303,19 @@ pub async fn fit_gif_for_send(source: &Path, dir: &Path) -> std::path::PathBuf {
             break;
         }
     }
-    if fitted && tokio::fs::rename(&part, &target).await.is_ok() {
+    if fitted && tokio::fs::rename(&part.0, &target).await.is_ok() {
         return target;
     }
-    let _ = tokio::fs::remove_file(&part).await;
     source.to_owned()
+}
+
+/// Gone with whoever was writing it, who can be given up on halfway.
+struct Part(std::path::PathBuf);
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// Reads at most the first 256 KiB. Accepts a path or a `data:` URL.
@@ -422,7 +431,7 @@ mod tests {
         let fitted = fit_gif_for_send(&source, &out).await;
         assert_ne!(fitted, source);
         assert!(std::fs::metadata(&fitted).unwrap().len() <= GIF_SEND_BUDGET);
-        assert!(!fitted.with_extension("gif.part").exists());
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
         assert_eq!(fit_gif_for_send(&source, &out).await, fitted);
     }
 
