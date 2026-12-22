@@ -37,7 +37,7 @@ use crate::findmy::{FriendLocation, normalize_address};
 use crate::gifs::{Gif, GifFavorite, merge_gif_favorites};
 use crate::locks::{InnerMutex, InnerRwLock, Outer};
 use crate::model::{
-    Attachment, Capabilities, Chat, Contact, FocusStatus, Handle, Likeness, Message, Millis, ScheduledMessage, ServerIdentity, ServerInfo, Service, Tapback,
+    Attachment, Capabilities, Chat, Contact, FocusStatus, Handle, Message, Millis, ScheduledMessage, ServerIdentity, ServerInfo, Service, Tapback,
     TapbackKind, capabilities_for, handle_name,
 };
 use crate::transport::{
@@ -357,8 +357,6 @@ const TYPING_IDLE_MS: u64 = 3000;
 const TYPING_SHOWN_MAX_MS: u64 = 60_000;
 const CONNECT_RETRY_MS: u64 = 2000;
 const CONNECT_RETRY_MAX_MS: u64 = 30_000;
-const SEND_ATTEMPTS: u32 = 4;
-const SEND_RETRY_MS: u64 = 2000;
 /// How long the disk, or ffmpeg with a large GIF, gets to have an attachment ready.
 const PREPARE_LIMIT: Duration = Duration::from_secs(5 * 60);
 /// How often the deadline of a send whose fate is not known is looked at: a machine that slept has the wall clock move on alone.
@@ -369,10 +367,10 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 const CACHE_UNREADABLE: &str = "What this computer had saved could not be read. Messages that were still waiting to be sent are lost.";
 const DELETE_UNSENT: &str = "Not deleted: this conversation has a message that is not sent yet. Send it or delete it first.";
 const DELETE_OFFLINE: &str = "Not deleted: there is no connection to the Mac.";
-const DELETE_ELSEWHERE: &str = "Not deleted: another Mac or Apple Account is connected now.";
 const DELETE_UNCONFIRMED: &str = "The Mac did not say whether it deleted this conversation. It stays here until the next update.";
-const SEND_FOR_ANOTHER: &str = "Not sent: this message was written for another Mac or Apple Account. Try again to send it from this one.";
-const SEND_FOR_UNKNOWN: &str = "Not sent: this message does not say which Mac it was written for. Try again to send it from this one.";
+const MAC_OTHER: &str = "another Mac or Apple Account is connected now";
+const MAC_SILENT: &str = "the Mac does not say which Apple Account it uses";
+const MAC_UNKNOWN: &str = "nothing says which Mac and Apple Account it was meant for";
 const SEND_UNPREPARED: &str = "Not sent: the file took too long to read. Try again, or delete it.";
 const SEND_UNCONFIRMED: &str = "The Mac did not confirm this message. Check the conversation before sending it again.";
 const DRAFT_SYNC_DEBOUNCE_MS: u64 = 2000;
@@ -632,8 +630,12 @@ impl SendState {
         matches!(self, SendState::Unconfirmed | SendState::Failed { .. })
     }
 
+    fn never_left(why: impl std::fmt::Display) -> Self {
+        SendState::Failed { error: format!("Not sent: {why}"), attempted: false }
+    }
+
     fn unsaved(error: &std::io::Error) -> Self {
-        SendState::Failed { error: format!("Not sent: the message could not be saved first ({error})"), attempted: false }
+        Self::never_left(format_args!("the message could not be saved first ({error})"))
     }
 
     /// What the row says under a send that is over.
@@ -659,18 +661,15 @@ pub(crate) struct OutboxItem {
     send: Outgoing,
     #[serde(default = "SendState::untold")]
     state: SendState,
-    /// Who was to send it. Without one it is never sent on its own accord.
+    /// Who was to send it. Without one it is never sent.
     #[serde(default)]
-    account: Option<ServerIdentity>,
-    /// Being written down as attempted: no request exists yet. Not on disk, where it can only be found after a crash.
+    identity: Option<ServerIdentity>,
+    /// Written down as attempted and still being checked: no request exists yet. Not on disk, where it can only be found after a crash.
     #[serde(skip)]
     writing: bool,
-    /// Requests in a row that never left.
+    /// Tried again, and the server is being asked who it is now.
     #[serde(skip)]
-    unsent: u32,
-    /// Not looked at again before this.
-    #[serde(skip)]
-    due: Option<tokio::time::Instant>,
+    rebinding: bool,
 }
 
 impl OutboxItem {
@@ -699,8 +698,8 @@ enum Turn {
     /// Has its file made ready, beside the queue.
     Prepare(OutboxItem, PathBuf),
     Send(OutboxItem),
-    /// Until then, or until something changes.
-    Wait(Option<tokio::time::Instant>),
+    /// Until something changes.
+    Wait,
     Rest,
 }
 
@@ -886,10 +885,8 @@ struct Private {
     watching: bool,
     /// The send whose request is under way. The request has a time limit of its own.
     in_flight: Option<String>,
-    /// Counts what the transport says about the connection, so two moments of one connection can be told from two.
-    link: u64,
-    /// Who the server last said it is.
-    account: Option<ServerIdentity>,
+    /// The one the server last named.
+    account: Option<String>,
     /// Whether a pass has completed since the connection last came up.
     caught_up: bool,
     /// Per chat with pages on their way: how many, and what the sweep found
@@ -1181,7 +1178,7 @@ impl MessagesStore {
                 private.announced.insert(&guid);
             }
             private.read_locally = std::mem::take(&mut cached.read_at);
-            private.account = cached.account.take();
+            private.account = cached.icloud_account.take();
         }
         *self.inner.directory.write() = Arc::new(ContactIndex::new(&contacts));
         self.inner.update(|state, events| {
@@ -1340,13 +1337,9 @@ impl MessagesStore {
     }
 
     fn know_server(&self, info: ServerInfo) {
-        {
-            let mut private = self.inner.private.lock();
-            let here = info.identity();
-            // What is written while the server leaves out who it is was written for the last one that said.
-            if private.account.as_ref().is_none_or(|known| known.compare(&here) != Likeness::Silent) {
-                private.account = Some(here);
-            }
+        // What is written while the server names none was written for the last one it named.
+        if let Some(account) = &info.icloud_account {
+            self.inner.private.lock().account = Some(account.clone());
         }
         self.inner.update(|state, events| {
             if state.server.as_ref() == Some(&info) {
@@ -1563,15 +1556,8 @@ impl MessagesStore {
                         state.connection_error = connection_error;
                         push_event(events, StoreEvent::Connection);
                     }
-                    // With the status, so that no send finds one without the other.
-                    let mut private = self.inner.private.lock();
-                    private.link += 1;
                     if status != ConnectionStatus::Online {
-                        private.caught_up = false;
-                    } else if was_offline {
-                        for item in private.outbox.iter_mut().filter(|item| item.state == SendState::Queued) {
-                            (item.due, item.unsent) = (None, 0);
-                        }
+                        self.inner.private.lock().caught_up = false;
                     }
                     was_offline
                 });
@@ -2539,11 +2525,11 @@ impl MessagesStore {
     fn enqueue(&self, optimistic: Message, send: Outgoing) {
         let temp_guid = optimistic.guid.clone();
         self.inner.update(|state, events| self.inner.push_send(state, events, optimistic, send));
-        self.send_queued(temp_guid);
+        self.send_queued(temp_guid, false);
     }
 
     /// Puts a send that was just queued on disk, and then on its way.
-    fn send_queued(&self, temp_guid: String) {
+    fn send_queued(&self, temp_guid: String, again: bool) {
         let store = self.clone();
         self.spawn(async move {
             if let Err(error) = store.inner.save().await {
@@ -2551,6 +2537,8 @@ impl MessagesStore {
                 if let Some(queued) = queued {
                     store.conclude(&queued, SendState::unsaved(&error));
                 }
+            } else if again {
+                store.rebind(&temp_guid).await;
             }
             store.flush_outbox().await;
         });
@@ -2577,10 +2565,7 @@ impl MessagesStore {
             match self.next_turn() {
                 Turn::Prepare(item, path) => self.prepare(item, path),
                 Turn::Send(item) => self.attempt(&item).await,
-                Turn::Wait(Some(due)) => {
-                    let _ = tokio::time::timeout_at(due, self.inner.outbox_changed.notified()).await;
-                }
-                Turn::Wait(None) => self.inner.outbox_changed.notified().await,
+                Turn::Wait => self.inner.outbox_changed.notified().await,
                 Turn::Rest => {
                     self.inner.outbox_rests.notify_waiters();
                     return;
@@ -2592,7 +2577,6 @@ impl MessagesStore {
     /// Only the oldest send of a chat can go. `Rest` gives up `flushing` under the locks it was
     /// decided under: whoever finds the flag set afterwards has a loop that will look again.
     fn next_turn(&self) -> Turn {
-        let now = tokio::time::Instant::now();
         let state = self.inner.state.read();
         let mut guard = self.inner.private.lock();
         let private = &mut *guard;
@@ -2605,69 +2589,48 @@ impl MessagesStore {
         }
         let mut chats = HashSet::new();
         let oldest = private.outbox.iter().filter(|item| !item.state.over() && chats.insert(item.chat_guid.as_str()));
-        let mut soonest: Option<tokio::time::Instant> = None;
-        for item in oldest.filter(|item| item.state == SendState::Queued && !private.deleting.contains(&item.chat_guid)) {
-            if let Some(due) = item.due.filter(|due| *due > now) {
-                soonest = Some(soonest.map_or(due, |soonest| soonest.min(due)));
-                continue;
-            }
+        for item in oldest.filter(|item| item.state == SendState::Queued && !item.rebinding && !private.deleting.contains(&item.chat_guid)) {
             match (&item.send, private.preparations.get(&item.temp_guid)) {
                 (Outgoing::Attachment { path, .. }, None) => return Turn::Prepare(item.clone(), path.clone()),
                 (Outgoing::Attachment { .. }, Some(Preparation { upload: None, .. })) => {}
                 _ => return Turn::Send(item.clone()),
             }
         }
-        Turn::Wait(soonest)
+        Turn::Wait
     }
 
-    /// Asks the server who it is, right before `item` goes to it: the address, the Mac
-    /// behind it and the account on that Mac can all change without a word on the
-    /// connection. Says on which `link` it was the one `item` was written for.
-    async fn verify(&self, item: &OutboxItem) -> Option<u64> {
-        let link = self.inner.private.lock().link;
-        let answer = self.inner.transport.server_info().await;
-        if self.inner.private.lock().link != link {
-            return None;
+    /// Asks the server itself, at this moment, whether it is the one something was `meant`
+    /// for: the address, the Mac behind it and the account on that Mac can all change
+    /// without a word on the connection.
+    async fn verify(&self, meant: Option<&ServerIdentity>) -> Result<(), String> {
+        let meant = meant.ok_or(MAC_UNKNOWN)?;
+        let transport = &self.inner.transport;
+        let (info, guid) = tokio::try_join!(transport.server_info(), transport.guid_at(meant.row)).map_err(|error| error.to_string())?;
+        let account = info.icloud_account.clone();
+        self.know_server(info);
+        match account {
+            Some(account) if account == meant.account && guid.as_ref() == Some(&meant.guid) => Ok(()),
+            Some(_) => Err(MAC_OTHER.to_owned()),
+            None => Err(MAC_SILENT.to_owned()),
         }
-        let silent = match &answer {
-            Ok(info) => {
-                self.know_server(info.clone());
-                "The server does not say which Mac it is".to_owned()
-            }
-            Err(error) => {
-                tracing::warn!("outbox: {error}");
-                error.to_string()
-            }
+    }
+
+    /// Makes a send that is tried again one for the Mac that is there now. Without an answer
+    /// it stays one for the Mac last known, as if it were written now.
+    async fn rebind(&self, temp_guid: &str) {
+        let transport = &self.inner.transport;
+        let here = async {
+            let (info, RowCursor { row, guid }) = tokio::try_join!(transport.server_info(), transport.latest_row()).ok()?;
+            let account = info.icloud_account.clone();
+            self.know_server(info);
+            Some(ServerIdentity { account: account?, row, guid: guid? })
         };
-        let here = answer.map(|info| info.identity()).unwrap_or_default();
-        let now = tokio::time::Instant::now();
-        let queued: Vec<OutboxItem> = {
-            let private = self.inner.private.lock();
-            private.outbox.iter().filter(|item| item.state == SendState::Queued).cloned().collect()
-        };
-        let mut same = false;
-        for queued in &queued {
-            let error = match queued.account.as_ref().map_or(Likeness::Untold, |meant| meant.compare(&here)) {
-                Likeness::Same => {
-                    same |= queued.temp_guid == item.temp_guid;
-                    continue;
-                }
-                Likeness::Silent => {
-                    if queued.due.is_none_or(|due| due <= now) {
-                        self.not_sent(queued, silent.clone());
-                    }
-                    continue;
-                }
-                Likeness::Other => SEND_FOR_ANOTHER,
-                Likeness::Untold => SEND_FOR_UNKNOWN,
-            };
-            self.conclude(queued, SendState::Failed { error: error.to_owned(), attempted: false });
+        let here = if self.online() { here.await } else { None };
+        let mut private = self.inner.private.lock();
+        if let Some(queued) = private.outbox.iter_mut().find(|queued| queued.temp_guid == temp_guid) {
+            queued.rebinding = false;
+            queued.identity = here.or(queued.identity.take());
         }
-        if !same {
-            self.inner.save_or_retry().await;
-            return None;
-        }
-        Some(link)
     }
 
     /// Has the file of `item` made ready on a task of its own: a disk that hangs keeps only
@@ -2686,7 +2649,7 @@ impl MessagesStore {
                     false
                 }
                 Ok(Err(error)) => {
-                    store.not_sent(&item, error.to_string());
+                    store.conclude(&item, SendState::never_left(error));
                     true
                 }
                 Err(_) => {
@@ -2704,18 +2667,10 @@ impl MessagesStore {
     }
 
     async fn attempt(&self, item: &OutboxItem) {
-        let Some(begun) = self.begin_attempt(item).await else { return };
-        let upload = self.inner.private.lock().preparations.remove(&begun.temp_guid).and_then(|mut preparation| preparation.upload.take());
-        match self.run_send(&begun, upload).await {
-            // An answer that names another send is about that one.
-            Ok(sent) if sent.temp_guid.as_ref().is_some_and(|temp| *temp != begun.temp_guid) => {
-                self.apply_message(sent, Arrival::Local);
-            }
-            Ok(sent) if self.claimed(&begun, &sent) => {}
-            Ok(sent) => self.settle_send(&begun, sent),
-            Err(TransportError::Unsent(error)) => self.not_sent(&begun, error),
-            Err(error @ (TransportError::Queued(_) | TransportError::Network(_))) => tracing::warn!("outbox: {error}"),
-            Err(error @ TransportError::Server { .. }) => self.conclude(&begun, SendState::Failed { error: error.to_string(), attempted: true }),
+        let Some(begun) = self.begin_attempt(item) else { return };
+        match self.clear_to_send(&begun).await {
+            Ok(()) => self.dispatch(&begun).await,
+            Err(end) => self.conclude(&begun, end),
         }
         self.inner.private.lock().in_flight = None;
         self.expire();
@@ -2724,52 +2679,48 @@ impl MessagesStore {
         self.spawn(async move { store.watch_deadlines().await });
     }
 
-    /// Notes on disk that `item` is about to leave. Without that note a relaunch
-    /// would take it for one that never did, so a disk that refuses it keeps the send here.
-    async fn begin_attempt(&self, item: &OutboxItem) -> Option<OutboxItem> {
-        let link = self.verify(item).await?;
-        let deadline = now_ms() + item.send.patience().as_millis() as Millis;
-        let begun = {
-            let mut private = self.inner.private.lock();
-            if private.link != link {
-                return None;
-            }
-            let queued = private.outbox.iter_mut().find(|queued| queued.temp_guid == item.temp_guid && queued.state == SendState::Queued)?;
-            queued.state = SendState::Attempted { deadline };
-            let begun = queued.clone();
-            queued.writing = true;
-            private.in_flight = Some(begun.temp_guid.clone());
-            begun
-        };
-        let saved = self.inner.save().await;
-        // The connection it was verified on can be gone by now, or have another account
-        // behind it, and so can the message.
-        let go = {
-            let state = self.inner.state.read();
-            let mut private = self.inner.private.lock();
-            let same = private.account.as_ref().zip(begun.account.as_ref()).is_some_and(|(here, meant)| meant.compare(here) == Likeness::Same);
-            let still = same && !self.stopped() && state.status == ConnectionStatus::Online && private.link == link;
-            let mut queued = private.outbox.iter_mut().find(|queued| queued.temp_guid == begun.temp_guid);
-            if let Some(queued) = &mut queued {
-                queued.writing = false;
-            }
-            let go = saved.is_ok() && still && queued.is_some();
-            if let Some(queued) = queued.filter(|_| saved.is_ok() && !still) {
-                queued.state = SendState::Queued;
-            }
-            if !go {
-                private.in_flight = None;
-            }
-            go
-        };
-        if go {
-            return Some(begun);
+    fn begin_attempt(&self, item: &OutboxItem) -> Option<OutboxItem> {
+        let mut private = self.inner.private.lock();
+        let queued = private.outbox.iter_mut().find(|queued| queued.temp_guid == item.temp_guid && queued.state == SendState::Queued)?;
+        queued.state = SendState::Attempted { deadline: now_ms() + item.send.patience().as_millis() as Millis };
+        queued.writing = true;
+        let begun = queued.clone();
+        private.in_flight = Some(begun.temp_guid.clone());
+        Some(begun)
+    }
+
+    /// Notes on disk that `begun` is about to leave, since a relaunch would take it for one
+    /// that never did, and then has the server say who it is. In that order: whatever takes
+    /// time after the check is time for the Mac to change. An error is where the send goes instead.
+    async fn clear_to_send(&self, begun: &OutboxItem) -> Result<(), SendState> {
+        self.inner.save().await.map_err(|error| SendState::unsaved(&error))?;
+        if !self.online() {
+            return Err(SendState::Queued);
         }
-        match saved {
-            Ok(()) => self.inner.save_or_retry().await,
-            Err(error) => self.conclude(&begun, SendState::unsaved(&error)),
+        tokio::select! {
+            biased;
+            () = self.until_stopped() => Err(SendState::Queued),
+            answer = self.verify(begun.identity.as_ref()) => answer.map_err(SendState::never_left),
         }
-        None
+    }
+
+    async fn dispatch(&self, begun: &OutboxItem) {
+        let upload = {
+            let mut private = self.inner.private.lock();
+            private.outbox.iter_mut().filter(|queued| queued.temp_guid == begun.temp_guid).for_each(|queued| queued.writing = false);
+            private.preparations.remove(&begun.temp_guid).and_then(|mut preparation| preparation.upload.take())
+        };
+        match self.run_send(begun, upload).await {
+            // An answer that names another send is about that one.
+            Ok(sent) if sent.temp_guid.as_ref().is_some_and(|temp| *temp != begun.temp_guid) => {
+                self.apply_message(sent, Arrival::Local);
+            }
+            Ok(sent) if self.claimed(begun, &sent) => {}
+            Ok(sent) => self.settle_send(begun, sent),
+            Err(TransportError::Unsent(error)) => self.conclude(begun, SendState::never_left(error)),
+            Err(error @ (TransportError::Queued(_) | TransportError::Network(_))) => tracing::warn!("outbox: {error}"),
+            Err(error @ TransportError::Server { .. }) => self.conclude(begun, SendState::Failed { error: error.to_string(), attempted: true }),
+        }
     }
 
     /// Whether another send already has `sent` as its message.
@@ -2777,19 +2728,6 @@ impl MessagesStore {
         let state = self.inner.state.read();
         let rows = [&item.chat_guid, &sent.chat_guid].into_iter().filter_map(|chat_guid| state.messages.get(chat_guid)).flatten();
         rows.filter(|row| row.guid == sent.guid).any(|row| row.temp_guid.as_ref().is_some_and(|temp| *temp != item.temp_guid))
-    }
-
-    /// `item` certainly did not leave. It goes again a few times before that is the end of it.
-    fn not_sent(&self, item: &OutboxItem, error: String) {
-        if item.unsent + 1 >= SEND_ATTEMPTS {
-            return self.conclude(item, SendState::Failed { error, attempted: false });
-        }
-        let mut private = self.inner.private.lock();
-        if let Some(queued) = private.outbox.iter_mut().find(|queued| queued.temp_guid == item.temp_guid && queued.state == item.state) {
-            queued.state = SendState::Queued;
-            queued.unsent = item.unsent + 1;
-            queued.due = Some(tokio::time::Instant::now() + Duration::from_millis(SEND_RETRY_MS * u64::from(queued.unsent)));
-        }
     }
 
     /// Ends the sends the server has given up on too by now, connected or not. Says
@@ -2841,7 +2779,7 @@ impl MessagesStore {
         self.inner.private.lock().outbox.retain(|queued| queued.temp_guid != item.temp_guid);
     }
 
-    /// Ends `item` without a message in the thread, unless it moved on from the state
+    /// Moves `item` on without a message in the thread, unless it moved on from the state
     /// it was read in. It stays in the outbox, and so on disk, for its row to be there
     /// after a relaunch.
     fn conclude(&self, item: &OutboxItem, end: SendState) {
@@ -2904,10 +2842,11 @@ impl MessagesStore {
                 attachment.guid = temp_guid.clone();
             }
             self.inner.push_send(state, events, optimistic, send);
+            self.inner.private.lock().outbox.back_mut()?.rebinding = true;
             Some(())
         });
         if queued.is_some() {
-            self.send_queued(temp_guid);
+            self.send_queued(temp_guid, true);
         }
     }
 
@@ -3263,16 +3202,12 @@ impl MessagesStore {
     }
 
     async fn ask_deletion(&self, chat_guid: &str) -> Result<(), String> {
-        let meant = self.inner.private.lock().account.clone();
+        let meant = self.inner.identity(&self.inner.state.read());
         self.may_delete(chat_guid)?;
-        let refused = |error: TransportError| format!("Not deleted: {error}");
-        let here = self.inner.transport.server_info().await.map_err(refused)?.identity();
-        if meant.is_none_or(|meant| meant.compare(&here) != Likeness::Same) {
-            return Err(DELETE_ELSEWHERE.to_owned());
-        }
+        self.verify(meant.as_ref()).await.map_err(|why| format!("Not deleted: {why}"))?;
         self.may_delete(chat_guid)?;
         self.inner.transport.delete_chat(chat_guid).await.map_err(|error| match error {
-            TransportError::Server { .. } | TransportError::Unsent(_) => refused(error),
+            TransportError::Server { .. } | TransportError::Unsent(_) => format!("Not deleted: {error}"),
             TransportError::Queued(_) | TransportError::Network(_) => DELETE_UNCONFIRMED.to_owned(),
         })
     }
@@ -3658,7 +3593,7 @@ impl Inner {
             let unplaced: HashSet<&str> = private.unplaced.iter().map(|(message, _)| message.guid.as_str()).collect();
             let announced = private.announced.order.iter().filter(|guid| !unplaced.contains(guid.as_str())).cloned().collect();
             let kept = snapshot_for_cache(&state, private.outbox.iter().cloned().collect(), private.read_locally.clone());
-            CachedState { account: private.account.clone(), announced, ..kept }
+            CachedState { icloud_account: private.account.clone(), announced, ..kept }
         }))
     }
 
@@ -3685,33 +3620,33 @@ impl Inner {
         self.runtime.spawn(async move { me.save_or_retry().await });
     }
 
+    /// The Mac and account that what is shown comes from, None unless both are known.
+    fn identity(&self, state: &AppState) -> Option<ServerIdentity> {
+        let RowCursor { row, guid } = state.cursor.clone()?;
+        Some(ServerIdentity { account: self.private.lock().account.clone()?, row, guid: guid? })
+    }
+
     fn push_send(&self, state: &mut AppState, events: &mut Vec<StoreEvent>, optimistic: Message, send: Outgoing) {
-        {
-            let mut private = self.private.lock();
-            let account = private.account.clone();
-            private.outbox.push_back(OutboxItem {
-                chat_guid: optimistic.chat_guid.clone(),
-                temp_guid: optimistic.guid.clone(),
-                optimistic: optimistic.clone(),
-                send,
-                state: SendState::Queued,
-                account,
-                writing: false,
-                unsent: 0,
-                due: None,
-            });
-        }
+        let item = OutboxItem {
+            chat_guid: optimistic.chat_guid.clone(),
+            temp_guid: optimistic.guid.clone(),
+            optimistic: optimistic.clone(),
+            send,
+            state: SendState::Queued,
+            identity: self.identity(state),
+            writing: false,
+            rebinding: false,
+        };
+        self.private.lock().outbox.push_back(item);
         self.apply_message(state, events, optimistic, Arrival::Local);
     }
 
     /// Puts sends that are not confirmed back on their rows and back in the queue, in
     /// front of what was written since the launch.
     fn restore_outbox(&self, state: &mut AppState, events: &mut Vec<StoreEvent>, outbox: Vec<OutboxItem>) {
-        let (early, account) = {
-            let mut private = self.private.lock();
-            (std::mem::take(&mut private.outbox), private.account.clone())
-        };
-        let early = early.into_iter().map(|item| OutboxItem { account: item.account.or_else(|| account.clone()), ..item });
+        let early = std::mem::take(&mut self.private.lock().outbox);
+        let known = self.identity(state);
+        let early = early.into_iter().map(|item| OutboxItem { identity: item.identity.or_else(|| known.clone()), ..item });
         for mut item in outbox.into_iter().chain(early) {
             let named = |row: &Arc<Message>| row.temp_guid.as_ref() == Some(&item.temp_guid);
             if item.confirmable() && state.messages.values().flatten().any(named) {
@@ -4235,7 +4170,7 @@ mod tests {
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
     fn info() -> ServerInfo {
-        ServerInfo { version: "test".into(), macos_version: Some("15.0".into()), computer: Some("me@mac".into()), ..ServerInfo::default() }
+        ServerInfo { version: "test".into(), macos_version: Some("15.0".into()), icloud_account: Some("me".into()), ..ServerInfo::default() }
     }
 
     fn private_api() -> ServerInfo {
@@ -4349,6 +4284,10 @@ mod tests {
         server_info: ServerInfo,
         identity_calls: usize,
         identity_failure: Option<TransportError>,
+        /// Holds the answer to who it is back.
+        identity_delay_ms: u64,
+        /// Another Mac answers at the address, with other messages at the same rows.
+        elsewhere: bool,
         /// The connection is gone again before `connect` returns.
         drops_at_once: bool,
         /// What the address book reads as from the next refresh on.
@@ -4357,6 +4296,12 @@ mod tests {
     }
 
     impl Fake {
+        /// A message's row is its place in `messages`, counted from 1. What is at 0 has left the chats.
+        fn guid_at(&self, row: i64) -> Option<String> {
+            let guid = if row == 0 { Some("first") } else { self.messages.get(row as usize - 1).map(|item| item.guid.as_str()) };
+            guid.map(|guid| if self.elsewhere { format!("{guid} elsewhere") } else { guid.to_owned() })
+        }
+
         fn chat_page(&self, page: usize) -> TransportResult<(Page<Chat>, u64)> {
             if let Some(error) = self.list_failure.clone() {
                 return Err(error);
@@ -4423,6 +4368,8 @@ mod tests {
                 server_info: info(),
                 identity_calls: 0,
                 identity_failure: None,
+                identity_delay_ms: 0,
+                elsewhere: false,
                 drops_at_once: false,
                 next_contacts: None,
                 contacts_delay_ms: 0,
@@ -4479,8 +4426,15 @@ mod tests {
         async fn disconnect(&self) {}
 
         async fn server_info(&self) -> TransportResult<ServerInfo> {
-            let mut fake = self.lock();
-            fake.identity_calls += 1;
+            let delay = {
+                let mut fake = self.lock();
+                fake.identity_calls += 1;
+                fake.identity_delay_ms
+            };
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            let fake = self.lock();
             fake.identity_failure.clone().map_or(Ok(fake.server_info.clone()), Err)
         }
 
@@ -4542,17 +4496,19 @@ mod tests {
             Ok(Page { has_more: start > 0, items: all[start..end].to_vec() })
         }
 
-        /// A message's row is its place in `messages`, counted from 1.
         async fn latest_row(&self) -> TransportResult<RowCursor> {
-            let fake = self.lock();
-            Ok(RowCursor { row: fake.messages.len() as i64, guid: fake.messages.last().map(|item| item.guid.clone()) })
+            let row = self.lock().messages.len() as i64;
+            Ok(RowCursor { row, guid: self.lock().guid_at(row) })
+        }
+
+        async fn guid_at(&self, row: i64) -> TransportResult<Option<String>> {
+            Ok(self.lock().guid_at(row))
         }
 
         async fn rows_since(&self, cursor: &RowCursor) -> TransportResult<Option<u64>> {
             let fake = self.lock();
-            let row = cursor.row as usize;
-            let same_table = cursor.guid.is_none() || row.checked_sub(1).and_then(|index| fake.messages.get(index)).map(|item| &item.guid) == cursor.guid.as_ref();
-            Ok(same_table.then(|| fake.messages.len().saturating_sub(row) as u64))
+            let same_table = cursor.guid.is_none() || fake.guid_at(cursor.row) == cursor.guid;
+            Ok(same_table.then(|| fake.messages.len().saturating_sub(cursor.row as usize) as u64))
         }
 
         async fn load_rows(&self, after: i64, through: i64) -> TransportResult<Vec<StoredMessage>> {
@@ -5129,13 +5085,10 @@ mod tests {
         async fn an_echo_settles_a_send_that_left_and_none_that_did_not() {
             let transport = FakeTransport::new(vec![chat("a", 1000), chat("b", 900)]);
             let store = started(&transport, options()).await;
-            transport.lock().send_failures = VecDeque::from([Failure::Server, Failure::Refused, Failure::Refused, Failure::Refused, Failure::Refused]);
+            transport.lock().send_failures = VecDeque::from([Failure::Server, Failure::Refused]);
             store.send("a", "refused", None);
             store.send("b", "never left", None);
-            for _ in 0..4 {
-                settle(&store).await;
-                tokio::time::advance(Duration::from_secs(10)).await;
-            }
+            settle(&store).await;
             offline(&transport);
             settle(&store).await;
             store.send("b", "waiting", None);
@@ -5250,17 +5203,20 @@ mod tests {
             store.stop().await;
         }
 
-        fn mac(account: &str, computer: &str) -> ServerInfo {
-            ServerInfo { icloud_account: Some(account.into()), computer: Some(computer.into()), ..info() }
+        fn mac(account: &str) -> ServerInfo {
+            ServerInfo { icloud_account: Some(account.into()), ..info() }
+        }
+
+        fn kept(why: &str) -> String {
+            format!("Not sent: {why}")
         }
 
         #[tokio::test(start_paused = true)]
         async fn a_send_written_for_one_mac_does_not_leave_through_another() {
-            for next in [mac("me", "studio"), mac("you", "mac")] {
+            for (account, elsewhere) in [("me", true), ("you", false)] {
                 let dir = crate::dedupe::tests::TestDir::new("another-mac");
                 let cache = || Some(Arc::new(StateCache::new(&dir.join("cache"))));
                 let first = FakeTransport::new(vec![chat("a", 1000)]);
-                first.lock().server_info = mac("me", "mac");
                 let store = started(&first, StoreOptions { cache: cache(), warm_chats: Some(0), ..options() }).await;
                 offline(&first);
                 settle(&store).await;
@@ -5268,14 +5224,15 @@ mod tests {
                 store.stop().await;
 
                 let second = FakeTransport::new(vec![chat("b", 1000)]);
-                second.lock().server_info = next;
+                second.lock().server_info = mac(account);
+                second.lock().elsewhere = elsewhere;
                 let store = started(&second, StoreOptions { cache: cache(), warm_chats: Some(0), ..options() }).await;
                 until("the verdict", || store.pending_sends() == 0).await;
                 assert!(second.lock().send_calls.is_empty() && first.lock().send_calls.is_empty());
                 // Where the user finds it, although this Mac has no such chat.
                 store.refresh_chats().await.unwrap();
                 assert!(store.state().chat("a").is_some());
-                assert_eq!(errors(&store, "a"), [("for the first".to_owned(), SEND_FOR_ANOTHER.to_owned())]);
+                assert_eq!(errors(&store, "a"), [("for the first".to_owned(), kept(MAC_OTHER))]);
                 store.stop().await;
 
                 let store = started(&second, StoreOptions { cache: cache(), warm_chats: Some(0), ..options() }).await;
@@ -5292,7 +5249,6 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn asks_who_the_server_is_before_everything_that_leaves() {
             let transport = FakeTransport::new(vec![chat("a", 1000)]);
-            transport.lock().server_info = mac("me", "mac");
             let calls = || {
                 let fake = transport.lock();
                 (fake.identity_calls, fake.send_calls.len())
@@ -5307,28 +5263,27 @@ mod tests {
             settle(&store).await;
             store.send("a", "three", None);
             // The same address, and another Mac behind it.
-            transport.lock().server_info = mac("you", "studio");
+            transport.lock().elsewhere = true;
             online(&transport);
             settle(&store).await;
             assert_eq!((calls(), store.pending_sends()), ((3, 2), 0));
-            assert_eq!(errors(&store, "a"), [("three".to_owned(), SEND_FOR_ANOTHER.to_owned())]);
+            assert_eq!(errors(&store, "a"), [("three".to_owned(), kept(MAC_OTHER))]);
             store.stop().await;
         }
 
         #[tokio::test(start_paused = true)]
         async fn another_account_on_a_connection_that_never_dropped_gets_nothing_either() {
             let transport = FakeTransport::new(vec![chat("a", 1000)]);
-            transport.lock().server_info = mac("me", "mac");
             let store = started(&transport, options()).await;
             transport.lock().send_failures = VecDeque::from([Failure::Network]);
             store.send("a", "lost", None);
             store.send("a", "after it", None);
             settle(&store).await;
-            transport.lock().server_info = mac("you", "mac");
+            transport.lock().server_info = mac("you");
             run_out(&store).await;
             assert_eq!(transport.lock().send_calls, ["lost"]);
             // What had left already is not taken back.
-            assert_eq!(errors(&store, "a"), [("lost".to_owned(), SEND_UNCONFIRMED.to_owned()), ("after it".to_owned(), SEND_FOR_ANOTHER.to_owned())]);
+            assert_eq!(errors(&store, "a"), [("lost".to_owned(), SEND_UNCONFIRMED.to_owned()), ("after it".to_owned(), kept(MAC_OTHER))]);
             assert_eq!(store.state().server.as_ref().unwrap().icloud_account.as_deref(), Some("you"));
             store.send("a", "for them", None);
             settle(&store).await;
@@ -5415,61 +5370,137 @@ mod tests {
             store.stop().await;
         }
 
-        #[tokio::test(start_paused = true)]
-        async fn an_account_that_changes_while_the_attempt_is_written_down_gets_nothing() {
-            let dir = crate::dedupe::tests::TestDir::new("account");
-            let transport = FakeTransport::new(vec![chat("a", 1000)]);
-            transport.lock().server_info = mac("me", "mac");
+        /// A send of `a` that is being written down as attempted, by a disk that takes until the guard is gone.
+        async fn writing(transport: &Arc<FakeTransport>, dir: &crate::dedupe::tests::TestDir) -> (MessagesStore, tokio::sync::OwnedMutexGuard<()>) {
             let cache = Some(Arc::new(StateCache::new(&dir.join("cache"))));
-            let store = started(&transport, StoreOptions { cache, warm_chats: Some(0), ..options() }).await;
-            offline(&transport);
+            let store = started(transport, StoreOptions { cache, warm_chats: Some(0), ..options() }).await;
+            offline(transport);
             settle(&store).await;
             store.send("a", "careful", None);
+            until("the disk", || std::fs::read_to_string(dir.join("cache/state.json")).is_ok_and(|state| state.contains("careful"))).await;
+            let busy = store.inner.options.cache.as_ref().unwrap().hold().await;
+            online(transport);
             settle(&store).await;
-            store.inner.update(|state, _| state.status = ConnectionStatus::Online);
-            let item = store.inner.private.lock().outbox[0].clone();
-            let (begun, ()) = tokio::join!(store.begin_attempt(&item), async {
-                assert!(matches!(store.inner.private.lock().outbox[0].state, SendState::Attempted { .. }));
-                transport.lock().server_info = mac("you", "mac");
-                store.handle(TransportEvent::Server(mac("you", "mac")));
-            });
-            assert!(begun.is_none());
-            assert_eq!(store.inner.private.lock().outbox[0].state, SendState::Queued);
-            online(&transport);
-            until("the verdict", || store.pending_sends() == 0).await;
+            assert!(matches!(store.inner.private.lock().outbox[0].state, SendState::Attempted { .. }));
+            (store, busy)
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_mac_that_changes_while_the_attempt_is_written_down_gets_nothing() {
+            type Change = fn(&mut Fake);
+            let changes: [(Change, String); 4] = [
+                (|fake| fake.server_info = mac("you"), kept(MAC_OTHER)),
+                (|fake| fake.elsewhere = true, kept(MAC_OTHER)),
+                (|fake| fake.server_info.icloud_account = None, kept(MAC_SILENT)),
+                (|fake| fake.identity_failure = Some(TransportError::Network("timed out".into())), kept("timed out")),
+            ];
+            for (change, error) in changes {
+                let dir = crate::dedupe::tests::TestDir::new("changes");
+                let transport = FakeTransport::new(vec![chat("a", 1000)]);
+                let (store, busy) = writing(&transport, &dir).await;
+                change(&mut transport.lock());
+                drop(busy);
+                until("the verdict", || store.pending_sends() == 0).await;
+                assert!(transport.lock().send_calls.is_empty());
+                assert_eq!(errors(&store, "a"), [("careful".to_owned(), error)]);
+                assert!(matches!(store.inner.private.lock().outbox[0].state, SendState::Failed { attempted: false, .. }));
+                // Nothing brings it back but the user.
+                {
+                    let mut fake = transport.lock();
+                    (fake.server_info, fake.elsewhere, fake.identity_failure) = (mac("me"), false, None);
+                }
+                offline(&transport);
+                online(&transport);
+                settle(&store).await;
+                assert!(transport.lock().send_calls.is_empty());
+                let failed = temps(&store).pop().unwrap();
+                store.retry("a", &failed);
+                until("the send", || store.pending_sends() == 0).await;
+                assert_eq!((transport.lock().send_calls.clone(), errors(&store, "a")), (vec!["careful".to_owned()], vec![]));
+                store.stop().await;
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_quit_while_the_mac_is_asked_who_it_is_leaves_the_send_for_the_next_launch() {
+            let dir = crate::dedupe::tests::TestDir::new("asked-at-quit");
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            let (store, busy) = writing(&transport, &dir).await;
+            transport.lock().identity_delay_ms = 3_600_000;
+            let asked = transport.lock().identity_calls;
+            drop(busy);
+            until("the question", || transport.lock().identity_calls > asked).await;
+            store.stop().await;
             assert!(transport.lock().send_calls.is_empty());
-            assert_eq!(errors(&store, "a"), [("careful".to_owned(), SEND_FOR_ANOTHER.to_owned())]);
+            transport.lock().identity_delay_ms = 0;
+            let cache = Some(Arc::new(StateCache::new(&dir.join("cache"))));
+            let store = started(&transport, StoreOptions { cache, warm_chats: Some(0), ..options() }).await;
+            until("the send", || store.pending_sends() == 0).await;
+            assert_eq!((transport.lock().send_calls.clone(), errors(&store, "a")), (vec!["careful".to_owned()], vec![]));
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn another_try_goes_once_to_the_mac_that_is_there_now() {
+            type Change = fn(&mut Fake);
+            let changes: [Change; 2] = [|fake| fake.server_info = mac("you"), |fake| fake.elsewhere = true];
+            for change in changes {
+                let transport = FakeTransport::new(vec![chat("a", 1000)]);
+                let store = started(&transport, options()).await;
+                let meant = store.inner.identity(&store.state());
+                change(&mut transport.lock());
+                store.send("a", "hello", None);
+                until("the verdict", || store.pending_sends() == 0).await;
+                settle(&store).await;
+                store.retry("a", &temps(&store)[0]);
+                until("the new name", || store.inner.private.lock().outbox.front().is_none_or(|item| !item.rebinding)).await;
+                assert!(store.inner.private.lock().outbox.front().is_none_or(|item| item.identity.is_some() && item.identity != meant));
+                until("the send", || store.pending_sends() == 0).await;
+                assert_eq!((transport.lock().send_calls.clone(), errors(&store, "a")), (vec!["hello".to_owned()], vec![]));
+                store.stop().await;
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_request_that_never_left_is_not_made_again() {
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            let store = started(&transport, options()).await;
+            transport.lock().send_failures = VecDeque::from([Failure::Refused]);
+            store.send("a", "hello", None);
+            run_out(&store).await;
+            online(&transport);
+            settle(&store).await;
+            assert_eq!((transport.lock().send_calls.len(), store.pending_sends()), (1, 0));
+            assert_eq!(errors(&store, "a"), [("hello".to_owned(), kept("connection refused"))]);
             store.stop().await;
         }
 
         #[tokio::test(start_paused = true)]
         async fn a_send_put_back_after_another_account_was_seen_is_checked_like_any_other() {
             let transport = FakeTransport::new(vec![chat("a", 1000), chat("b", 900)]);
-            transport.lock().server_info = mac("me", "mac");
             let store = started(&transport, options()).await;
             offline(&transport);
             settle(&store).await;
             store.send("a", "for me", None);
             let withdrawn = store.inner.private.lock().outbox.pop_front().unwrap();
-            transport.lock().server_info = mac("you", "mac");
+            transport.lock().server_info = mac("you");
             online(&transport);
             settle(&store).await;
             store.send("b", "for you", None);
             settle(&store).await;
-            assert_eq!(errors(&store, "b"), [("for you".to_owned(), SEND_FOR_ANOTHER.to_owned())]);
+            assert_eq!(errors(&store, "b"), [("for you".to_owned(), kept(MAC_OTHER))]);
             store.inner.private.lock().outbox.push_back(withdrawn);
             store.flush_outbox().await;
-            assert_eq!(errors(&store, "a"), [("for me".to_owned(), SEND_FOR_ANOTHER.to_owned())]);
+            assert_eq!(errors(&store, "a"), [("for me".to_owned(), kept(MAC_OTHER))]);
             assert!(transport.lock().send_calls.is_empty());
             store.stop().await;
         }
 
         #[tokio::test(start_paused = true)]
-        async fn a_mac_that_moved_restarted_or_was_renamed_by_its_network_gets_what_was_written_for_it() {
+        async fn a_mac_that_moved_or_was_updated_gets_what_was_written_for_it() {
             let dir = crate::dedupe::tests::TestDir::new("moved");
             let cache = || Some(Arc::new(StateCache::new(&dir.join("cache"))));
             let first = FakeTransport::new(vec![chat("a", 1000)]);
-            first.lock().server_info = mac("me", "me@mac.local");
             let store = started(&first, StoreOptions { cache: cache(), warm_chats: Some(0), ..options() }).await;
             offline(&first);
             settle(&store).await;
@@ -5477,7 +5508,7 @@ mod tests {
             store.stop().await;
 
             let second = FakeTransport::new(vec![chat("a", 1000)]);
-            second.lock().server_info = ServerInfo { version: "newer".into(), macos_version: Some("16.0".into()), ..mac("me", "me@Mac.office.lan") };
+            second.lock().server_info = ServerInfo { version: "newer".into(), macos_version: Some("16.0".into()), ..mac("me") };
             let store = started(&second, StoreOptions { cache: cache(), warm_chats: Some(0), ..options() }).await;
             until("the send", || store.pending_sends() == 0).await;
             assert_eq!(second.lock().send_calls, ["for the mac"]);
@@ -5485,20 +5516,22 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
-        async fn what_is_written_while_the_server_leaves_its_name_out_waits_for_it_to_say() {
-            let transport = FakeTransport::new(vec![chat("a", 1000)]);
-            transport.lock().server_info = mac("me", "mac");
-            let store = started(&transport, options()).await;
-            transport.lock().server_info = ServerInfo { icloud_account: None, ..mac("me", "mac") };
-            store.handle(TransportEvent::Server(transport.lock().server_info.clone()));
-            store.send("a", "hello", None);
-            settle(&store).await;
-            assert_eq!((transport.lock().send_calls.len(), store.pending_sends()), (0, 1));
-            transport.lock().server_info = mac("me", "mac");
-            tokio::time::advance(Duration::from_millis(SEND_RETRY_MS)).await;
-            settle(&store).await;
-            assert_eq!(transport.lock().send_calls, ["hello"]);
-            store.stop().await;
+        async fn a_mac_without_an_account_or_a_message_to_tell_it_by_is_never_the_same() {
+            for nameless in ["account", "table"] {
+                let transport = FakeTransport::new(vec![chat("a", 1000)]);
+                if nameless == "account" {
+                    transport.lock().server_info.icloud_account = None;
+                }
+                let store = started(&transport, options()).await;
+                if nameless == "table" {
+                    store.inner.state.write().cursor = Some(RowCursor { row: 0, guid: None });
+                }
+                store.send("a", "whose", None);
+                until("the verdict", || store.pending_sends() == 0).await;
+                assert_eq!(errors(&store, "a"), [("whose".to_owned(), kept(MAC_UNKNOWN))], "{nameless}");
+                assert!(transport.lock().send_calls.is_empty());
+                store.stop().await;
+            }
         }
 
         #[tokio::test(start_paused = true)]
@@ -5508,11 +5541,11 @@ mod tests {
             offline(&transport);
             settle(&store).await;
             store.send("a", "whose", None);
-            store.inner.private.lock().outbox[0].account = None;
+            store.inner.private.lock().outbox[0].identity = None;
             online(&transport);
             settle(&store).await;
             assert!(transport.lock().send_calls.is_empty());
-            assert_eq!(errors(&store, "a"), [("whose".to_owned(), SEND_FOR_UNKNOWN.to_owned())]);
+            assert_eq!(errors(&store, "a"), [("whose".to_owned(), kept(MAC_UNKNOWN))]);
             store.stop().await;
         }
 
@@ -5523,12 +5556,9 @@ mod tests {
             transport.lock().identity_failure = Some(TransportError::Server { status: 401, message: "Unauthorized".into() });
             store.send("a", "one", None);
             store.send("b", "two", None);
-            for _ in 0..4 {
-                settle(&store).await;
-                assert!(transport.lock().send_calls.is_empty());
-                tokio::time::advance(Duration::from_secs(10)).await;
-            }
-            assert_eq!((store.pending_sends(), transport.lock().identity_calls), (0, 4));
+            run_out(&store).await;
+            assert!(transport.lock().send_calls.is_empty());
+            assert_eq!((store.pending_sends(), transport.lock().identity_calls), (0, 2));
             assert_eq!((errors(&store, "a").len(), errors(&store, "b").len()), (1, 1));
 
             transport.lock().identity_failure = None;
@@ -5543,21 +5573,14 @@ mod tests {
         async fn a_send_whose_connection_goes_while_it_is_written_down_stays_queued() {
             let dir = crate::dedupe::tests::TestDir::new("link");
             let transport = FakeTransport::new(vec![chat("a", 1000)]);
-            let cache = Some(Arc::new(StateCache::new(&dir.join("cache"))));
-            let store = started(&transport, StoreOptions { cache, warm_chats: Some(0), ..options() }).await;
+            let (store, busy) = writing(&transport, &dir).await;
             offline(&transport);
             settle(&store).await;
-            store.send("a", "careful", None);
-            settle(&store).await;
-            store.handle(TransportEvent::Connection { status: ConnectionStatus::Offline, error: None });
-            store.inner.update(|state, _| state.status = ConnectionStatus::Online);
-            let item = store.inner.private.lock().outbox[0].clone();
-            let (begun, ()) = tokio::join!(store.begin_attempt(&item), async {
-                store.handle(TransportEvent::Connection { status: ConnectionStatus::Offline, error: None });
-            });
-            assert!(begun.is_none());
+            drop(busy);
+            until("the queue", || store.inner.private.lock().outbox[0].state == SendState::Queued).await;
             assert_eq!(store.inner.private.lock().outbox[0].state, SendState::Queued);
-            assert!(store.inner.private.lock().in_flight.is_none());
+            settle(&store).await;
+            assert!(store.inner.private.lock().in_flight.is_none() && transport.lock().send_calls.is_empty());
             online(&transport);
             until("the send", || store.pending_sends() == 0).await;
             assert_eq!(transport.lock().send_calls, ["careful"]);
@@ -5696,7 +5719,7 @@ mod tests {
         }
 
         fn mac(account: &str) -> ServerInfo {
-            ServerInfo { icloud_account: Some(account.into()), computer: Some("mac".into()), ..info() }
+            ServerInfo { icloud_account: Some(account.into()), ..info() }
         }
 
         fn connection(status: ConnectionStatus) -> TransportEvent {
@@ -5895,54 +5918,20 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
-        async fn retries_start_over_with_a_new_connection_and_only_with_one() {
-            let transport = FakeTransport::new(vec![chat("a", 1000)]);
-            let store = started(&transport, options()).await;
-            transport.lock().send_failures = VecDeque::from([Failure::Refused; 9]);
-            store.send("a", "ok", None);
-            settle(&store).await;
-            tokio::time::advance(Duration::from_millis(SEND_RETRY_MS + 1)).await;
-            settle(&store).await;
-            let waits = || {
-                let private = store.inner.private.lock();
-                (private.outbox[0].unsent, private.outbox[0].due)
-            };
-            let before = waits();
-            assert_eq!((transport.lock().send_calls.len(), before.0), (2, 2));
-            transport.emit(connection(ConnectionStatus::Online));
-            settle(&store).await;
-            assert_eq!(waits(), before);
-            assert_eq!(transport.lock().send_calls.len(), 2);
-
-            transport.emit(connection(ConnectionStatus::Offline));
-            settle(&store).await;
-            assert_eq!(waits(), before);
-            transport.emit(connection(ConnectionStatus::Online));
-            settle(&store).await;
-            assert_eq!((transport.lock().send_calls.len(), waits().0), (3, 1));
-            store.stop().await;
-        }
-
-        #[tokio::test(start_paused = true)]
         async fn another_mac_or_account_or_none_that_says_so() {
-            for (here, queued) in [(mac("you"), "never left"), (ServerInfo { computer: Some("studio".into()), ..mac("me") }, "never left"), (ServerInfo { computer: None, ..mac("me") }, "queued")] {
+            for (here, elsewhere) in [(mac("you"), false), (mac("me"), true), (ServerInfo { icloud_account: None, ..mac("me") }, false)] {
                 let board = Board::new(HOUR_MS).await;
                 board.transport.lock().server_info = here.clone();
                 board.emit(TransportEvent::Server(here.clone())).await;
                 board.expect(COLUMNS);
 
                 let board = Board::idle().await;
-                board.transport.lock().server_info = here;
-                board.emit(connection(ConnectionStatus::Online)).await;
-                until("the question", || board.item("queued").unwrap().state != SendState::Queued || board.item("queued").unwrap().unsent == 1).await;
-                board.expect([queued, "confirmed", "waiting", "unconfirmed", "refused", "never left"]);
-                // Not so long that the one that waits runs out of time.
-                for _ in 0..SEND_ATTEMPTS {
-                    let asked = board.transport.lock().identity_calls;
-                    board.pass(Duration::from_secs(7)).await;
-                    until("another question", || board.state("queued") == "never left" || board.transport.lock().identity_calls > asked).await;
-                    settle(&board.store).await;
+                {
+                    let mut fake = board.transport.lock();
+                    (fake.server_info, fake.elsewhere) = (here, elsewhere);
                 }
+                board.emit(connection(ConnectionStatus::Online)).await;
+                until("the verdict", || board.state("queued") != "queued" && board.state("queued") != "in flight").await;
                 board.expect(["never left", "confirmed", "waiting", "unconfirmed", "refused", "never left"]);
                 assert!(board.sent().is_empty());
             }
@@ -6069,7 +6058,7 @@ mod tests {
                 let private = board.store.inner.private.lock();
                 let new: Vec<_> = private.outbox.iter().skip_while(|item| item.temp_guid != board.temps["queued"]).skip(1).collect();
                 assert_eq!(new.len(), if again { 3 } else { 0 });
-                assert!(new.iter().all(|item| item.state == SendState::Queued && item.account == Some(mac("you").identity())));
+                assert!(new.iter().all(|item| item.state == SendState::Queued && item.identity.as_ref().is_some_and(|identity| identity.account == "you")));
             }
         }
 
@@ -6124,6 +6113,10 @@ mod tests {
             sends: Vec<String>,
             /// Who is signed in, `me` unless somebody else.
             account: Option<String>,
+            /// The message at the row the app goes by, `first` unless it is another Mac.
+            first: Option<String>,
+            /// What it says about itself that says nothing about who it is.
+            host: Option<String>,
             /// What it says to a deletion, instead of that it worked.
             deletion: Option<fn() -> Response>,
         }
@@ -6183,7 +6176,14 @@ mod tests {
                     "/api/v1/message/text" | "/api/v1/message/attachment" => shared.lock().send(request),
                     "/api/v1/server/info" => {
                         let account = shared.lock().account.clone().unwrap_or_else(|| "me".into());
-                        Response::json(200, json!({ "status": 200, "data": { "computer_id": "me@mac", "detected_icloud": account } }))
+                        let host = shared.lock().host.clone().unwrap_or_else(|| "me@mac.home".into());
+                        let account = (account != "nobody").then_some(account);
+                        Response::json(200, json!({ "status": 200, "data": { "computer_id": host, "server_version": host, "detected_icloud": account } }))
+                    }
+                    "/api/v1/message/query" if request.json()["where"][0]["statement"] == "message.ROWID = :row" => {
+                        let guid = shared.lock().first.clone().unwrap_or_else(|| "first".into());
+                        let row = json!({ "originalROWID": 1, "guid": guid, "dateCreated": 1, "isFromMe": false });
+                        Response::json(200, json!({ "status": 200, "data": [row], "metadata": { "total": 1 } }))
                     }
                     path if path.starts_with("/api/v1/chat/") && request.method == "DELETE" => {
                         let refusal = shared.lock().deletion;
@@ -6199,6 +6199,7 @@ mod tests {
             async fn store(&self) -> MessagesStore {
                 let store = self.offline_store();
                 store.restore().await;
+                store.inner.state.write().cursor.get_or_insert(RowCursor { row: 1, guid: Some("first".into()) });
                 store.handle(TransportEvent::Server(store.transport().server_info().await.unwrap()));
                 store.handle(TransportEvent::Connection { status: ConnectionStatus::Online, error: None });
                 store
@@ -6363,7 +6364,7 @@ mod tests {
 
         #[tokio::test(start_paused = true)]
         async fn a_deletion_goes_only_to_the_mac_it_was_clicked_for_and_only_with_a_connection() {
-            for (case, error) in [("other", DELETE_ELSEWHERE), ("offline", DELETE_OFFLINE)] {
+            for (case, error) in [("other", "Not deleted: another Mac or Apple Account is connected now"), ("offline", DELETE_OFFLINE)] {
                 let fixture = Fixture::new([]).await;
                 let store = fixture.store_with_chat().await;
                 match case {
@@ -6387,7 +6388,7 @@ mod tests {
                     let left = Duration::from_millis((deadline - now_ms()).max(1) as u64);
                     Some(tokio::time::Instant::now() + left.min(SEND_POLL))
                 }
-                _ => item.due.filter(|due| *due > tokio::time::Instant::now()),
+                _ => None,
             }
         }
 
@@ -6555,16 +6556,62 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
-        async fn a_send_for_an_account_that_signed_out_stays_here_although_nobody_said_so() {
+        async fn a_send_for_a_mac_or_account_that_is_gone_stays_here_although_nobody_said_so() {
+            type Change = fn(&mut Mac);
+            let changes: [(Change, &str); 4] = [
+                (|mac| mac.account = Some("you".into()), MAC_OTHER),
+                (|mac| mac.account = Some("nobody".into()), MAC_SILENT),
+                (|mac| mac.account = Some(String::new()), MAC_SILENT),
+                (|mac| mac.first = Some("another".into()), MAC_OTHER),
+            ];
+            for (change, why) in changes {
+                let fixture = Fixture::new([]).await;
+                let store = fixture.store().await;
+                store.send("a", "for me", None);
+                turn(&store).await;
+                change(&mut fixture.mac.lock());
+                store.send("a", "still for me", None);
+                turn(&store).await;
+                assert_eq!(fixture.mac.lock().sends, ["for me"]);
+                assert_eq!((store.pending_sends(), error(&store)), (0, Some(format!("Not sent: {why}"))));
+                store.stop().await;
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_mac_that_never_said_whose_it_is_gets_nothing() {
+            let fixture = Fixture::new([]).await;
+            fixture.mac.lock().account = Some("nobody".into());
+            let store = fixture.store().await;
+            store.send("a", "whose", None);
+            turn(&store).await;
+            assert_eq!((fixture.sends(), store.pending_sends(), error(&store)), (0, 0, Some(format!("Not sent: {MAC_UNKNOWN}"))));
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_new_address_password_version_host_name_or_agent_fails_nothing() {
             let fixture = Fixture::new([]).await;
             let store = fixture.store().await;
-            store.send("a", "for me", None);
-            turn(&store).await;
-            fixture.mac.lock().account = Some("you".into());
-            store.send("a", "still for me", None);
-            turn(&store).await;
-            assert_eq!(fixture.mac.lock().sends, ["for me"]);
-            assert_eq!((store.pending_sends(), error(&store).as_deref()), (0, Some(SEND_FOR_ANOTHER)));
+            store.handle(TransportEvent::Connection { status: ConnectionStatus::Offline, error: None });
+            store.send("a", "for this mac", None);
+            store.stop().await;
+
+            fixture.mac.lock().host = Some("me@mac.office".into());
+            let options = BlueBubblesOptions {
+                url: fixture.server.url.replace("127.0.0.1", "localhost"),
+                password: "another".into(),
+                attachments_dir: fixture.dir.join("attachments"),
+            };
+            let transport = Arc::new(BlueBubblesTransport::new(options, reqwest::Client::new()));
+            let cache = Some(Arc::new(StateCache::new(&fixture.dir.join("cache"))));
+            let agent = Some(AgentConfig { url: "http://127.0.0.1:1".into(), token: "next".into() });
+            let store = MessagesStore::new(transport, StoreOptions { cache, agent, ..super::options() }, tokio::runtime::Handle::current());
+            store.restore().await;
+            store.handle(TransportEvent::Connection { status: ConnectionStatus::Online, error: None });
+            until("the send", || store.pending_sends() == 0).await;
+            assert_eq!((fixture.mac.lock().sends.clone(), error(&store)), (vec!["for this mac".to_owned()], None));
+            store.stop().await;
         }
 
         #[tokio::test(start_paused = true)]

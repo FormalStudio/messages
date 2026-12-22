@@ -203,6 +203,9 @@ pub trait Transport: Send + Sync + 'static {
     /// Last known address book, so names resolve before the server's own list arrives.
     fn seed_contacts(&self, contacts: &[Contact]);
 
+    /// The guid of the message at `row` of the table, None when there is none.
+    async fn guid_at(&self, row: i64) -> TransportResult<Option<String>>;
+
     async fn list_chats(&self, options: ListChatsOptions) -> TransportResult<Page<Chat>>;
     async fn get_chat(&self, chat_guid: &str) -> TransportResult<Chat>;
     async fn load_messages(&self, chat_guid: &str, options: LoadMessagesOptions) -> TransportResult<Page<Message>>;

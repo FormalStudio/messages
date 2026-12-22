@@ -811,7 +811,6 @@ impl Transport for DemoTransport {
             private_api: true,
             helper_connected: true,
             icloud_account: Some("you@icloud.com".into()),
-            computer: Some("you@demo".into()),
         })
     }
 
@@ -855,7 +854,11 @@ impl Transport for DemoTransport {
 
     // The fixtures reach the store as events, so the table behind them never moves.
     async fn latest_row(&self) -> TransportResult<RowCursor> {
-        Ok(RowCursor::default())
+        Ok(RowCursor { row: 0, guid: self.guid_at(0).await? })
+    }
+
+    async fn guid_at(&self, _row: i64) -> TransportResult<Option<String>> {
+        Ok(Some("demo".into()))
     }
 
     async fn rows_since(&self, _cursor: &RowCursor) -> TransportResult<Option<u64>> {

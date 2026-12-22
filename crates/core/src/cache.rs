@@ -10,7 +10,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Chat, Contact, Message, Millis, ServerIdentity};
+use crate::model::{Chat, Contact, Message, Millis};
 use crate::store::AppState;
 use crate::transport::RowCursor;
 
@@ -49,9 +49,9 @@ pub struct CachedState {
     /// Chats read here and the newest message date that read covered.
     #[serde(default)]
     pub read_at: HashMap<String, Millis>,
-    /// The Mac and account last talked to.
+    /// The account last talked to.
     #[serde(default)]
-    pub account: Option<ServerIdentity>,
+    pub icloud_account: Option<String>,
     /// Messages announced last, which are not all among the rows.
     #[serde(default)]
     pub announced: Vec<String>,
@@ -62,13 +62,11 @@ pub struct CachedState {
 struct Kept {
     #[serde(default)]
     outbox: Vec<crate::store::OutboxItem>,
-    #[serde(default)]
-    account: Option<ServerIdentity>,
 }
 
 impl From<Kept> for CachedState {
-    fn from(Kept { outbox, account }: Kept) -> Self {
-        Self { version: VERSION, synced_at: crate::store::now_ms(), outbox, account, ..Self::default() }
+    fn from(Kept { outbox }: Kept) -> Self {
+        Self { version: VERSION, synced_at: crate::store::now_ms(), outbox, ..Self::default() }
     }
 }
 
@@ -298,7 +296,7 @@ pub(crate) fn snapshot_for_cache(state: &AppState, outbox: Vec<crate::store::Out
         contacts: state.contacts.clone(),
         outbox,
         read_at,
-        account: None,
+        icloud_account: None,
         announced: Vec::new(),
     }
 }
@@ -419,7 +417,7 @@ mod tests {
         let dir = temp_dir("debounce");
         let cache = StateCache::new(&dir);
         let snapshot = |n: i64| -> Snapshot {
-            Box::new(move || CachedState { version: VERSION, synced_at: n, cursor: None, selected_chat: None, chats: vec![], messages: HashMap::new(), contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new(), account: None, announced: vec![] })
+            Box::new(move || CachedState { version: VERSION, synced_at: n, cursor: None, selected_chat: None, chats: vec![], messages: HashMap::new(), contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new(), icloud_account: None, announced: vec![] })
         };
         cache.schedule(snapshot(1));
         cache.schedule(snapshot(2));
@@ -489,7 +487,7 @@ mod tests {
                 .collect();
             messages.insert(chat.guid.clone(), rows);
         }
-        let state = CachedState { version: VERSION, synced_at: 0, cursor: None, selected_chat: None, chats, messages, contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new(), account: None, announced: vec![] };
+        let state = CachedState { version: VERSION, synced_at: 0, cursor: None, selected_chat: None, chats, messages, contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new(), icloud_account: None, announced: vec![] };
         let bytes = serde_json::to_vec(&state).unwrap();
         let started = std::time::Instant::now();
         let runs = 20;

@@ -1184,6 +1184,10 @@ impl Transport for BlueBubblesTransport {
         Ok(cursor)
     }
 
+    async fn guid_at(&self, row: i64) -> TransportResult<Option<String>> {
+        self.inner.guid_at(row).await
+    }
+
     async fn rows_since(&self, cursor: &RowCursor) -> TransportResult<Option<u64>> {
         if cursor.guid.is_some() && self.inner.guid_at(cursor.row).await? != cursor.guid {
             return Ok(None);
