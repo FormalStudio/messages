@@ -18,6 +18,7 @@ pub mod format;
 pub mod fuzzy;
 pub mod gifs;
 pub mod image;
+mod locks;
 pub mod media;
 pub mod model;
 pub mod notify;

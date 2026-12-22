@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use parking_lot::{Mutex, RwLock, RwLockReadGuard};
+use parking_lot::RwLockReadGuard;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use tokio::task::AbortHandle;
@@ -35,6 +35,7 @@ use crate::conversations::{
 };
 use crate::findmy::{FriendLocation, normalize_address};
 use crate::gifs::{Gif, GifFavorite, merge_gif_favorites};
+use crate::locks::{InnerMutex, InnerRwLock, Outer};
 use crate::model::{
     Attachment, Capabilities, Chat, Contact, FocusStatus, Handle, Message, Millis, ScheduledMessage, Service, ServerInfo, Tapback, TapbackKind,
     capabilities_for, handle_name,
@@ -276,20 +277,17 @@ pub struct MessagesStore {
 struct Inner {
     transport: Arc<dyn Transport>,
     runtime: tokio::runtime::Handle,
-    state: RwLock<AppState>,
+    state: Outer<AppState>,
     events: broadcast::Sender<StoreEvent>,
     options: StoreOptions,
     agent: Option<MacAgentClient>,
     /// Internal state not exposed to views: prefs, pending reactions,
     /// typing timers, forced-unread set, draft sync timers, outbox, focus
     /// check times, Find My stream handle, batch depth. Never held across an await.
-    ///
-    /// Lock order: `state` may be held while taking `private` or `directory`,
-    /// never the other way round.
-    private: Mutex<Private>,
+    private: InnerMutex<Private>,
     /// `contacts` by address, rebuilt only when they change, so regrouping
     /// after a message does not walk the whole address book.
-    directory: RwLock<Arc<ContactIndex>>,
+    directory: InnerRwLock<Arc<ContactIndex>>,
     stopped: AtomicBool,
     /// Cuts every `pause` short: `stop` and a reconnect.
     wake: Notify,
@@ -800,12 +798,12 @@ impl MessagesStore {
         let inner = Arc::new_cyclic(|me| Inner {
             transport,
             runtime,
-            state: RwLock::new(state),
+            state: Outer::new(state),
             events,
             options,
             agent,
-            private: Mutex::new(private),
-            directory: RwLock::new(Arc::new(ContactIndex::default())),
+            private: InnerMutex::new(private),
+            directory: InnerRwLock::new(Arc::new(ContactIndex::default())),
             stopped: AtomicBool::new(false),
             wake: Notify::new(),
             outbox_changed: Notify::new(),
@@ -2343,11 +2341,12 @@ impl MessagesStore {
                     () = self.inner.wake.notified() => {}
                 },
                 None => {
-                    // Re-checked under the lock: a reconnect that saw `flushing` set
+                    // Both held for the look and the flag: a reconnect that saw `flushing` set
                     // while this loop was leaving would otherwise strand the queue.
+                    let state = self.inner.state.read();
                     let mut private = self.inner.private.lock();
                     private.flushing = false;
-                    if private.outbox.iter().all(|item| item.state.over()) || self.stopped() || !self.online() {
+                    if private.outbox.iter().all(|item| item.state.over()) || self.stopped() || state.status != ConnectionStatus::Online {
                         return;
                     }
                     private.flushing = true;
@@ -3707,6 +3706,7 @@ mod tests {
     use crate::transport::{Page, SearchFilters, StoredMessage, TransportResult};
     use async_trait::async_trait;
     use futures_util::StreamExt;
+    use parking_lot::Mutex;
     use std::sync::atomic::AtomicU64;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -4272,6 +4272,21 @@ mod tests {
             assert_eq!(transport.lock().send_calls, ["first", "second"]);
             assert_eq!(store.pending_sends(), 0);
             assert!(store.state().messages["a"].iter().all(|item| item.guid.starts_with("msg-")));
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_queue_that_waits_for_the_connection_takes_the_locks_in_their_order() {
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            let store = started(&transport, options()).await;
+            transport.emit(TransportEvent::Connection { status: ConnectionStatus::Offline, error: None });
+            settle(&store).await;
+            store.send("a", "later", None);
+            settle(&store).await;
+            // On this task, where the panic of `locks.rs` is seen.
+            store.flush_outbox().await;
+            assert!(!store.inner.private.lock().flushing);
+            assert_eq!(store.pending_sends(), 1);
             store.stop().await;
         }
 

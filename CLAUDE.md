@@ -27,7 +27,8 @@ The seam is `MessagesStore`: the UI calls its methods and reads state under a
 short `RwLock` guard; every change sends a narrow `StoreEvent` (`Chat(guid)`,
 `Thread(guid)`, `Message{..}`, `Typing(guid)`, `Draft(guid)`, ...) on a
 broadcast channel, and `bridge.rs` notifies only the entities watching that
-topic. Nothing in the UI talks to the transport directly except search and
+topic. The store's locks have one order, `state` before `private` and
+`directory` (`locks.rs`); a debug build panics where code breaks it. Nothing in the UI talks to the transport directly except search and
 FaceTime, which own no state. `docs/rust-architecture.md` has the threading
 model and the measured performance budget; `docs/rust-parity.md` is the
 checklist the client was held to against the TS client it replaced.
