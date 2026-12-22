@@ -1101,6 +1101,13 @@ impl Transport for BlueBubblesTransport {
         Ok(Page { has_more: !raw.is_empty() && u64::from(offset) + (raw.len() as u64) < total, items: self.inner.map_messages(&raw, None).await })
     }
 
+    async fn messages_by_guid(&self, guids: &[String]) -> TransportResult<Vec<Message>> {
+        let these = WhereClause::new("message.guid IN (:...guids)", Some(json!({ "guids": guids })));
+        let limit = u32::try_from(guids.len()).unwrap_or(PAGE_LIMIT).min(PAGE_LIMIT);
+        let (raw, _) = self.inner.query_messages(these, &FULL_MESSAGE, "DESC", limit, 0).await?;
+        Ok(self.inner.map_messages(&raw, None).await)
+    }
+
     async fn search_messages(&self, query: &str, filters: &SearchFilters) -> TransportResult<Vec<Message>> {
         let mut clauses: Vec<Value> = build_search_where(filters).iter().map(WhereClause::to_json).collect();
         if !query.is_empty() {
@@ -1505,6 +1512,29 @@ mod tests {
         let second = transport.inner.fetch_chat_icon("group").await.unwrap();
         assert_eq!(std::fs::read(&second).unwrap(), b"second");
         assert!(!Path::new(&first).exists());
+    }
+
+    #[tokio::test]
+    async fn reads_messages_again_by_their_guids() {
+        let asked = Arc::new(Mutex::new(Value::Null));
+        let body = asked.clone();
+        let server = serve(move |request| {
+            *body.lock() = serde_json::from_slice(&request.body).unwrap();
+            Response::json(200, json!({ "status": 200, "metadata": { "total": 1 }, "data": [{
+                "originalROWID": 9, "guid": "photo", "text": "\u{fffc}", "isFromMe": false, "dateCreated": 1_700_000_000_000_i64,
+                "chats": [{ "guid": "iMessage;-;+15555550100" }],
+                "attachments": [{ "originalROWID": 1, "guid": "att", "uti": "public.jpeg", "mimeType": "image/jpeg", "totalBytes": 10, "transferName": "a.jpg" }],
+            }] }))
+        })
+        .await;
+        let dir = crate::dedupe::tests::TestDir::new("by-guid");
+        let found = transport_at(&server.url, &dir.join("cache")).messages_by_guid(&["photo".into(), "gone".into()]).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(!found[0].attachment_pending && found[0].attachments.len() == 1);
+        let asked = asked.lock().clone();
+        assert_eq!(asked["where"][0], json!({ "statement": "message.guid IN (:...guids)", "args": { "guids": ["photo", "gone"] } }));
+        assert_eq!(asked["limit"], 2);
+        assert!(asked["with"].as_array().unwrap().contains(&json!("attachments")));
     }
 
     #[tokio::test]

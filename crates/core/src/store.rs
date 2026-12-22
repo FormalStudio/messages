@@ -299,6 +299,8 @@ const FOCUS_CHATS: usize = 15;
 /// Each background Focus check is a round trip through the helper.
 const FOCUS_GAP_MS: u64 = 150;
 const PAGE: u32 = 50;
+/// Messages read again by guid in one request.
+const PENDING_BATCH: usize = 100;
 /// Rows kept for a conversation once it is not the open one, the same depth the cache keeps on disk.
 const KEEP_MESSAGES: usize = 100;
 /// The server is slow per message once attributedBody is requested, and one big request can hang it for minutes.
@@ -1400,6 +1402,31 @@ impl MessagesStore {
         self.inner.private.lock().caught_up = true;
         if self.inner.state.read().capabilities.scheduled_messages {
             self.refresh_scheduled().await;
+        }
+        self.refresh_pending().await
+    }
+
+    /// An attachment that arrives after its message moves none of the dates
+    /// `sweep_changes` asks about, so the messages still without theirs are read again.
+    async fn refresh_pending(&self) -> Result<(), TransportError> {
+        let pending: Vec<String> = {
+            let state = self.inner.state.read();
+            state.messages.values().flatten().filter(|message| message.attachment_pending).map(|message| message.guid.clone()).collect()
+        };
+        for guids in pending.chunks(PENDING_BATCH) {
+            if self.stopped() || !self.online() {
+                return Ok(());
+            }
+            let found = self.inner.transport.messages_by_guid(guids).await?;
+            self.inner.batch(|| {
+                for message in found {
+                    // Trimmed or deleted meanwhile, it would come back with a gap behind it.
+                    let here = self.inner.state.read().find_message(&message.chat_guid, &message.guid).is_some();
+                    if here {
+                        self.apply_message(message, true, true);
+                    }
+                }
+            });
         }
         Ok(())
     }
@@ -3543,6 +3570,7 @@ mod tests {
         list_failure: Option<TransportError>,
         /// The rows each `load_rows` asked for.
         row_calls: Vec<i64>,
+        guid_calls: Vec<usize>,
         /// Chats whose messages the server refuses to list.
         missing_chats: Vec<String>,
         load_calls: Vec<String>,
@@ -3584,6 +3612,7 @@ mod tests {
                 send_failures: VecDeque::new(),
                 list_failure: None,
                 row_calls: Vec::new(),
+                guid_calls: Vec::new(),
                 missing_chats: Vec::new(),
                 load_calls: Vec::new(),
                 attachment_calls: Vec::new(),
@@ -3743,6 +3772,12 @@ mod tests {
                 fake.messages.iter().filter(|item| [item.date_read, item.date_delivered, item.date_edited].iter().flatten().any(|at| *at > since)).cloned().collect();
             let items: Vec<Message> = changed.iter().skip(offset as usize).take(limit as usize).cloned().collect();
             Ok(Page { has_more: offset as usize + items.len() < changed.len(), items })
+        }
+
+        async fn messages_by_guid(&self, guids: &[String]) -> TransportResult<Vec<Message>> {
+            let mut fake = self.lock();
+            fake.guid_calls.push(guids.len());
+            Ok(fake.messages.iter().filter(|item| guids.contains(&item.guid)).cloned().collect())
         }
 
         async fn search_messages(&self, _query: &str, _filters: &SearchFilters) -> TransportResult<Vec<Message>> {
@@ -4705,6 +4740,36 @@ mod tests {
             store.reconcile().await;
             store.select_chat(Some("b")).await;
             assert!(store.state().messages["b"][0].date_read.is_some());
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn an_attachment_that_arrives_after_its_message_is_found_wherever_that_is_loaded() {
+            let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
+            for guid in ["a", "b"] {
+                transport.lock().messages.extend((0..130).map(|index| Message { attachment_pending: index < 120, ..message(guid, "", 1000 + index, false) }));
+            }
+            let store = paged(&transport).await;
+            store.load_older("a", true).await;
+            store.load_older("a", true).await;
+            store.reconcile().await;
+            assert!(store.state().messages["a"][0].attachment_pending);
+            for item in transport.lock().messages.iter_mut().filter(|item| item.attachment_pending) {
+                item.attachment_pending = false;
+                item.attachments = media(&item.chat_guid, &format!("att-{}", item.guid), 1, 10, "image/jpeg").attachments;
+            }
+            transport.lock().guid_calls.clear();
+            store.reconcile().await;
+            let state = store.state();
+            assert_eq!(state.messages["a"].len(), 130);
+            assert!(state.messages.values().flatten().all(|item| !item.attachment_pending));
+            assert_eq!(state.messages["a"].iter().chain(&state.messages["b"]).filter(|item| item.attachments.len() == 1).count(), 120 + 40);
+            drop(state);
+            // The newest page of the open thread was read before them.
+            assert_eq!(transport.lock().guid_calls, [100, 20]);
+            transport.lock().guid_calls.clear();
+            store.reconcile().await;
+            assert!(transport.lock().guid_calls.is_empty());
             store.stop().await;
         }
 

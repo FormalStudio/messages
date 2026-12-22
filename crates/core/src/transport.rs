@@ -188,6 +188,8 @@ pub trait Transport: Send + Sync + 'static {
     /// Messages read, delivered, edited or unsent since `since`.
     async fn changed_messages(&self, since: Millis, limit: u32, offset: u32) -> TransportResult<Page<Message>>;
     /// Newest first.
+    /// The messages with these guids, in no order; one the Mac no longer has is left out.
+    async fn messages_by_guid(&self, guids: &[String]) -> TransportResult<Vec<Message>>;
     async fn search_messages(&self, query: &str, filters: &SearchFilters) -> TransportResult<Vec<Message>>;
     async fn list_contacts(&self) -> TransportResult<Vec<Contact>>;
     /// Asks whether the address book changed since it was last read, and emits `Contacts` when it did.

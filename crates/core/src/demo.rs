@@ -862,6 +862,10 @@ impl Transport for DemoTransport {
         Ok(Page { items: Vec::new(), has_more: false })
     }
 
+    async fn messages_by_guid(&self, _guids: &[String]) -> TransportResult<Vec<Message>> {
+        Ok(Vec::new())
+    }
+
     async fn search_messages(&self, query: &str, filters: &SearchFilters) -> TransportResult<Vec<Message>> {
         let needle = query.trim().to_lowercase();
         let state = self.inner.state.lock();
