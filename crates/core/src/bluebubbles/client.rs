@@ -229,6 +229,8 @@ struct Inner {
     chat_services: RwLock<HashMap<String, Service>>,
     /// Group photos looked up this session, None for a group without one, so no chat is asked again every pass.
     icons: Mutex<HashMap<String, Option<String>>>,
+    /// False once rows were skipped, since one of them can have said that a group's photo changed.
+    icons_on_disk_current: AtomicBool,
     icon_slots: Semaphore,
     avatars_ready: tokio::sync::OnceCell<()>,
     ffmpeg: tokio::sync::OnceCell<bool>,
@@ -259,6 +261,7 @@ impl BlueBubblesTransport {
                 downloads: Mutex::new(HashMap::new()),
                 chat_services: RwLock::new(HashMap::new()),
                 icons: Mutex::new(HashMap::new()),
+                icons_on_disk_current: AtomicBool::new(true),
                 icon_slots: Semaphore::new(ICON_SLOTS),
                 avatars_ready: tokio::sync::OnceCell::new(),
                 ffmpeg: tokio::sync::OnceCell::new(),
@@ -586,10 +589,10 @@ impl Inner {
             return known;
         }
         let files = self.icon_files(chat_guid).await;
-        if let Some(found) = files.iter().find(|file| file.extension().is_some_and(|extension| extension == "png")).or(files.first()) {
-            let found = Some(path_string(found));
-            self.icons.lock().insert(chat_guid.to_owned(), found.clone());
-            return found;
+        let saved = files.iter().find(|file| file.extension().is_some_and(|extension| extension == "png")).or(files.first()).map(|file| path_string(file));
+        if saved.is_some() && self.icons_on_disk_current.load(Ordering::Acquire) {
+            self.icons.lock().insert(chat_guid.to_owned(), saved.clone());
+            return saved;
         }
         let _slot = self.icon_slots.acquire().await.ok()?;
         if let Some(known) = known() {
@@ -605,17 +608,22 @@ impl Inner {
         .await
         .ok()
         .flatten();
-        let (status, bytes) = fetched?;
+        // Without an answer the photo from last time stands, and the next pass asks again.
+        let Some((status, bytes)) = fetched else { return saved };
         if status == reqwest::StatusCode::NOT_FOUND {
+            self.forget_chat_icon(chat_guid).await;
             self.icons.lock().insert(chat_guid.to_owned(), None);
             return None;
         }
-        let bytes = bytes?.to_vec();
+        let Some(bytes) = bytes.map(|bytes| bytes.to_vec()) else { return saved };
         self.ensure_avatars_dir().await.ok()?;
         let name = format!("chat-{}-{}", sha1_hex(chat_guid), &sha1_hex(&bytes)[..12]);
         let path = self.avatars_dir().join(format!("{name}.jpg"));
         tokio::fs::write(&path, &bytes).await.ok()?;
         let icon = self.write_square(bytes, &self.avatars_dir().join(format!("{name}.png")), &path).await;
+        for old in files.iter().filter(|file| file.file_stem().is_none_or(|stem| stem.to_string_lossy() != name)) {
+            let _ = tokio::fs::remove_file(old).await;
+        }
         self.icons.lock().insert(chat_guid.to_owned(), Some(icon.clone()));
         Some(icon)
     }
@@ -1007,7 +1015,10 @@ impl Transport for BlueBubblesTransport {
 
     /// The server has no "highest row" to ask for. The message count is never past
     /// it, since row numbers are not reused, and what lies beyond is one page.
+    /// Whoever asks skips the rows up to it, so the group photos are asked for again.
     async fn latest_row(&self) -> TransportResult<RowCursor> {
+        self.inner.icons_on_disk_current.store(false, Ordering::Release);
+        self.inner.icons.lock().clear();
         let totals: Value = self.inner.data(reqwest::Method::GET, "/server/statistics/totals", &[], Body::None).await?;
         let mut cursor = RowCursor { row: totals.get("messages").and_then(Value::as_i64).unwrap_or(0), guid: None };
         loop {
@@ -1428,6 +1439,34 @@ mod tests {
         photo.lock().0 = 404;
         inner.forget_chat_icon("group").await;
         assert_eq!(inner.fetch_chat_icon("group").await, None);
+    }
+
+    #[tokio::test]
+    async fn asks_for_group_photos_again_once_rows_were_skipped() {
+        let photo = Arc::new(Mutex::new((200, b"first".to_vec())));
+        let current = photo.clone();
+        let server = serve(move |request| {
+            let (status, bytes) = current.lock().clone();
+            match request.path() {
+                "/api/v1/server/statistics/totals" => Response::json(200, json!({ "status": 200, "data": { "messages": 0 } })),
+                "/api/v1/message/query" => Response::json(200, json!({ "status": 200, "data": [], "metadata": { "total": 0 } })),
+                _ => Response::bytes(status, &bytes),
+            }
+        })
+        .await;
+        let dir = crate::dedupe::tests::TestDir::new("group-icon-skipped");
+        let first = transport_at(&server.url, &dir.join("cache")).inner.fetch_chat_icon("group").await.unwrap();
+        photo.lock().1 = b"second".to_vec();
+        let transport = transport_at(&server.url, &dir.join("cache"));
+        assert_eq!(transport.inner.fetch_chat_icon("group").await, Some(first.clone()));
+
+        transport.latest_row().await.unwrap();
+        photo.lock().0 = 500;
+        assert_eq!(transport.inner.fetch_chat_icon("group").await, Some(first.clone()));
+        photo.lock().0 = 200;
+        let second = transport.inner.fetch_chat_icon("group").await.unwrap();
+        assert_eq!(std::fs::read(&second).unwrap(), b"second");
+        assert!(!Path::new(&first).exists());
     }
 
     #[tokio::test]
