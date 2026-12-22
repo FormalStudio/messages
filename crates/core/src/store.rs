@@ -2603,7 +2603,10 @@ impl MessagesStore {
 
     /// Takes a message that failed to send out of the thread.
     pub fn discard(&self, chat_guid: &str, message_guid: &str) {
-        self.take_failed(chat_guid, message_guid);
+        let Some(failed) = self.take_failed(chat_guid, message_guid) else { return };
+        // With no other row here, only the server knows what the chat is back to.
+        let bare = self.inner.state.read().chat(&failed.chat_guid).is_some_and(|chat| chat.last_message.is_none());
+        self.follow_up([Followup { fetch_chat: bare.then(|| failed.chat_guid.clone()), ..Followup::default() }]);
     }
 
     fn take_failed(&self, chat_guid: &str, message_guid: &str) -> Option<Arc<Message>> {
@@ -2635,6 +2638,13 @@ impl MessagesStore {
         self.apply_message(optimistic.clone(), Arrival::Local);
         self.enqueue(optimistic, send);
     }
+            let last = state.messages.get(&failed.chat_guid).and_then(|list| list.last()).cloned();
+            self.inner.patch_chat(state, events, &failed.chat_guid, |row| {
+                if row.last_message.as_ref().is_some_and(|last| last.guid == message_guid) {
+                    row.last_activity = last.as_ref().map_or(0, |last| last.date);
+                    row.last_message = last.map(|last| (*last).clone());
+                }
+            });
 
     fn find_message(&self, chat_guid: &str, message_guid: &str) -> Option<Arc<Message>> {
         self.inner.state.read().find_message(chat_guid, message_guid).cloned()
@@ -4709,6 +4719,37 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
+        #[tokio::test(start_paused = true)]
+        async fn a_failed_message_takes_its_preview_along_when_it_is_deleted() {
+            let transport = FakeTransport::new(vec![chat("a", 1000), chat("b", 900)]);
+            let earlier = message("b", "earlier", 900, false);
+            transport.lock().messages.push(earlier.clone());
+            let store = started(&transport, StoreOptions { warm_chats: Some(0), ..options() }).await;
+            store.load_older("b", true).await;
+            transport.lock().send_failures = VecDeque::from([Failure::Server, Failure::Server]);
+            for guid in ["a", "b"] {
+                store.send(guid, "refused", None);
+            }
+            settle(&store).await;
+            assert!(store.state().chats.iter().all(|chat| chat.last_activity > 1000));
+            for guid in ["a", "b"] {
+                let failed = store.state().chat(guid).unwrap().last_message.clone().unwrap();
+                assert_eq!(failed.text, "refused");
+                store.discard(guid, &failed.guid);
+            }
+            settle(&store).await;
+            let state = store.state();
+            let b = state.chat("b").unwrap();
+            assert_eq!((b.last_message.as_ref().map(|last| last.guid.as_str()), b.last_activity), (Some(earlier.guid.as_str()), 900));
+            let a = state.chat("a").unwrap();
+            assert_eq!((a.last_message.as_ref(), a.last_activity), (None, 1000));
+            assert_eq!(state.chats[0].guid, "a");
+            let cached = snapshot_for_cache(&state, Vec::new(), HashMap::new());
+            assert!(cached.chats.iter().all(|chat| chat.last_message.as_ref().is_none_or(|last| last.text != "refused")));
+            drop(state);
+            store.stop().await;
+        }
+
         async fn try_again_keeps_the_reply_and_leaves_the_composer_alone() {
             let transport = FakeTransport::new(vec![chat("a", 1000)]);
             let earlier = message("a", "context", 500, false);
