@@ -370,19 +370,21 @@ pub struct ServerInfo {
 }
 
 impl ServerInfo {
-    /// Some Macs name no iCloud account. The iMessage one says less: another that signs in
-    /// shows only once it has a chat of its own.
+    /// The account to tell the server by. Some Macs name no iCloud account. The iMessage one is
+    /// that of the newest iMessage chat, so another that signs in shows only once the newest is
+    /// one of its own. Which of the two it came from is not part of the answer.
     pub fn account(&self) -> Option<&String> {
         self.icloud_account.as_ref().or(self.imessage_account.as_ref())
     }
 }
 
-/// Whose messages a server sends: an Apple Account on a Mac. Its address is no part of
-/// that, since a tunnel can lead to another Mac tomorrow, and neither is the host name it
-/// reports, which follows the network. It names nothing else that stays, so the Mac is told
-/// by a message at a row of its table.
+/// What a server looks like: the Apple Account it names, and the message at one row of its
+/// table. Enough to notice another one on a stable Mac with a single account, and no proof
+/// that it is the same: CLAUDE.md lists what goes unseen. Its address is no part of it, since
+/// a tunnel can lead to another Mac tomorrow, and neither is the host name it reports, which
+/// follows the network.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ServerIdentity {
+pub struct ServerMarks {
     pub account: String,
     pub row: i64,
     pub guid: String,

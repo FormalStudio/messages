@@ -84,8 +84,8 @@ fn avatars_beside(attachments: &Path) -> PathBuf {
 
 /// One connection per request, used for nothing else and never made again: only then does a
 /// connection that failed mean that nothing was sent. A redirect would be a second one,
-/// after a server that has the whole message. What asks who the server is goes this way
-/// too: a connection that was open already can lead to where the address no longer does.
+/// after a server that has the whole message. What asks what the server looks like goes this
+/// way too: a connection that was open already can lead to where the address no longer does.
 fn single_use_client() -> reqwest::Client {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())

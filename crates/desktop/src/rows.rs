@@ -399,7 +399,7 @@ mod tests {
     fn a_send_that_ended_says_why_and_a_pending_one_waits_offline() {
         let refused = message("w", 0, |m| {
             m.from_me = true;
-            m.error = Some("Not sent: another Mac or Apple Account is connected now".into());
+            m.error = Some("Not sent: this looks like another Mac or Apple Account".into());
         });
         let lost = message("x", 5, |m| {
             m.from_me = true;
@@ -420,7 +420,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(receipts[0], Some(Receipt { text: "Not sent: another Mac or Apple Account is connected now".into(), failed: true }));
+        assert_eq!(receipts[0], Some(Receipt { text: "Not sent: this looks like another Mac or Apple Account".into(), failed: true }));
         assert_eq!(receipts[1], Some(Receipt { text: "Not confirmed. It may already have arrived.".into(), failed: false }));
         assert_eq!(receipts[2], Some(Receipt { text: "Waiting for connection\u{2026}".into(), failed: false }));
     }

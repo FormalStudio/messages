@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
-use crate::model::{Chat, Contact, FocusStatus, Handle, Message, Millis, ScheduledMessage, ServerIdentity, ServerInfo, Service, TapbackKind};
+use crate::model::{Chat, Contact, FocusStatus, Handle, Message, Millis, ScheduledMessage, ServerInfo, ServerMarks, Service, TapbackKind};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ConnectionStatus {
@@ -25,7 +25,7 @@ pub const SEND_ATTACHMENT_TIMEOUT: Duration = Duration::from_secs(21 * 60);
 /// `Server` is a definite answer (a 4xx or 5xx envelope) and is never retried.
 /// `Queued` is the answer to a repeat of a send the server is still working on.
 /// `Unsent` is a send of which no byte can have arrived: its one connection was never
-/// made, there was nothing to send, or `check` did not let it go.
+/// made, there was nothing to send, or `looks_the_same` did not let it go.
 /// `Network` is anything else a request throws, a dropped socket, a timeout or a redirect:
 /// it says nothing about whether the request got through.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -194,13 +194,14 @@ pub enum TransportKind {
     Demo,
 }
 
-pub(crate) const MAC_OTHER: &str = "another Mac or Apple Account is connected now";
+pub(crate) const MAC_OTHER: &str = "this looks like another Mac or Apple Account";
 pub(crate) const MAC_SILENT: &str = "the Mac does not say which Apple Account it uses";
 pub(crate) const MAC_UNKNOWN: &str = "nothing says which Mac and Apple Account it was meant for";
 
-/// Leave to change one thing on the Mac. Only `check` gives it, and every call of
-/// `Transport` that changes something takes one, so none can go out unchecked. Typing takes
-/// none: it leaves nothing behind, and its end goes over the socket that is open already.
+/// Leave to change one thing on the Mac: the server was asked, and looked like the one it was
+/// meant for. Only `looks_the_same` gives it, and every call of `Transport` that changes
+/// something takes one, so none can skip the question. Typing takes none: it leaves nothing
+/// behind, and its end goes over the socket that is open already.
 #[derive(Debug)]
 pub struct Cleared(());
 
@@ -211,10 +212,11 @@ impl Cleared {
     }
 }
 
-/// Asks the server itself, at this moment, whether it is the one something was `meant` for:
-/// the address, the Mac behind it and the account on that Mac can all change without a word
-/// on the connection. `heard` gets what it says about itself.
-pub async fn check(transport: &dyn Transport, meant: Option<&ServerIdentity>, heard: impl FnOnce(ServerInfo)) -> TransportResult<Cleared> {
+/// A best effort to notice another Mac or account behind the address, which nothing on the
+/// connection tells: asks the server what it looks like and compares that with the one
+/// something was `meant` for. It can miss one that looks the same (`ServerMarks`), or that
+/// takes over between this answer and the request. `heard` gets what the server says about itself.
+pub async fn looks_the_same(transport: &dyn Transport, meant: Option<&ServerMarks>, heard: impl FnOnce(ServerInfo)) -> TransportResult<Cleared> {
     let refused = |why: &str| Err(TransportError::Unsent(why.to_owned()));
     let Some(meant) = meant else { return refused(MAC_UNKNOWN) };
     let (info, guid) = tokio::try_join!(transport.server_info(), transport.guid_at(meant.row)).map_err(|error| TransportError::Unsent(error.to_string()))?;
@@ -234,7 +236,7 @@ pub trait Transport: Send + Sync + 'static {
     /// Resolves once the server answered and the event stream is open. Fails on the first error; the store retries.
     async fn connect(&self) -> TransportResult<ServerInfo>;
     async fn disconnect(&self);
-    /// Who answers at the other end, asked now and on a new connection, like `guid_at` and
+    /// What the server says about itself, asked now and on a new connection, like `guid_at` and
     /// `latest_row`: what comes next can go over a new one too.
     async fn server_info(&self) -> TransportResult<ServerInfo>;
     /// Every event from now on. The store is the only subscriber in practice; each call gets its own receiver.

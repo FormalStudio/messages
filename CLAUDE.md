@@ -91,7 +91,7 @@ in one `SendState`:
 
 - `Queued`: no byte of it left this machine.
 - `Attempted`: the server may have it. On disk, with the time the server gives up on it
-  too, before the server is asked who it is and before the POST. The server can only name
+  too, before the server is looked at and before the POST. The server can only name
   it once the request was handed to the transport (`OutboxItem::confirmable`).
 - `Unconfirmed`: that time is up and nothing said what became of it.
 - `Failed`: `attempted: true` when the server refused it, `false` when it never left.
@@ -121,9 +121,9 @@ HTTP, with a cache on disk).
 | File hangs, is gone or is over 250 MB | Failed, never left, after two minutes at most; later sends in its chat, and attachments in every other, wait that long | - | - | - | o `a_file_that_hangs_...`, `a_file_that_is_gone_...` |
 | Echo with our temp guid | a row of its own | confirmed | confirmed | a row of its own | `an_echo_with_our_temp_guid` |
 | Echo without it | a row of its own | same | same | same | `an_echo_without_it` |
-| Online | sent, once the server has said who it is | - | - | - | `the_connection_comes_back` |
+| Online | sent, once the server looks the same | - | - | - | `the_connection_comes_back` |
 | Connection drops | stays, also while the attempt is written down | waits | - | - | s `a_send_whose_connection_goes_...`, `a_send_runs_out_of_time_...` |
-| Another Mac or account, or none that says so, or no answer to who it is | Failed, never left | waits | - | - | `another_mac_or_account_...`, s `a_mac_that_changes_...` |
+| The server looks like another Mac or account, names no account, or does not answer | Failed, never left | waits | - | - | `another_mac_or_account_...`, s `a_server_that_looks_different_...` |
 | Another address, password, version, host name or agent | sent | waits | - | - | o `a_new_address_...`, `another_agent` |
 | Deadline | - | Unconfirmed | - | - | `the_deadline` |
 | Clock turned | - | the full time again at most | - | - | `a_clock_that_was_turned` |
@@ -132,7 +132,7 @@ HTTP, with a cache on disk).
 | Quit | Queued | five seconds for the answer, then waits | same | same | `a_quit_and_the_launch_after_it` |
 | Launch finds a cached message with its temp guid | Queued | confirmed | confirmed | same | `a_launch_that_finds_...` |
 | State file damaged around it | same | waits | same | same | `a_state_file_that_is_damaged_...`, o `a_recovery_cut_short_...` |
-| Try Again, or Send Again for one that is not confirmed | - | - | a new send, for the Mac that is there now | same | `try_again_and_delete`, s `another_try_goes_once_...` |
+| Try Again, or Send Again for one that is not confirmed | - | - | a new send, for the server that is there now | same | `try_again_and_delete`, s `another_try_goes_once_...` |
 | Delete | - | - | gone once that is on disk; stays, with an error, when the disk refuses | same | `try_again_and_delete`, o `a_deletion_the_disk_refuses_...` |
 | Its chat is deleted here | refused, nothing is asked | same | same | same | `a_deleted_chat` |
 | Its chat is not on this Mac | stays listed | same | same | same | `a_chat_that_leaves_...`, s `a_chat_with_a_send_in_it_...` |
@@ -145,32 +145,40 @@ list from the server decides. What is written in it meanwhile waits for the answ
 `Unsent` is the one error that proves nothing left, so it is only what a request on a
 connection of its own says when that connection was not made: sends and deletions have a
 client that follows no redirect, reuses no connection and repeats nothing (`single_use_client`).
-The reads that say who the server is use it too.
+The reads that look at the server use it too.
 Nothing in a thread tells mine from another device's, so there is no lookup after a lost
 answer. An attachment is read into memory, and a large GIF shrunk, on a task beside the
 queue (`prepare`, `Transport::prepare_attachment`), one file at a time over all chats, and the
 next one once that is sent: the queue itself reads no file of the user's. `flush_outbox` sends and runs only while there is a connection; `watch_deadlines`
 ends what ran out of time and needs none.
 
-A send carries the `ServerIdentity` it was written for, and `transport::check` asks the server
-itself right before each send, after everything that takes time: neither a tunnel that leads
-to another Mac nor another account on the same one drops the connection. So does every other
-change, for the server that was shown at the click: each call of `Transport` that changes
-something takes a `Cleared`, which only `check` can make. Typing is the exception. What
-is not known equals nothing. BlueBubbles reports no hardware or install id, only
-`user@hostname`, which follows the network and is not used. The Mac is told by the message
-at a row of its table instead (`ServerIdentity::row`, `guid`), and the account by
-`detected_icloud`, or by `detected_imessage` on a Mac that leaves that out. The latter is the
-login of the newest iMessage chat: another account that signs in goes unseen until it has a
-chat of its own. None of it can tell a Mac from a clone or a migrated copy of it with the same
-messages up to that row, or see an iMessage account that differs from the iCloud one. If
-exactly that message is deleted on the Mac, what was written before the next pass fails and
-asks the user.
+A send carries the `ServerMarks` it was written for, and `transport::looks_the_same` asks the
+server for them again right before each send, after everything else that takes time: a tunnel
+that leads to another Mac, or another account on the same one, does not drop the connection.
+Every other change is checked against the server that was shown at the click: each call of
+`Transport` that changes something takes a `Cleared`, which only `looks_the_same` can make.
+Typing is the exception. A mark that is missing on either side counts as different.
+
+This is a best effort to notice another server, made for a stable Mac with one account, and
+not proof of which one it is. BlueBubbles reports no hardware or install id, only
+`user@hostname`, which follows the network and is not used. The marks are the message at one
+row of its table (`row`, `guid`) and the account: `detected_icloud`, or `detected_imessage`
+on a Mac that leaves that out. What goes unseen:
+
+- The account comes from the other of those two fields and reads the same.
+- Two databases with the same message at that row: a clone, a restored backup or a migrated Mac.
+- A new iMessage account while the newest iMessage chat is still one of the old account, as
+  `detected_imessage` is the login of that chat; or one that differs from the iCloud account.
+- A server that changes between its answer and the request that follows.
+
+After a refusal the app goes by the server that is there now, so the next click is meant for
+that one. If exactly the message at that row is deleted on the Mac, what was written before
+the next pass fails and asks the user.
 
 A state file that cannot be used stays where it is until the next write replaces it, with a
 copy in `state.json.unreadable`. Only the outbox is taken over from it (`StateCache::load`).
-An entry without a state is from an older build and counts as attempted, one without an
-identity is left to the user.
+An entry without a state is from an older build and counts as attempted, one without
+`marks` is left to the user.
 
 Another server or password makes a new store on the same outbox and cache file, so it
 starts only once the old one has stopped (`StoreOptions::after`), the cache written and
