@@ -804,8 +804,9 @@ impl WhereClause {
         WhereClause { statement: statement.to_owned(), args }
     }
 
+    /// The server refuses a clause without `args`, also when it takes none.
     fn to_json(&self) -> Value {
-        object(vec![("statement", Some(Value::from(self.statement.clone()))), ("args", self.args.clone())])
+        json!({ "statement": self.statement, "args": self.args.clone().unwrap_or_else(|| json!({})) })
     }
 }
 
@@ -1333,7 +1334,7 @@ mod tests {
         });
         assert_eq!(clauses.len(), 3);
         assert_eq!(clauses[2].to_json(), json!({ "statement": "chat.guid IN (:...chatGuids)", "args": { "chatGuids": ["a"] } }));
-        assert_eq!(clauses[1].to_json(), json!({ "statement": "attachment.mime_type LIKE 'video/%'" }));
+        assert_eq!(clauses[1].to_json(), json!({ "statement": "attachment.mime_type LIKE 'video/%'", "args": {} }));
     }
 
     #[test]
@@ -1426,7 +1427,7 @@ mod tests {
     }
 
     /// Read-only calls against the server in `~/.config/messages/config.json`:
-    /// server info, a few chats, one page of messages, a sweep query, one
+    /// server info, a few chats, one page of messages, every search filter, one
     /// attachment download, then 30 s of socket events. Prints counts and event
     /// names only. `cargo test -p messages-core live_server -- --ignored --nocapture`
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1462,7 +1463,19 @@ mod tests {
             .search_messages("", &SearchFilters { after: Some(now - 7 * 24 * 3_600_000), limit: Some(10), ..Default::default() })
             .await
             .unwrap();
-        println!("sweep: {} messages since a week ago", sweep.len());
+        println!("search: {} messages since a week ago", sweep.len());
+        let contacts = transport.list_contacts().await.unwrap();
+        let everyone = transport.list_chats(ListChatsOptions { limit: Some(200), offset: None }).await.unwrap().items;
+        let named = everyone.iter().flat_map(|chat| &chat.participants).find_map(|handle| handle.name.clone());
+        let mut queries: Vec<String> = ["has:photo", "has:video", "has:file", "has:link", "from:me", "in:nobody-by-this-name"].map(str::to_owned).to_vec();
+        queries.extend(named.map(|name| format!("from:\"{name}\"")));
+        let shared: Vec<Arc<Chat>> = everyone.into_iter().map(Arc::new).collect();
+        for query in queries {
+            let context = crate::search::SearchContext { contacts: &contacts, chats: &shared };
+            let (text, filters) = crate::search::resolve_search_query(&crate::search::parse_search_query(&query), &context);
+            let found = transport.search_messages(&text, &SearchFilters { limit: Some(20), ..filters }).await.unwrap();
+            println!("search {}: {} messages", query.split('"').next().unwrap(), found.len());
+        }
 
         let attachment = chats
             .items

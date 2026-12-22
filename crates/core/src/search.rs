@@ -1,9 +1,8 @@
 //! The sidebar query language (`from:`, `has:`, `before:`, `after:`, `in:`).
 
-use std::collections::HashSet;
-
 use chrono::NaiveDate;
 
+use crate::contacts::AddressMap;
 use crate::model::{chat_title, Chat, Contact, Millis};
 use crate::transport::{AttachmentFilter, SearchFilters};
 
@@ -88,27 +87,27 @@ pub struct SearchContext<'a> {
     pub chats: &'a [std::sync::Arc<Chat>],
 }
 
-/// A contact whose name contains the token, every one of its addresses. Falls back to the token itself, in case it is already an address.
+/// Every address of whoever the token names: a contact, or someone in a chat.
+/// Falls back to the token itself, in case it is already an address. The server
+/// compares addresses letter by letter, so each one also comes the way the chats
+/// write it.
 fn resolve_sender(token: &str, context: &SearchContext<'_>) -> Vec<String> {
     let needle = token.to_lowercase();
-    let contact_matches: Vec<&Contact> = context.contacts.iter().filter(|c| c.name.to_lowercase().contains(&needle)).collect();
-    if !contact_matches.is_empty() {
-        return contact_matches.into_iter().flat_map(|c| c.addresses.clone()).collect();
+    let named = |name: &str| name.to_lowercase().contains(&needle);
+    let mut addresses: Vec<String> = context.contacts.iter().filter(|contact| named(&contact.name)).flat_map(|contact| contact.addresses.clone()).collect();
+    if addresses.is_empty() {
+        addresses.push(token.to_owned());
     }
-    let mut handle_addresses: Vec<String> = Vec::new();
-    let mut seen = HashSet::new();
-    for chat in context.chats {
-        for handle in &chat.participants {
-            if handle.name.as_deref().is_some_and(|name| name.to_lowercase().contains(&needle)) && seen.insert(handle.address.clone()) {
-                handle_addresses.push(handle.address.clone());
-            }
+    let mut wanted = AddressMap::default();
+    for address in &addresses {
+        wanted.insert(address, ());
+    }
+    for handle in context.chats.iter().flat_map(|chat| &chat.participants) {
+        if (handle.name.as_deref().is_some_and(named) || wanted.get(&handle.address).is_some()) && !addresses.contains(&handle.address) {
+            addresses.push(handle.address.clone());
         }
     }
-    if !handle_addresses.is_empty() {
-        handle_addresses
-    } else {
-        vec![token.to_owned()]
-    }
+    addresses
 }
 
 fn resolve_chat_name(token: &str, context: &SearchContext<'_>) -> Vec<String> {
@@ -281,7 +280,18 @@ mod tests {
         let (contacts, chats) = context();
         let ctx = SearchContext { contacts: &contacts, chats: &chats };
         let (_, filters) = resolve_search_query(&parse_search_query("from:Jordan"), &ctx);
-        assert_eq!(filters.senders, vec!["+14155550188"]);
+        assert_eq!(filters.senders, vec!["Jordan", "+14155550188"]);
+    }
+
+    #[test]
+    fn a_number_is_searched_the_way_the_chats_write_it() {
+        let contacts = vec![contact("Nadia Berg", &["612 34 56 78"])];
+        let chats = vec![chat("iMessage;-;+34612345678", vec![handle("+34612345678", None)])];
+        let ctx = SearchContext { contacts: &contacts, chats: &chats };
+        for query in ["from:nadia", "from:612345678"] {
+            let (_, filters) = resolve_search_query(&parse_search_query(query), &ctx);
+            assert!(filters.senders.contains(&"+34612345678".to_owned()), "{query}");
+        }
     }
 
     #[test]
