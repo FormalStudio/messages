@@ -1,0 +1,366 @@
+//! The real binary over stdio, against the core's scripted server.
+
+#[path = "../../core/src/testing.rs"]
+#[allow(dead_code)]
+mod testing;
+
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use testing::{Request, Response, Server, serve, temp_dir};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+
+const ANA: &str = "any;-;+34600000001";
+const APPLE: &str = "any;-;Apple";
+const GROUP: &str = "any;+;chat1";
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// A message `ago` milliseconds old.
+fn message(guid: &str, chat: &str, sender: &str, text: &str, ago: i64) -> Value {
+    let date = now() - ago;
+    json!({
+        "guid": guid, "text": text, "isFromMe": sender == "me", "dateCreated": date, "dateDelivered": null,
+        "handle": if sender == "me" { Value::Null } else { json!({ "address": sender, "service": "SMS" }) },
+        "chats": [{ "guid": chat }], "attachments": [],
+    })
+}
+
+type Table = Arc<Mutex<Vec<Value>>>;
+
+fn args<'a>(body: &'a Value, name: &str) -> Option<&'a Value> {
+    body["where"].as_array()?.iter().find_map(|clause| clause["args"].get(name))
+}
+
+fn answer(request: &Request, table: &Table) -> Response {
+    let ok = |data: Value| Response::json(200, json!({ "status": 200, "data": data }));
+    let body = request.json();
+    match (request.method.as_str(), request.path()) {
+        _ if !request.target.contains("password=pw") => Response::json(401, json!({ "status": 401 })),
+        ("GET", "/api/v1/contact") => ok(json!([{ "id": "1", "displayName": "Ana Ruiz", "phoneNumbers": [{ "address": "600 00 00 01" }], "emails": [] }])),
+        ("POST", "/api/v1/chat/query") => {
+            let last = |guid: &str| table.lock().iter().filter(|row| row["chats"][0]["guid"] == guid).max_by_key(|row| row["dateCreated"].as_i64()).cloned();
+            let chat = |guid: &str, style: u8, name: Option<&str>, people: &[&str]| {
+                let people: Vec<Value> = people.iter().map(|address| json!({ "address": address, "service": "SMS" })).collect();
+                json!({ "guid": guid, "style": style, "chatIdentifier": guid.rsplit(';').next(), "displayName": name, "participants": people, "lastMessage": last(guid) })
+            };
+            ok(json!([chat(ANA, 45, None, &["+34600000001"]), chat(APPLE, 45, None, &["Apple"]), chat(GROUP, 43, Some("Dinner"), &["+34600000001", "+34600000002"])]))
+        }
+        ("POST", "/api/v1/message/query") => {
+            let text = args(&body, "text").and_then(Value::as_str).map(|text| text.trim_matches('%').to_lowercase());
+            let mut rows: Vec<Value> = table.lock().clone();
+            rows.retain(|row| {
+                row["dateCreated"].as_i64() >= body["after"].as_i64()
+                    && args(&body, "chatGuids").is_none_or(|guids| guids.as_array().unwrap().contains(&row["chats"][0]["guid"]))
+                    && text.as_ref().is_none_or(|text| row["text"].as_str().unwrap_or_default().to_lowercase().contains(text))
+            });
+            rows.sort_by_key(|row| std::cmp::Reverse(row["dateCreated"].as_i64()));
+            let number = |key: &str| body[key].as_u64().unwrap() as usize;
+            ok(rows.into_iter().skip(number("offset")).take(number("limit")).collect())
+        }
+        _ => Response::json(404, json!({ "status": 404 })),
+    }
+}
+
+struct Agent {
+    child: Child,
+    input: Option<ChildStdin>,
+    output: Lines<BufReader<ChildStdout>>,
+    next: u64,
+    home: PathBuf,
+}
+
+impl Agent {
+    async fn start(url: &str) -> Self {
+        let home = temp_dir("mcp");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_messages-mcp"))
+            .env_clear()
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_CACHE_HOME", home.join("cache"))
+            .env("MESSAGES_SERVER_URL", url)
+            .env("MESSAGES_SERVER_PASSWORD", "pw")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (input, output) = (child.stdin.take(), BufReader::new(child.stdout.take().unwrap()).lines());
+        let mut agent = Agent { child, input, output, next: 0, home };
+        let hello = json!({ "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } });
+        let hello = agent.request("initialize", hello).await;
+        assert_eq!(hello["result"]["serverInfo"]["name"], "messages");
+        agent.write(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).await;
+        agent
+    }
+
+    async fn write(&mut self, line: Value) {
+        self.input.as_mut().unwrap().write_all(format!("{line}\n").as_bytes()).await.unwrap();
+    }
+
+    async fn send(&mut self, method: &str, params: Value) -> u64 {
+        self.next += 1;
+        self.write(json!({ "jsonrpc": "2.0", "id": self.next, "method": method, "params": params })).await;
+        self.next
+    }
+
+    async fn read(&mut self) -> Value {
+        let line = tokio::time::timeout(Duration::from_secs(20), self.output.next_line()).await.expect("an answer").unwrap().unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send(method, params).await;
+        let answer = self.read().await;
+        assert_eq!(answer["id"], id);
+        answer
+    }
+
+    async fn call(&mut self, tool: &str, arguments: Value) -> Value {
+        self.request("tools/call", json!({ "name": tool, "arguments": arguments })).await["result"].take()
+    }
+
+    /// The structured answer of a call that worked.
+    async fn ask(&mut self, tool: &str, arguments: Value) -> Value {
+        let mut result = self.call(tool, arguments).await;
+        assert_eq!(result["isError"], false, "{result}");
+        assert!(!result["content"][0]["text"].as_str().unwrap().is_empty());
+        result["structuredContent"].take()
+    }
+
+    async fn refused(&mut self, tool: &str, arguments: Value) -> String {
+        let result = self.call(tool, arguments).await;
+        assert_eq!(result["isError"], true, "{result}");
+        result["content"][0]["text"].as_str().unwrap().to_owned()
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.home).ok();
+    }
+}
+
+async fn fixture(rows: Vec<Value>) -> (Server, Table, Agent) {
+    let table: Table = Arc::new(Mutex::new(rows));
+    let rows = table.clone();
+    let server = serve(move |request| answer(request, &rows)).await;
+    let agent = Agent::start(&server.url).await;
+    (server, table, agent)
+}
+
+fn code(digits: &str) -> String {
+    format!("Your Apple Account code is: {digits}. Don't share it with anyone.")
+}
+
+fn codes(answer: &Value) -> Vec<&str> {
+    answer["codes"].as_array().unwrap().iter().map(|entry| entry["code"].as_str().unwrap()).collect()
+}
+
+fn texts(answer: &Value) -> Vec<&str> {
+    answer["messages"].as_array().unwrap().iter().map(|entry| entry["text"].as_str().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn every_tool_only_reads() {
+    let (server, _, mut agent) = fixture(vec![message("1", APPLE, "Apple", &code("111111"), 1000), message("2", ANA, "+34600000001", "hi", 2000)]).await;
+    let tools = agent.request("tools/list", json!({})).await["result"]["tools"].take();
+    let tools = tools.as_array().unwrap();
+    let mut names: Vec<&str> = tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["latest_codes", "list_chats", "recent_messages", "search_messages", "wait_for_code"]);
+    for tool in tools {
+        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        assert_eq!(tool["outputSchema"]["type"], "object");
+        let arguments = match tool["name"].as_str().unwrap() {
+            "wait_for_code" => json!({ "timeout_seconds": 1 }),
+            "search_messages" => json!({ "query": "hi" }),
+            _ => json!({}),
+        };
+        agent.ask(tool["name"].as_str().unwrap(), arguments).await;
+    }
+    let mut routes: Vec<String> = server.requests.lock().iter().map(|request| format!("{} {}", request.method, request.path())).collect();
+    routes.sort();
+    routes.dedup();
+    assert_eq!(routes, ["GET /api/v1/contact", "POST /api/v1/chat/query", "POST /api/v1/message/query"]);
+    assert_eq!(std::fs::read_dir(&agent.home).unwrap().count(), 0, "nothing is written to disk");
+}
+
+#[tokio::test]
+async fn latest_codes_are_the_ones_in_the_window() {
+    let (_server, _, mut agent) = fixture(vec![
+        message("old", APPLE, "Apple", &code("111111"), 11 * 60_000),
+        message("first", APPLE, "Apple", &format!("{}\n@apple.com #222222 %apple.com", code("222222")), 5 * 60_000),
+        message("second", ANA, "+34600000001", "Je code is 3333", 60_000),
+        message("mine", ANA, "me", "the code is 444444", 30_000),
+        message("talk", ANA, "+34600000001", "call me at 600 00 00 01", 10_000),
+    ])
+    .await;
+    let found = agent.ask("latest_codes", json!({})).await;
+    assert_eq!(codes(&found), ["3333", "222222"]);
+    assert_eq!(found["codes"][0]["sender"], "Ana Ruiz");
+    assert_eq!(found["codes"][0]["address"], "+34600000001");
+    assert_eq!(found["codes"][1]["domain"], "apple.com");
+    assert_eq!(codes(&agent.ask("latest_codes", json!({ "minutes": 60 })).await).len(), 3);
+    assert!(agent.refused("latest_codes", json!({ "minutes": 0 })).await.contains("minutes"));
+}
+
+#[tokio::test]
+async fn a_code_from_before_the_call_is_not_waited_for() {
+    let (_server, _, mut agent) = fixture(vec![message("1", APPLE, "Apple", &code("111111"), 1500)]).await;
+    let started = Instant::now();
+    let found = agent.ask("wait_for_code", json!({ "timeout_seconds": 3 })).await;
+    assert!(codes(&found).is_empty());
+    assert!((Duration::from_secs(3)..Duration::from_secs(5)).contains(&started.elapsed()));
+}
+
+#[tokio::test]
+async fn a_code_that_arrives_during_the_call_ends_it() {
+    let (_server, table, mut agent) = fixture(vec![message("1", APPLE, "Apple", &code("111111"), 1500)]).await;
+    let started = Instant::now();
+    let id = agent.send("tools/call", json!({ "name": "wait_for_code", "arguments": { "timeout_seconds": 20 } })).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    table.lock().push(message("2", APPLE, "Apple", &code("222222"), 0));
+    let answer = agent.read().await;
+    assert_eq!(answer["id"], id);
+    assert_eq!(codes(&answer["result"]["structuredContent"]), ["222222"]);
+    assert!(started.elapsed() < Duration::from_secs(6));
+}
+
+#[tokio::test]
+async fn since_covers_the_time_between_the_request_and_the_call() {
+    let (_server, _, mut agent) = fixture(vec![message("1", APPLE, "Apple", &code("111111"), 9000), message("2", APPLE, "Apple", &code("222222"), 2000)]).await;
+    let started = Instant::now();
+    let found = agent.ask("wait_for_code", json!({ "since": now() - 5000, "timeout_seconds": 20 })).await;
+    assert_eq!(codes(&found), ["222222"]);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(agent.refused("wait_for_code", json!({ "since": now() + 60_000 })).await.contains("future"));
+    assert!(agent.refused("wait_for_code", json!({ "since": "yesterday" })).await.contains("since"));
+    assert!(agent.refused("wait_for_code", json!({ "timeout_seconds": 301 })).await.contains("300"));
+}
+
+#[tokio::test]
+async fn a_code_of_another_service_is_passed_over() {
+    let (_server, _, mut agent) = fixture(vec![
+        message("1", APPLE, "+34600000009", &code("111111"), 3000),
+        message("2", ANA, "+34600000001", "Your Uber code is 2222", 1000),
+    ])
+    .await;
+    let since = now() - 5000;
+    let from = |sender: &str| json!({ "sender": sender, "since": since, "timeout_seconds": 1 });
+    assert_eq!(codes(&agent.ask("wait_for_code", from("apple")).await), ["111111"]);
+    assert_eq!(codes(&agent.ask("wait_for_code", from("ana ruiz")).await), ["2222"]);
+    assert!(codes(&agent.ask("wait_for_code", from("google")).await).is_empty());
+}
+
+#[tokio::test]
+async fn a_cancelled_wait_leaves_the_server_answering() {
+    let (_server, _, mut agent) = fixture(Vec::new()).await;
+    let id = agent.send("tools/call", json!({ "name": "wait_for_code", "arguments": { "timeout_seconds": 60 } })).await;
+    agent.write(json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": id } })).await;
+    assert!(codes(&agent.ask("latest_codes", json!({})).await).is_empty());
+}
+
+#[tokio::test]
+async fn the_server_ends_with_its_client() {
+    let (_server, _, mut agent) = fixture(Vec::new()).await;
+    agent.send("tools/call", json!({ "name": "wait_for_code", "arguments": { "timeout_seconds": 60 } })).await;
+    drop(agent.input.take());
+    tokio::time::timeout(Duration::from_secs(10), agent.child.wait()).await.expect("it exits").unwrap();
+}
+
+#[tokio::test]
+async fn recent_messages_are_named_and_leave_tapbacks_out() {
+    let mut tapback = message("4", ANA, "+34600000001", "Liked \"hi\"", 10);
+    tapback["associatedMessageGuid"] = json!("p:0/1");
+    tapback["associatedMessageType"] = json!("like");
+    let mut photo = message("3", GROUP, "+34600000002", "\u{fffc}", 1000);
+    photo["attachments"] = json!([{ "guid": "a", "transferName": "menu.jpg", "mimeType": "image/jpeg", "totalBytes": 1 }]);
+    let (_server, _, mut agent) = fixture(vec![message("1", ANA, "+34600000001", "hi", 3000), message("2", ANA, "me", "hello", 2000), photo, tapback]).await;
+    let all = agent.ask("recent_messages", json!({})).await;
+    assert_eq!(texts(&all), ["", "hello", "hi"]);
+    assert_eq!(all["messages"][0]["attachments"], json!(["menu.jpg"]));
+    assert_eq!(all["messages"][0]["chat"], "Dinner");
+    assert_eq!(all["messages"][1]["sender"], "me");
+    assert_eq!(all["messages"][2]["sender"], "Ana Ruiz");
+    assert_eq!(texts(&agent.ask("recent_messages", json!({ "limit": 1 })).await), [""]);
+    assert_eq!(texts(&agent.ask("recent_messages", json!({ "chat": "ana" })).await), ["hello", "hi"]);
+    assert_eq!(texts(&agent.ask("recent_messages", json!({ "chat": GROUP })).await), [""]);
+    assert!(agent.refused("recent_messages", json!({ "chat": "nobody" })).await.contains("list_chats"));
+    assert!(agent.refused("recent_messages", json!({ "limit": 201 })).await.contains("200"));
+}
+
+#[tokio::test]
+async fn search_finds_text_in_one_chat_or_all() {
+    let (_server, _, mut agent) = fixture(vec![
+        message("1", ANA, "+34600000001", "Lunch tomorrow?", 3000),
+        message("2", GROUP, "+34600000002", "lunch or dinner", 2000),
+        message("3", GROUP, "+34600000002", "dinner", 1000),
+    ])
+    .await;
+    assert_eq!(texts(&agent.ask("search_messages", json!({ "query": "lunch" })).await), ["lunch or dinner", "Lunch tomorrow?"]);
+    assert_eq!(texts(&agent.ask("search_messages", json!({ "query": "lunch", "chat": "Dinner" })).await), ["lunch or dinner"]);
+    assert_eq!(texts(&agent.ask("search_messages", json!({ "query": "lunch", "limit": 1 })).await).len(), 1);
+    assert!(agent.refused("search_messages", json!({ "query": " " })).await.contains("query"));
+}
+
+#[tokio::test]
+async fn chats_come_with_names_and_the_latest_first() {
+    let (_server, _, mut agent) = fixture(vec![message("1", ANA, "+34600000001", "hi", 1000), message("2", GROUP, "me", "hello", 2000)]).await;
+    let chats = agent.ask("list_chats", json!({})).await["chats"].take();
+    let names: Vec<&str> = chats.as_array().unwrap().iter().map(|chat| chat["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["Ana Ruiz", "Dinner", "Apple"]);
+    assert_eq!(chats[0]["id"], ANA);
+    assert_eq!(chats[1]["group"], true);
+    assert!(chats[0]["last_activity"].is_string());
+    assert!(chats[2].get("last_activity").is_none());
+}
+
+#[tokio::test]
+async fn a_failure_is_told_without_the_password() {
+    let server = serve(|_| Response::json(401, json!({ "status": 401 }))).await;
+    let mut agent = Agent::start(&server.url).await;
+    assert!(agent.refused("list_chats", json!({})).await.contains("refused the password"));
+    let mut agent = Agent::start("http://127.0.0.1:1").await;
+    for (tool, arguments) in [("list_chats", json!({})), ("wait_for_code", json!({ "timeout_seconds": 30 }))] {
+        let error = agent.refused(tool, arguments).await;
+        assert!(error.contains("cannot be reached") && !error.contains("pw"), "{error}");
+    }
+}
+
+/// `reader.rs` holds the closed list of routes. This keeps it the only door: no other file has
+/// an HTTP client, and none uses the parts of the core that can send.
+#[test]
+fn nothing_but_the_reader_can_reach_the_server() {
+    let sources = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    for file in std::fs::read_dir(sources).unwrap() {
+        let path = file.unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        for name in ["BlueBubblesTransport", "MessagesStore", "dyn Transport", "SocketIo", "StateCache", "save_config", "std::process", "fs::write", "File::create", "OpenOptions"] {
+            let code = text.split("#[cfg(test)]").next().unwrap();
+            assert!(!code.contains(name), "{} uses {name}", path.display());
+        }
+        if !path.ends_with("reader.rs") {
+            assert!(!text.contains("reqwest"), "{} has an HTTP client", path.display());
+        }
+    }
+}
+
+/// The core has the routes that send. None of that code is linked in.
+#[test]
+fn no_route_that_changes_anything_is_in_the_binary() {
+    let binary = std::fs::read(env!("CARGO_BIN_EXE_messages-mcp")).unwrap();
+    let binary = String::from_utf8_lossy(&binary);
+    let has = |route: &str| binary.contains(route);
+    assert!(has("/api/v1/message/query"));
+    for route in ["/message/text", "/message/attachment", "/message/react", "/message/schedule", "/chat/new", "/unsend"] {
+        assert!(!has(route), "{route}");
+    }
+}
