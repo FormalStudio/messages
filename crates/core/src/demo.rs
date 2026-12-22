@@ -811,6 +811,7 @@ impl Transport for DemoTransport {
             private_api: true,
             helper_connected: true,
             icloud_account: Some("you@icloud.com".into()),
+            imessage_account: None,
         })
     }
 

@@ -99,83 +99,83 @@ in one `SendState`:
 
 - `Queued`: no byte of it left this machine.
 - `Attempted`: the server may have it. On disk, with the time the server gives up on it
-  too, before the POST, but the server can only name it once the request was handed to the
-  transport (`OutboxItem::confirmable`). It is "in flight" while the request here is under
-  way and "waiting" after that. Never sent again by itself.
+  too, before the server is asked who it is and before the POST. The server can only name
+  it once the request was handed to the transport (`OutboxItem::confirmable`).
 - `Unconfirmed`: that time is up and nothing said what became of it.
 - `Failed`: `attempted: true` when the server refused it, `false` when it never left.
 
-The last two keep their row until the user picks Try Again or Delete. A confirmed send
+The last two keep their row, and their chat its place in the list, until the user picks Try
+Again or Delete. Nothing that may have left, and nothing that failed, is sent again or
+deleted on the Mac without a click: when it is not certain what became of it, the app stops
+and shows it. A confirmed send
 leaves the outbox, and only the server confirms one: in the answer to the POST, or with
 our temp guid on a message from the socket. A message that says the same can be another
 device's, so it gets a row of its own and settles nothing. What names a send that never
 left is about another message, and settles nothing either.
 
-What happens in every state (`-` is nothing, "waits" is `Attempted` until its deadline):
+What happens in every state (`-` is nothing, "waits" is `Attempted` until its deadline).
+The last column names the test in `store.rs`: in `mod table`, which takes a send in every
+state through it, or else in `mod sending` (s, a fake transport) or `mod outbox` (o, over
+HTTP, with a cache on disk).
 
-| Event | Queued | Attempted, in flight | Attempted, waiting | Unconfirmed, or Failed after an attempt | Failed, never left |
+| Event | Queued | Attempted | Unconfirmed, or refused | Failed, never left | Test |
 | --- | --- | --- | --- | --- | --- |
-| Answer with a message | - | confirmed | - | - | - |
-| Answer that names another send | keeps its place | waits | that one confirmed | that one confirmed | - |
-| Answer with a message another send has | - | waits | - | - | - |
-| Refusal (4xx, 5xx with an envelope) | - | Failed, attempted | - | - | - |
-| "Already queued", redirect, lost or partial answer, timeout, success nobody can read | - | waits | - | - | - |
-| Connection never made, file unreadable (`Unsent`) | - | Queued, again after 2, 4 and 6 s, then Failed, never left | - | - | - |
-| The file of an attachment hangs, or its GIF takes for ever to shrink | its own chat waits, the others go on; Failed, never left, after five minutes | - | - | - | - |
-| Echo with our temp guid | a row of its own | confirmed | confirmed | confirmed | a row of its own |
-| Echo without it | a row of its own | a row of its own | a row of its own | a row of its own | a row of its own |
-| Online after offline | who the server is, then sent; retries start over | - | - | - | - |
-| Online while online | who the server is, then sent once it is due; retries go on where they were | - | - | - | - |
-| Offline | stays | goes on, the request ends itself | goes on, the deadline stands | - | - |
-| Server is another Mac or account, or the send does not say whose it is | Failed, never left | - | goes on | - | - |
-| Another account signs in on the Mac, and the connection stays | asked before each send: Failed, never left | - | goes on | - | - |
-| The same Mac at another address, restarted, updated, or with another password | sent | - | goes on | - | - |
-| Server does not say who it is | as `Unsent` | - | - | - | - |
-| Echo with our temp guid while the attempt is written down | a row of its own, then sent | - | - | - | - |
-| Connection or account changes while the attempt is written down | stays Queued | - | - | - | - |
-| Deadline | - | the request's own time limit comes first | Unconfirmed | - | - |
-| Clock turned back or forward | - | - | at most the full time again; ends early | - | - |
-| The disk refuses the write | Failed, never left | - | tried again later | tried again later | tried again later |
-| Crash or power cut | Queued | waits | waits | same | same |
-| Relaunch | Queued, in front of what was typed since | waits | waits | same | same |
-| Relaunch, and a cached message has its temp guid | Queued: that is about another message | confirmed | confirmed | confirmed | same |
-| The state file cannot be read | kept when only the rest of the file is damaged or from another version, otherwise lost, and the user is told | same | same | same | same |
-| Quit, or another server or password | Queued | five seconds for the answer, then waits | waits | same | same |
-| Another agent url or token | - | - | - | - | - |
-| Try Again | not offered | not offered | not offered | a new send for the server there is now | same |
-| Delete | not offered | not offered | not offered | gone | gone |
-| Its chat is deleted here | held, out of sight: gone once the server agrees or has no such chat, back when it refuses | goes on, out of sight; then the same | same | same | same |
-| The deletion gets no answer | held; the server is asked again on every Online and every pass | goes on | goes on | same | same |
-| Quit, another server or a crash before the deletion is answered | held, and so is the chat; the next launch asks again | waits | waits | same | same |
-| The deletion is refused after another account was seen | back, then Failed, never left | - | back, goes on | back | back |
-| Its chat is gone from the server's list | the chat stays while it holds the send | same | same | same | same |
+| Answer with a message | - | confirmed | - | - | `an_answer_with_a_message_while_offline` |
+| Answer that names another send | keeps its place | waits; the one it names is confirmed | the one it names is confirmed | - | `an_answer_that_names_another_send` |
+| Answer with a message another send has | - | waits | - | - | `an_answer_with_a_message_another_send_has` |
+| Refusal | - | Failed | - | - | s `fails_a_send_the_server_refused_...` |
+| Lost or unreadable answer, redirect, timeout, "already queued" | - | waits | - | - | s `a_send_that_may_have_arrived_...`, o `a_send_answered_with_a_redirect_...` |
+| Connection for the POST never made | - | Failed, never left | - | - | s `a_request_that_never_left_...` |
+| File hangs, is gone or is over 250 MB | Failed, never left, after two minutes at most; later sends in its chat wait that long | - | - | - | o `a_file_that_hangs_...`, `a_file_that_is_gone_...` |
+| Echo with our temp guid | a row of its own | confirmed | confirmed | a row of its own | `an_echo_with_our_temp_guid` |
+| Echo without it | a row of its own | same | same | same | `an_echo_without_it` |
+| Online | sent, once the server has said who it is | - | - | - | `the_connection_comes_back` |
+| Connection drops | stays, also while the attempt is written down | waits | - | - | s `a_send_whose_connection_goes_...`, `a_send_runs_out_of_time_...` |
+| Another Mac or account, or none that says so, or no answer to who it is | Failed, never left | waits | - | - | `another_mac_or_account_...`, s `a_mac_that_changes_...` |
+| Another address, password, version, host name or agent | sent | waits | - | - | o `a_new_address_...`, `another_agent` |
+| Deadline | - | Unconfirmed | - | - | `the_deadline` |
+| Clock turned | - | the full time again at most | - | - | `a_clock_that_was_turned` |
+| Disk refuses the write | Failed, never left | what became of it is written later | same | same | o `nothing_is_sent_when_...`, `a_disk_that_refuses_...` |
+| Crash | Queued | waits | same | same | `a_crash_and_the_launch_after_it` |
+| Quit | Queued | five seconds for the answer, then waits | same | same | `a_quit_and_the_launch_after_it` |
+| Launch finds a cached message with its temp guid | Queued | confirmed | confirmed | same | `a_launch_that_finds_...` |
+| State file damaged around it | same | waits | same | same | `a_state_file_that_is_damaged_...`, o `a_recovery_cut_short_...` |
+| Try Again | - | - | a new send, for the Mac that is there now | same | `try_again_and_delete`, s `another_try_goes_once_...` |
+| Delete | - | - | gone | gone | `try_again_and_delete` |
+| Its chat is deleted here | refused, nothing is asked | same | same | same | `a_deleted_chat` |
+| Its chat is not on this Mac | stays listed | same | same | same | `a_chat_that_leaves_...`, s `a_chat_with_a_send_in_it_...` |
 
-A deleted chat stays on disk with the identity it was deleted under (`PendingDeletion`,
-beside the outbox) until the server has answered, and `set_chats` keeps it out of the list
-meanwhile. A lost answer can be to a deletion that worked, so a second request goes only to
-the same Mac and account, and only while nobody has written in the chat since; otherwise
-the chat comes back and says why. So it does when the disk refuses to write the deletion down.
+Deleting a chat is one DELETE for one click, while there is a connection. The chat goes from
+the list, and from the disk before anything else happens, once the server says that it did.
+After a refusal, a lost answer, a quit or a crash it stays, nothing asks again, and the next
+list from the server decides. What is written in it meanwhile waits for the answer.
 
 `Unsent` is the one error that proves nothing left, so it is only what a request on a
-connection of its own says when that connection was not made: sends have a client that
-follows no redirect, reuses no connection and repeats nothing (`sending_client`).
+connection of its own says when that connection was not made: sends and deletions have a
+client that follows no redirect, reuses no connection and repeats nothing (`sending_client`).
 Nothing in a thread tells mine from another device's, so there is no lookup after a lost
-answer. An attachment is opened, and a large GIF shrunk, on a task beside the queue
-(`prepare`, `Transport::prepare_attachment`), so nothing but the network is left to wait
-for once its turn comes. `flush_outbox` sends and runs only while there is a connection;
-`watch_deadlines` ends what ran out of time and needs none. A send carries the
-`ServerIdentity` it was written for, the iCloud account and the name of the Mac, and
-`verify` asks the server who it is right before each send: neither a tunnel that leads
-to another Mac nor another account on the same one drops the connection. The address
-says nothing, and of the name only what precedes the first dot counts, since the network
-the Mac is on decides the rest. A server that leaves out its Mac, or an account it named
-before, gets nothing (`Likeness::Silent`).
-A state file that cannot be used goes to `state.json.unreadable`, and of what was in it only
-the outbox, the deletions and the identity are taken over (`StateCache::load`).
+answer. An attachment is read into memory, and a large GIF shrunk, on a task beside the
+queue (`prepare`, `Transport::prepare_attachment`): the queue itself reads no file of the
+user's. `flush_outbox` sends and runs only while there is a connection; `watch_deadlines`
+ends what ran out of time and needs none.
+
+A send carries the `ServerIdentity` it was written for, and `verify` asks the server itself
+right before each send and each deletion, after everything that takes time: neither a tunnel
+that leads to another Mac nor another account on the same one drops the connection. What
+is not known equals nothing. BlueBubbles reports no hardware or install id, only
+`user@hostname`, which follows the network and is not used. The Mac is told by the message
+at a row of its table instead (`ServerIdentity::row`, `guid`), and the account by
+`detected_icloud`, or by `detected_imessage` on a Mac that leaves that out. The latter is the
+login of the newest iMessage chat: another account that signs in goes unseen until it has a
+chat of its own. None of it can tell a Mac from a clone or a migrated copy of it with the same
+messages up to that row, or see an iMessage account that differs from the iCloud one. If
+exactly that message is deleted on the Mac, what was written before the next pass fails and
+asks the user.
+
+A state file that cannot be used stays where it is until the next write replaces it, with a
+copy in `state.json.unreadable`. Only the outbox is taken over from it (`StateCache::load`).
 An entry without a state is from an older build and counts as attempted, one without an
-identity is left to the user. The rows of the table are tests in `store.rs`: `mod
-table` takes one send in every state through a row at a time, `mod sending` (against a
-fake transport) and `mod outbox` (over HTTP, with a cache on disk) go into each.
+identity is left to the user.
 
 Another server or password makes a new store on the same outbox and cache file, so it
 starts only once the old one has stopped (`StoreOptions::after`), the cache written and
