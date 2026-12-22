@@ -93,12 +93,14 @@ fn answer(request: &Request, table: &Table) -> Response {
             let mut rows: Vec<Value> = table.lock().clone();
             // The order in the table is the order the Mac got them in.
             for (at, row) in rows.iter_mut().enumerate() {
-                row["originalROWID"] = json!(at + 1);
+                if row.get("originalROWID").is_none() {
+                    row["originalROWID"] = json!(at + 1);
+                }
             }
             let chats = body["with"].as_array().is_some_and(|with| with.contains(&json!("chats")));
             rows.retain(|row| {
                 row["dateCreated"].as_i64() >= body["after"].as_i64()
-                    && args(&body, "row").is_none_or(|after| row["originalROWID"].as_i64() > after.as_i64())
+                    && args(&body, "row").is_none_or(|after| row["originalROWID"].as_i64().is_none_or(|row| row == 0 || Some(row) > after.as_i64()))
                     && args(&body, "through").is_none_or(|through| row["originalROWID"].as_i64() <= through.as_i64())
                     && (!chats || row["chats"] != json!([]))
                     && args(&body, "chatGuids").is_none_or(|guids| guids.as_array().unwrap().contains(&row["chats"][0]["guid"]))
@@ -524,6 +526,21 @@ async fn two_messages_with_one_time_are_each_returned_once() {
     table.lock().push(second);
     let found = agent.ask("wait_for_code", after(found["cursor"].clone(), 5)).await;
     assert_eq!(codes(&found), ["222222"]);
+}
+
+/// A cursor cannot get past a message like that, nor say that it did.
+#[tokio::test]
+async fn a_message_without_a_row_number_is_an_error() {
+    for (what, number) in [("none", Value::Null), ("zero", json!(0)), ("not a number", json!("x"))] {
+        let mut row = message("1", APPLE, "Apple", &code("222222"), 0);
+        row["originalROWID"] = number;
+        let (_server, _, mut agent) = fixture(vec![row]).await;
+        for (tool, arguments) in [("now", json!({})), ("wait_for_code", after(START, 1))] {
+            let error = agent.refused(tool, arguments).await;
+            assert!(error.contains("row number") && !error.contains("222222"), "{what}, {tool}: {error}");
+        }
+        assert_eq!(texts(&agent.ask("recent_messages", json!({})).await).len(), 1, "{what}: read by date");
+    }
 }
 
 /// chat.db has the message before it has the chat it is in.

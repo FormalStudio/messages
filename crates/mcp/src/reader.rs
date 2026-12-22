@@ -152,6 +152,15 @@ fn original(raw: &RawMessage) -> bool {
     raw.item_type == 0 && empty(&raw.associated_message_guid) && empty(&raw.associated_message_type) && raw.date_edited.is_none() && raw.date_retracted.is_none()
 }
 
+/// The last of `rows`, or `row` when that is later. The core takes a row without a number for row
+/// 0, and a cursor made of that would stand still or go past messages nobody saw.
+fn last(rows: &[RawMessage], row: i64) -> Result<i64, String> {
+    if rows.iter().any(|row| row.original_rowid <= 0) {
+        return Err("The Messages server gave a message without its row number, so there is no telling which messages are new.".into());
+    }
+    Ok(rows.iter().map(|row| row.original_rowid).max().unwrap_or(row).max(row))
+}
+
 fn name(messages: Vec<Message>, names: &ContactIndex) -> Vec<Message> {
     messages.into_iter().map(|message| names.relabel_message(&message).unwrap_or(message)).collect()
 }
@@ -272,14 +281,13 @@ impl Reader {
     /// only sorts by date, and rows that come in between two pages of that can push one across the
     /// edge unseen. So more than one answer is read by row number, in ranges that fit in one.
     pub async fn beyond(&self, row: i64) -> Result<Arrived, String> {
-        let last = |rows: &[RawMessage], row: i64| rows.iter().map(|row| row.original_rowid).max().unwrap_or(row).max(row);
         let full = |rows: &[RawMessage]| rows.len() >= MESSAGE_LIMIT as usize;
         let (mut rows, time) = self.after(row).await?;
-        let mut end = last(&rows, row);
+        let mut end = last(&rows, row)?;
         if full(&rows) {
             loop {
                 let (newer, _) = self.after(end).await?;
-                end = last(&newer, end);
+                end = last(&newer, end)?;
                 if !full(&newer) {
                     break;
                 }
@@ -289,7 +297,9 @@ impl Reader {
             while from < end {
                 let through = end.min(from + i64::from(MESSAGE_LIMIT));
                 let range = json!({ "statement": "message.ROWID > :row AND message.ROWID <= :through", "args": { "row": from, "through": through } });
-                rows.extend(self.page(json!({ "where": [range] }), MESSAGE_LIMIT, 0).await?.0);
+                let (page, _) = self.page(json!({ "where": [range] }), MESSAGE_LIMIT, 0).await?;
+                last(&page, from)?;
+                rows.extend(page);
                 from = through;
             }
         }
@@ -301,7 +311,7 @@ impl Reader {
     /// newest messages by date, and then whatever came in after that one with an older date.
     pub async fn head(&self) -> Result<Cursor, String> {
         let (rows, time) = self.page(json!({}), PAGE, 0).await?;
-        let mut row = rows.iter().map(|row| row.original_rowid).max().unwrap_or(0);
+        let mut row = last(&rows, 0)?;
         loop {
             let end = self.beyond(row).await?.end.row;
             if end == row {
