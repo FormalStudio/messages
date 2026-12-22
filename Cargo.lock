@@ -4400,7 +4400,6 @@ dependencies = [
  "futures-util",
  "image",
  "mime_guess",
- "open",
  "parking_lot",
  "percent-encoding",
  "regex",

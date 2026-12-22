@@ -136,7 +136,7 @@ Platform code sits behind `cfg` in core, with a Linux path for each:
 
 | Concern | Linux | macOS | Windows |
 | --- | --- | --- | --- |
-| Open URL or file | `open` crate (xdg-open) | `open` crate | `open` crate |
+| Open URL or file | `xdg-open` | `open` | the protocol handler |
 | Clipboard text | GPUI clipboard | GPUI clipboard | GPUI clipboard |
 | Clipboard files and images | wl-copy / wl-paste, xclip on X11 (`clipboard.rs`) | osascript | PowerShell |
 | Notifications | nd-system (freedesktop notifications, with an Open action) | nd-system | nd-system (toast under the app id) |
