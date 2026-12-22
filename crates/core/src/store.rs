@@ -6939,15 +6939,8 @@ mod tests {
         ));
         let options = StoreOptions { cache: Some(Arc::new(StateCache::new(&dir.join("cache")))), warm_chats: Some(0), ..options() };
         let store = MessagesStore::new(transport.clone(), options, tokio::runtime::Handle::current());
-        let announced = Arc::new(AtomicU64::new(0));
-        let (mut events, counter) = (store.events(), announced.clone());
-        tokio::spawn(async move {
-            while let Ok(event) = events.recv().await {
-                counter.fetch_add(u64::from(matches!(event, StoreEvent::Incoming(_))), Ordering::SeqCst);
-            }
-            // Behind on the events or not, the count is no longer one.
-            counter.fetch_add(1_000_000, Ordering::SeqCst);
-        });
+        let mut events = store.events();
+        let launched_at = now_ms();
         let began = std::time::Instant::now();
         store.start().await;
         store.reconcile().await;
@@ -6964,7 +6957,22 @@ mod tests {
             println!("{} messages wait for their attachment", state.messages.values().flatten().filter(|row| row.attachment_pending).count());
         }
         store.reconcile().await;
-        println!("announced on launch: {}", announced.load(Ordering::SeqCst));
+        // What came in during the run is news, and so is what a cached launch missed by a moment.
+        let news_since = if std::env::var_os("MESSAGES_LIVE_CACHE").is_some() { launched_at - NEWS_MS } else { launched_at };
+        let (mut announced, mut old) = (0, 0);
+        loop {
+            match events.try_recv() {
+                Ok(StoreEvent::Incoming(news)) => {
+                    announced += 1;
+                    old += usize::from(news.message.date < news_since);
+                }
+                Ok(_) => {}
+                Err(broadcast::error::TryRecvError::Empty) => break,
+                Err(error) => panic!("the count is not complete: {error}"),
+            }
+        }
+        println!("announced on launch: {announced}, {old} of them from before it");
+        assert_eq!(old, 0);
         let (seen, lost) = missing(&store, &transport).await;
         println!("{seen} messages on the newest pages, {lost} missing here");
         assert_eq!(lost, 0);

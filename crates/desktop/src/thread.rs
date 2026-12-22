@@ -1064,3 +1064,44 @@ impl Render for Thread {
             .children(lightbox)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_width_versions_only_the_rows_it_resizes() {
+        let row = |text: &str, max_width: u32| {
+            let message = Arc::new(Message { text: text.into(), ..Message::default() });
+            move |wider: u32| {
+                let data = MessageRowData {
+                    key: "row".into(),
+                    message: message.clone(),
+                    position: RunPosition::Single,
+                    show_sender: false,
+                    receipt: None,
+                    notify: false,
+                    show_quote: false,
+                };
+                let props = RowProps {
+                    primary: "chat".into(),
+                    is_group: false,
+                    max_width: max_width + wider,
+                    capabilities: messages_core::Capabilities::default(),
+                    assistant: false,
+                    quote: None,
+                    replies: None,
+                    highlighted: false,
+                    translation: None,
+                    picker: false,
+                    hovered: false,
+                };
+                version(&Slot::Message { data, props }, &Media::default())
+            }
+        };
+        let (text, link) = (row("just text", 300), row("look https://example.com/a", 300));
+        assert_eq!(text(0), text(40));
+        assert_eq!(link(0), link(0));
+        assert_ne!(link(0), link(40));
+    }
+}
