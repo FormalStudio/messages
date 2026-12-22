@@ -9,7 +9,9 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use messages_mcp::reader::ROUTES;
+use messages_core::config::ServerConfig;
+use messages_mcp::reader::{Card, ROUTES, Reader};
+use messages_mcp::wait::wait_for_code;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use testing::{Request, Response, temp_dir};
@@ -215,11 +217,44 @@ async fn fixture(rows: Vec<Value>) -> (Server, Table, Agent) {
 
 /// `fixture`, with something done to each answer first.
 async fn fixture_with(rows: Vec<Value>, then: impl Fn(&Request, Response) -> Response + Send + Sync + 'static) -> (Server, Table, Agent) {
-    let table: Table = Arc::new(Mutex::new(rows));
-    let rows = table.clone();
-    let server = serve(move |request| then(request, Response { date: http_date(0), ..answer(request, &rows) })).await;
+    let (server, table) = scripted(rows, then).await;
     let agent = Agent::start(&server.url).await;
     (server, table, agent)
+}
+
+async fn scripted(rows: Vec<Value>, then: impl Fn(&Request, Response) -> Response + Send + Sync + 'static) -> (Server, Table) {
+    let table: Table = Arc::new(Mutex::new(rows));
+    let rows = table.clone();
+    (serve(move |request| then(request, Response { date: http_date(0), ..answer(request, &rows) })).await, table)
+}
+
+/// What the binary reads with, for the tests that have to set the clock.
+fn reader(server: &Server) -> Reader {
+    Reader::new(ServerConfig { url: server.url.clone(), password: PASSWORD.into() }).unwrap()
+}
+
+/// `time` goes by at once.
+async fn pass(time: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(time).await;
+    tokio::time::resume();
+}
+
+/// Whose card the sender of the only code is on.
+async fn card(reader: &Reader) -> Card {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut found = wait_for_code(reader, START.parse().unwrap(), deadline).await.unwrap().found;
+    assert_eq!(found.len(), 1);
+    found.remove(0).0.card
+}
+
+fn asked_for_contacts(server: &Server) -> usize {
+    server.requests.lock().iter().filter(|request| request.path() == "/api/v1/contact").count()
+}
+
+/// `then` for `fixture_with`: another answer to the request for the address book.
+fn contacts(answer: impl Fn() -> Response) -> impl Fn(&Request, Response) -> Response {
+    move |request, response| if request.path() == "/api/v1/contact" { answer() } else { response }
 }
 
 /// `ahead` milliseconds from now, as HTTP has it.
@@ -768,10 +803,72 @@ async fn a_sender_that_could_not_be_looked_up_is_unresolved() {
     assert_eq!(facts(&agent.ask("wait_for_code", after(START, 1)).await), expected, "it is slow");
 }
 
+/// "none" says that the owner does not know the sender, and part of an address book cannot.
+#[tokio::test]
+async fn nobody_is_a_stranger_to_an_address_book_that_was_not_read_in_full() {
+    let good = || json!({ "id": "1", "displayName": "Ana Ruiz", "phoneNumbers": [{ "address": "600 00 00 01" }], "emails": [] });
+    let list = |cards: Value| (200, json!({ "status": 200, "data": cards }));
+    let with = |field: &str, value: Value| {
+        let mut card = good();
+        card[field] = value;
+        list(json!([good(), card]))
+    };
+    let mut bare = good();
+    bare.as_object_mut().unwrap().remove("emails");
+    for (what, (status, body), expected) in [
+        ("whole", list(json!([good()])), "none"),
+        ("whole, with a count", (200, json!({ "data": [good()], "metadata": { "total": 1, "count": 1 } })), "none"),
+        ("one with only a name", with("phoneNumbers", json!([])), "none"),
+        ("empty", list(json!([])), "unresolved"),
+        ("no list", list(json!(null)), "unresolved"),
+        ("something else", list(json!({ "a": 1 })), "unresolved"),
+        ("partial", (206, json!({ "status": 206, "data": [good()] })), "unresolved"),
+        ("cut", (200, json!({ "data": [good()], "metadata": { "total": 2 } })), "unresolved"),
+        ("only names", list(json!([{ "id": "1", "displayName": "Ana Ruiz", "phoneNumbers": [], "emails": [] }])), "unresolved"),
+        ("only numbers", with("displayName", json!("")), "none"),
+        ("not a card", list(json!([good(), null])), "unresolved"),
+        ("no emails", list(json!([good(), bare])), "unresolved"),
+        ("null numbers", with("phoneNumbers", json!(null)), "unresolved"),
+        ("a number without an address", with("phoneNumbers", json!([{ "id": "x" }])), "unresolved"),
+        ("a blank number", with("phoneNumbers", json!([{ "address": " " }])), "unresolved"),
+        ("a number that is not text", with("phoneNumbers", json!([{ "address": 600 }])), "unresolved"),
+    ] {
+        let rows = vec![message("1", GROUP, "+34600000009", &code("111111"), 1000)];
+        let (_server, _, mut agent) = fixture_with(rows, contacts(move || Response::json(status, body.clone()))).await;
+        assert_eq!(facts(&agent.ask("wait_for_code", after(START, 20)).await), [(expected, "+34600000009", None, None)], "{what}");
+    }
+}
+
+#[tokio::test]
+async fn a_sender_that_is_no_address_is_unresolved() {
+    for sender in ["", " ", "\u{a0}\t", "+", "?"] {
+        let (_server, _, mut agent) = fixture(vec![message("1", GROUP, sender, &code("111111"), 1000)]).await;
+        assert_eq!(facts(&agent.ask("wait_for_code", after(START, 20)).await)[0].0, "unresolved", "{sender:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_bad_address_book_is_asked_for_again_after_half_a_minute() {
+    let good = Arc::new(Mutex::new(false));
+    let now_good = good.clone();
+    let empty = move |request: &Request, response: Response| if request.path() == "/api/v1/contact" && !*now_good.lock() { Response::json(200, json!({ "data": [] })) } else { response };
+    let (server, _) = scripted(vec![message("1", GROUP, "+34600000009", &code("111111"), 1000)], empty).await;
+    let reader = reader(&server);
+    assert_eq!(card(&reader).await, Card::Unresolved);
+    *good.lock() = true;
+    pass(Duration::from_secs(20)).await;
+    assert_eq!((card(&reader).await, asked_for_contacts(&server)), (Card::Unresolved, 1));
+    pass(Duration::from_secs(11)).await;
+    assert_eq!((card(&reader).await, asked_for_contacts(&server)), (Card::None, 2));
+    pass(Duration::from_secs(60)).await;
+    assert_eq!((card(&reader).await, asked_for_contacts(&server)), (Card::None, 2));
+}
+
 /// There is a card, so "none" would be wrong, and it has no name to give.
 #[tokio::test]
 async fn a_sender_on_a_card_without_a_name_is_unresolved() {
-    let book = json!([{ "id": "1", "displayName": "", "phoneNumbers": [{ "address": "600 00 00 03" }], "emails": [] }]);
+    let of = |id: &str, name: &str, number: &str| json!({ "id": id, "displayName": name, "phoneNumbers": [{ "address": number }], "emails": [] });
+    let book = json!([of("1", "", "600 00 00 03"), of("2", "Ana Ruiz", "600 00 00 01")]);
     let rows = vec![message("1", GROUP, "+34600000003", &code("111111"), 1000), message("2", GROUP, "+34600000009", &code("222222"), 1000)];
     let (_server, _, mut agent) = fixture_with(rows, move |request, response| match request.path() {
         "/api/v1/contact" => Response::json(200, json!({ "status": 200, "data": book })),

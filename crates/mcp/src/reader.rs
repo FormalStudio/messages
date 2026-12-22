@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use messages_core::bluebubbles::client::build_search_where;
 use messages_core::bluebubbles::map::{MapOptions, RawChat, RawContact, RawMessage, parse_json, to_chat, to_contact, to_message};
@@ -19,6 +19,7 @@ use messages_core::{Chat, Contact, Message, Millis};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use tokio::time::Instant;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// Names are a nicety: a code is not held up for the address book.
@@ -68,13 +69,23 @@ struct Envelope<T> {
     data: Option<T>,
     #[serde(default)]
     encrypted: Option<bool>,
+    #[serde(default)]
+    metadata: Value,
+}
+
+struct Reply<T> {
+    data: T,
+    /// What time the server had.
+    time: Option<Millis>,
+    /// How many there are of what `data` lists, when the server says.
+    total: Option<u64>,
 }
 
 #[derive(Default)]
 struct Book {
     contacts: Vec<Contact>,
-    /// Whether the last request for them got an answer.
-    answered: bool,
+    /// Whether the last request for them got all of them.
+    whole: bool,
     next_read: Option<Instant>,
 }
 
@@ -82,10 +93,32 @@ struct Book {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Card {
     Named(String),
-    /// The address book answered, and has it on no card.
+    /// The address book was read in full, and has it on no card.
     None,
-    /// It did not answer, or has it on a card that does not say whose it is.
+    /// The address book was not read in full, or has it on a card that does not say whose it is,
+    /// or it is no address.
     Unresolved,
+}
+
+/// Whether there is anything in `address` to compare: an alphanumeric sender has letters.
+fn usable(address: &str) -> bool {
+    address.chars().any(|c| c.is_alphabetic() || c.is_ascii_digit())
+}
+
+/// Whether `raw` has the shape in which the server gives a card. It always sends both lists, and
+/// only entries with an address.
+fn is_card(raw: &Value) -> bool {
+    ["phoneNumbers", "emails"].iter().all(|list| {
+        raw[*list].as_array().is_some_and(|entries| entries.iter().all(|entry| entry["address"].as_str().is_some_and(usable)))
+    })
+}
+
+/// Whether a sender that is on none of `contacts` is nobody the owner knows. A list that is empty
+/// is what a Mac gives that may not read its address book.
+fn is_whole(reply: &Reply<Vec<Value>>, contacts: &[Contact]) -> bool {
+    reply.data.iter().all(is_card)
+        && reply.total.is_none_or(|total| total <= reply.data.len() as u64)
+        && contacts.iter().any(|contact| !contact.name.trim().is_empty() && !contact.addresses.is_empty())
 }
 
 /// A place in the order in which the Mac got its messages, and what time the Mac had there.
@@ -195,11 +228,10 @@ impl Reader {
     }
 
     async fn ask<T: DeserializeOwned>(&self, route: Route, filters: Option<Value>) -> Result<T, String> {
-        self.ask_at(route, filters).await.map(|(data, _)| data)
+        self.ask_at(route, filters).await.map(|reply| reply.data)
     }
 
-    /// The answer, and what time the server had.
-    async fn ask_at<T: DeserializeOwned>(&self, route: Route, filters: Option<Value>) -> Result<(T, Option<Millis>), String> {
+    async fn ask_at<T: DeserializeOwned>(&self, route: Route, filters: Option<Value>) -> Result<Reply<T>, String> {
         // reqwest puts the URL, and so the password, in its errors.
         let plain = |error: reqwest::Error| {
             let error = error.without_url();
@@ -220,29 +252,35 @@ impl Reader {
         if status == reqwest::StatusCode::UNAUTHORIZED {
             return Err("The Messages server refused the password.".into());
         }
-        if !status.is_success() {
+        // Any other success, like 206, is not the whole answer.
+        if status != reqwest::StatusCode::OK {
             return Err(format!("The Messages server answered with status {}.", status.as_u16()));
         }
         let envelope: Envelope<T> = parse_json(&body).map_err(|_| "The Messages server sent something unreadable.".to_owned())?;
         if envelope.encrypted == Some(true) {
             return Err("Turn off \"Encrypt communications\" in the BlueBubbles server settings.".into());
         }
-        envelope.data.map(|data| (data, date.map(|date| date.timestamp_millis()))).ok_or_else(|| "The Messages server sent no data.".into())
+        let total = ["total", "count"].iter().filter_map(|name| envelope.metadata[*name].as_u64()).max();
+        envelope.data.map(|data| Reply { data, time: date.map(|date| date.timestamp_millis()), total }).ok_or_else(|| "The Messages server sent no data.".into())
     }
 
-    /// The address book, or what is left of the last one when the server does not give it, and
-    /// whether it did.
+    /// The address book and whether it was read in full. When it was not, it is the last one that
+    /// was, which will do to show names.
     async fn contacts(&self) -> (Vec<Contact>, bool) {
         let mut book = self.book.lock().await;
         if book.next_read.is_none_or(|next| Instant::now() >= next) {
-            let answer = tokio::time::timeout(CONTACTS_TIMEOUT, self.ask::<Vec<RawContact>>(Route::Contacts, None)).await;
-            book.answered = matches!(answer, Ok(Ok(_)));
-            book.next_read = Some(Instant::now() + if book.answered { CONTACTS_TTL } else { CONTACTS_RETRY });
-            if let Ok(Ok(raw)) = answer {
-                book.contacts = raw.iter().map(|raw| to_contact(raw, None)).collect();
+            let answer = tokio::time::timeout(CONTACTS_TIMEOUT, self.ask_at::<Vec<Value>>(Route::Contacts, None)).await;
+            book.whole = false;
+            if let Ok(Ok(reply)) = answer {
+                let contacts: Vec<Contact> = reply.data.iter().filter_map(|raw| RawContact::deserialize(raw).ok()).map(|raw| to_contact(&raw, None)).collect();
+                book.whole = is_whole(&reply, &contacts);
+                if book.whole || book.contacts.is_empty() {
+                    book.contacts = contacts;
+                }
             }
+            book.next_read = Some(Instant::now() + if book.whole { CONTACTS_TTL } else { CONTACTS_RETRY });
         }
-        (book.contacts.clone(), book.answered)
+        (book.contacts.clone(), book.whole)
     }
 
     pub async fn chats(&self) -> Result<Chats, String> {
@@ -266,7 +304,7 @@ impl Reader {
         filters["sort"] = json!("DESC");
         filters["limit"] = json!(limit);
         filters["offset"] = json!(offset);
-        self.ask_at(Route::Messages, Some(filters)).await
+        self.ask_at(Route::Messages, Some(filters)).await.map(|reply| (reply.data, reply.time))
     }
 
     /// Every message as it was first sent, dated from `after` on, newest first.
@@ -369,7 +407,7 @@ impl Reader {
 
     /// Whose card each address is on.
     pub async fn cards(&self, addresses: &[String]) -> Vec<Card> {
-        let (contacts, answered) = self.contacts().await;
+        let (contacts, whole) = self.contacts().await;
         let index = ContactIndex::new(&contacts);
         // The index leaves out a card without a name, and an address that fits two people.
         let on_a_card = |address: &str| {
@@ -377,7 +415,7 @@ impl Reader {
         };
         let card = |address: &String| match index.resolve(address) {
             Some(name) => Card::Named(name.to_owned()),
-            None if answered && !address.is_empty() && !on_a_card(address) => Card::None,
+            None if whole && usable(address) && !on_a_card(address) => Card::None,
             None => Card::Unresolved,
         };
         addresses.iter().map(card).collect()

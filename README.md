@@ -232,10 +232,13 @@ agent decides by the facts it comes with, and has a new code sent when they do n
 |---|---|
 | `count` | how many codes came in the wait, whoever sent them |
 | `timing` | whether the times on the message fit the wait |
-| `contact` | `resolved` for someone in the address book, `none` when it answered and has the sender on no card, `unresolved` when there is no telling |
+| `contact` | `resolved` for someone in the address book, `none` when it was read in full and has the sender on no card, `unresolved` when there is no telling |
 | `untrusted.sender` | the number, short code or name it came from, as the Mac has it |
 | `untrusted.contact_name` | the name, for a `resolved` contact |
 | `untrusted.domain` | the site on the autofill line, as written, when the message ends in one |
+
+An address book that is empty, cut short or has a card with something missing counts as not read,
+and is asked for again after 30 seconds. The other tools go on with the names of the last good one.
 
 What is new goes by the order in which the Mac got its messages, the row number in chat.db, and
 by no clock. A cursor holds the last row there was. A wait returns the codes in later rows, each

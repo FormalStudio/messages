@@ -109,9 +109,10 @@ struct Candidate {
 enum ContactState {
     /// A contact, named in `untrusted.contact_name`.
     Resolved,
-    /// The address book answered, and has the sender on no card.
+    /// The address book was read in full, and has the sender on no card.
     None,
-    /// There is no telling: the address book did not answer, or does not say whose card it is.
+    /// There is no telling: the address book was not read in full, or does not say whose card it
+    /// is, or the message has no sender to look up.
     Unresolved,
 }
 
