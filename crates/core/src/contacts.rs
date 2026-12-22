@@ -27,7 +27,7 @@ impl Address {
         let digits: String = written.chars().filter(char::is_ascii_digit).collect();
         let plus = written.trim_start_matches(|c: char| !c.is_ascii_digit() && c != '+').starts_with('+');
         let (digits, international) = match digits.strip_prefix("00") {
-            Some(rest) if !plus => (rest, true),
+            Some(rest) if !plus && rest.len() >= NATIONAL_DIGITS => (rest, true),
             _ if plus => (digits.as_str(), true),
             // The trunk zero goes when the country code comes in.
             _ => (digits.strip_prefix('0').filter(|rest| rest.len() >= NATIONAL_DIGITS).unwrap_or(&digits), false),
@@ -247,6 +247,7 @@ mod tests {
         let contacts = ContactIndex::new(&[contact("1", "Mads", &["20 12 34 56"], None), contact("2", "Carrier", &["222"], None)]);
         assert_eq!(contacts.resolve("+4520123456"), Some("Mads"));
         assert_eq!(contacts.resolve("222"), Some("Carrier"));
+        assert_eq!(contacts.resolve("00222"), None);
         assert_eq!(contacts.resolve("+34600111222"), None);
         // Ends in the same eight digits, but what is in front of them is no country.
         assert_eq!(contacts.resolve("+12120123456"), None);
