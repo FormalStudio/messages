@@ -397,7 +397,7 @@ impl Root {
 
     /// Message and attachment commands: menus and taps dispatch them from wherever focus is
     /// (often the composer), so they land here and go to the thread.
-    fn message_actions(&self, root: Scaffold, cx: &mut Context<Self>) -> Scaffold {
+    fn message_actions<E: InteractiveElement>(&self, root: E, cx: &mut Context<Self>) -> E {
         root.on_action(cx.listener(|this, Reply(at): &Reply, _, _| {
             if let Some(store) = this.store() {
                 store.set_replying_to(&this.primary_of(&at.chat), Some(&at.message));
@@ -525,8 +525,8 @@ impl Root {
         }
     }
 
-    fn actions(&self, root: Scaffold, cx: &mut Context<Self>) -> Scaffold {
-        let root = self.message_actions(root, cx);
+    fn actions<E: InteractiveElement>(&self, root: E, cx: &mut Context<Self>) -> E {
+        let root = self.message_actions(root.key_context(CONTEXT), cx);
         root.on_action(cx.listener(|this, _: &Dismiss, _, cx| {
             if this.switcher.open {
                 this.switcher.close();
@@ -934,7 +934,6 @@ impl Render for Root {
             root = root.content_under_toolbar().toolbar_extension(28.).content_edge_on_hover();
         }
         let root = root
-            .key_context(CONTEXT)
             .toolbar(bar)
             .when(!list_page && !pairing, |root| {
                 root.sidebar(
@@ -974,8 +973,13 @@ impl Render for Root {
                 .toasts(toasts)
                 .on_dismiss(cx.listener(|this, _: &ToastDismissed, _, cx| this.clear_toast(cx))),
         );
-        let root = self.actions(root.overlay(overlay), cx);
-        if adwaita { adwaita_window(root) } else { root.into_any_element() }
+        let root = root.overlay(overlay);
+        // Dispatch starts at the outermost element when a page change removes the focused field.
+        if adwaita {
+            self.actions(adwaita_window(root), cx).into_any_element()
+        } else {
+            self.actions(root, cx).into_any_element()
+        }
     }
 }
 

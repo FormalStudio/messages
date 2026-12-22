@@ -135,7 +135,7 @@ pub enum ScheduleWhen {
     Pick,
 }
 
-pub fn adwaita_window(frame: Scaffold) -> AnyElement {
+pub fn adwaita_window(frame: Scaffold) -> Div {
     // A scaffold overlay starts below a single header bar. The controls belong to the window.
     div()
         .size_full()
@@ -150,7 +150,6 @@ pub fn adwaita_window(frame: Scaffold) -> AnyElement {
             });
         })
         .on_action(|_: &Quit, _, cx| cx.quit())
-        .into_any_element()
 }
 
 pub fn init(cx: &mut App) {

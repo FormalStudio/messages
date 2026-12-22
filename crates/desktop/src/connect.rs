@@ -231,7 +231,7 @@ impl Render for SettingsWindow {
             .child(settings_form::<MessagesSettings>());
         if adwaita {
             let frame = scaffold().toolbar(toolbar().title("Preferences")).content(body);
-            crate::actions::adwaita_window(frame)
+            crate::actions::adwaita_window(frame).into_any_element()
         } else {
             body.into_any_element()
         }
