@@ -806,27 +806,29 @@ pub enum Arrival {
     History,
 }
 
-/// The messages last announced. A thread can let go of a row and read it again,
-/// and the server sends some twice, so the rows cannot say what was news before.
+/// The messages last announced, by this run or one before it. A thread can let go of a
+/// row and read it again, and the server sends some twice, so the rows cannot say what
+/// was news before.
 #[derive(Default)]
 struct Announced {
     order: VecDeque<String>,
     guids: HashSet<String>,
-    /// What the run before left on disk: it announced what there was to announce.
+    /// The rows the run before left on disk: it announced what there was to announce.
     before: HashSet<String>,
 }
 
 impl Announced {
     /// False when it already was.
     fn insert(&mut self, guid: &str) -> bool {
-        if self.before.contains(guid) || !self.guids.insert(guid.to_owned()) {
+        if !self.guids.insert(guid.to_owned()) {
             return false;
         }
         self.order.push_back(guid.to_owned());
         if self.order.len() > ANNOUNCED {
             self.order.pop_front().map(|oldest| self.guids.remove(&oldest));
         }
-        true
+        // Noted all the same: what comes twice can come again when its row is no longer kept.
+        !self.before.contains(guid)
     }
 }
 
@@ -1190,9 +1192,12 @@ impl MessagesStore {
             let last = cached.chats.iter().filter_map(|chat| chat.last_message.as_ref());
             let rows = cached.messages.values().flatten().map(|row| &**row).chain(last);
             let guids = rows.flat_map(|row| std::iter::once(&row.guid).chain(row.tapbacks.iter().map(|tapback| &tapback.guid)));
-            let before = guids.cloned().chain(std::mem::take(&mut cached.announced)).collect();
+            let before = guids.cloned().collect();
             let mut private = self.inner.private.lock();
             private.announced.before = before;
+            for guid in std::mem::take(&mut cached.announced) {
+                private.announced.insert(&guid);
+            }
             private.read_locally = std::mem::take(&mut cached.read_at);
             private.account = cached.account.take();
             private.deleting = std::mem::take(&mut cached.deleting);
@@ -7239,6 +7244,62 @@ mod tests {
             settle(&store).await;
             assert_eq!(announced(&mut events), ["missed"]);
             store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn what_was_news_once_is_none_two_launches_later() {
+            for repeated in [false, true] {
+                let dir = crate::dedupe::tests::TestDir::new("known-for-long");
+                let cache = || StoreOptions { cache: Some(Arc::new(StateCache::new(&dir.join("cache")))), warm_chats: Some(0), ..options() };
+                let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
+                let store = started(&transport, cache()).await;
+                let mut events = store.events();
+                let now = now_ms();
+                let news: Vec<Message> = (0..3).map(|index| message("b", &format!("news {index}"), now + index, false)).collect();
+                for new in &news {
+                    transport.lock().messages.push(new.clone());
+                    transport.emit(TransportEvent::Message(new.clone()));
+                }
+                settle(&store).await;
+                assert_eq!(announced(&mut events).len(), 3);
+                store.stop().await;
+
+                let store = started(&transport, cache()).await;
+                let mut events = store.events();
+                if repeated {
+                    transport.emit(TransportEvent::Message(news[2].clone()));
+                    settle(&store).await;
+                    // One more, and `news 2` is no longer the row the chat list keeps.
+                    let last = message("b", "last", now + 10, true);
+                    transport.lock().messages.push(last.clone());
+                    transport.emit(TransportEvent::Message(last));
+                    settle(&store).await;
+                    store.inner.private.lock().announced.order.retain(|guid| *guid == news[2].guid);
+                }
+                assert_eq!(announced(&mut events), [""; 0]);
+                store.stop().await;
+
+                let store = started(&transport, cache()).await;
+                let mut events = store.events();
+                let again = if repeated { &news[2..] } else { &news[..] };
+                for new in again {
+                    transport.emit(TransportEvent::Message(new.clone()));
+                }
+                settle(&store).await;
+                assert_eq!(announced(&mut events), [""; 0]);
+                assert!(store.inner.private.lock().announced.order.len() <= ANNOUNCED);
+                store.stop().await;
+            }
+        }
+
+        #[tokio::test]
+        async fn the_news_that_is_remembered_is_bounded_and_the_oldest_goes_first() {
+            let mut announced = Announced::default();
+            for index in 0..=ANNOUNCED {
+                assert!(announced.insert(&index.to_string()));
+            }
+            assert_eq!((announced.order.len(), announced.guids.len()), (ANNOUNCED, ANNOUNCED));
+            assert!(!announced.insert("1") && announced.insert("0"));
         }
 
         #[tokio::test(start_paused = true)]
