@@ -1049,9 +1049,11 @@ impl Render for Thread {
                 let thread = cx.weak_entity();
                 view.on_resize(move |size, _, cx| {
                     thread.update(cx, |this, cx| {
-                        if size.width > 0. && this.adwaita_width != Some(size.width) {
-                            this.adwaita_width = Some(size.width);
-                            cx.notify();
+                        if size.width > 0. {
+                            let before = this.adwaita_width.replace(size.width);
+                            if message::media_resized(before, size.width) {
+                                cx.notify();
+                            }
                         }
                     });
                 })

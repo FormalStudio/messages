@@ -166,6 +166,12 @@ pub fn media_width(thread_width: Option<f32>, show_avatar: bool) -> u32 {
     (width - 2. * THREAD_INSET - TIME_COLUMN - 8. - avatar).clamp(4., MEDIA_MAX_WIDTH as f32) as u32
 }
 
+/// Whether a thread that went from `before` to `now` wide draws its media at another width,
+/// in the rows with an avatar beside them or in those without.
+pub fn media_resized(before: Option<f32>, now: f32) -> bool {
+    [false, true].into_iter().any(|avatar| media_width(before, avatar) != media_width(Some(now), avatar))
+}
+
 /// An inline photo's box: fits inside the cap without cropping, 4:3 when the size is unknown.
 fn media_dims(attachment: &Attachment, max_width: u32) -> (f32, f32) {
     match (attachment.width, attachment.height) {
@@ -1267,6 +1273,16 @@ mod tests {
     #[test]
     fn durations_read_as_minutes_and_seconds() {
         assert_eq!(format_duration(61_400.), "1:01");
+    }
+
+    #[test]
+    fn media_follows_the_thread_only_below_the_cap() {
+        let capped = 2. * THREAD_INSET + TIME_COLUMN + 8. + MEDIA_MAX_WIDTH as f32;
+        let with_avatar = capped + AVATAR_COLUMN + 8.;
+        assert!(!media_resized(None, with_avatar));
+        assert!(!media_resized(Some(with_avatar), with_avatar + 1.));
+        assert!(media_resized(Some(with_avatar), with_avatar - 1.), "only the rows with an avatar");
+        assert!(media_resized(Some(capped), capped - 1.));
     }
 
     #[test]
