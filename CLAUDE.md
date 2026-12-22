@@ -95,7 +95,11 @@ thread tells mine from another device's, so there is no lookup: the send stays
 `Attempted` until the deadline (when the server itself gives up) and then becomes
 `Unconfirmed`, never a second message. The attempt and its deadline are on disk
 before the POST; when that write fails nothing is sent. An outbox entry without a
-state is from an older build and counts as attempted. The connection itself is retried with
+state is from an older build and counts as attempted. Another server or password
+makes a new store on the same outbox and cache file, so it starts only once the
+old one has stopped (`StoreOptions::after`): the send under way answered or left
+as `Attempted`, the cache written and closed. Another agent url or token goes to
+the running store (`set_agent`). The connection itself is retried with
 backoff until it comes up.
 The reconcile sweep asks for ten messages at a time and keeps paging, so a
 long absence catches up progressively instead of in one request that hangs.

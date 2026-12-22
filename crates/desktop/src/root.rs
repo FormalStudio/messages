@@ -40,14 +40,14 @@ enum StoreStatus {
     },
 }
 
-/// A new connection key means a new store; any other change edits the live one.
+/// A new connection key means a new store; any other change edits the live one. The Mac
+/// agent is no part of it: `MessagesStore::set_agent` changes that under a running store.
 fn connection_key(config: &Config) -> Option<String> {
     if config.demo {
         return Some("demo".to_owned());
     }
     let server = config.server.as_ref().filter(|s| !s.url.is_empty())?;
-    let (agent, token) = config.agent.as_ref().map(|agent| (agent.url.as_str(), agent.token.as_str())).unwrap_or_default();
-    Some([&server.url, &server.password, agent, token].join("\u{0}"))
+    Some([server.url.as_str(), &server.password].join("\u{0}"))
 }
 
 /// One plain sentence for a transport error. The raw text goes to the log.
@@ -92,6 +92,8 @@ pub fn settings_changed(cx: &mut App) {
 
 pub struct Root {
     store: StoreStatus,
+    /// The store a connection change ended, for the next one to wait for.
+    stopping: Option<MessagesStore>,
     config: Config,
     info_open: bool,
     focus_search: bool,
@@ -129,6 +131,7 @@ impl Root {
         let connect = cx.new(|cx| connect::Connect::new(cx));
         let mut this = Self {
             store: StoreStatus::Loading,
+            stopping: None,
             config: Config::default(),
             info_open: false,
             focus_search: false,
@@ -191,6 +194,8 @@ impl Root {
         };
         if key != current || matches!(self.store, StoreStatus::Loading) {
             self.connect_store(key, cx);
+        } else if let StoreStatus::Ready { store, .. } = &self.store {
+            store.set_agent(self.config.agent.clone());
         }
         for id in [self.header.entity_id(), self.composer.entity_id(), self.thread.entity_id()] {
             App::notify(cx, id);
@@ -201,6 +206,7 @@ impl Root {
     fn connect_store(&mut self, key: Option<String>, cx: &mut Context<Self>) {
         if let StoreStatus::Ready { store, .. } = &self.store {
             let old = store.clone();
+            self.stopping = Some(old.clone());
             crate::rt::detach(async move { old.stop().await });
         }
         let Some(key) = key else {
@@ -211,7 +217,7 @@ impl Root {
         let store = {
             let runtime = crate::rt::handle();
             let _guard = runtime.enter();
-            build_store(&self.config, runtime.clone())
+            build_store(&self.config, runtime.clone(), self.stopping.take())
         };
         Bridge::drain(cx, store.clone());
         let starting = store.clone();
@@ -672,7 +678,8 @@ impl Root {
     }
 }
 
-pub fn build_store(config: &Config, runtime: tokio::runtime::Handle) -> MessagesStore {
+/// `after` is the store the new one replaces: both have the one outbox and the one cache file.
+pub fn build_store(config: &Config, runtime: tokio::runtime::Handle, after: Option<MessagesStore>) -> MessagesStore {
     let http = reqwest::Client::new();
     let transport: std::sync::Arc<dyn messages_core::Transport> = if config.demo {
         std::sync::Arc::new(messages_core::demo::DemoTransport::new())
@@ -710,6 +717,7 @@ pub fn build_store(config: &Config, runtime: tokio::runtime::Handle) -> Messages
         on_gif_favorites_change,
         agent: config.agent.clone(),
         cache,
+        after,
         ..Default::default()
     };
     MessagesStore::new(transport, options, runtime)
@@ -1039,7 +1047,37 @@ fn page_transition(page: Div, chat: &str, cx: &App) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use messages_core::agent::AgentConfig;
+    use messages_core::config::ServerConfig;
     use nd::theme::{Preset, ThemeRegistry, ThemeState};
+
+    #[test]
+    fn another_agent_token_reaches_the_running_store_and_starts_no_other() {
+        let agent = |token: &str| Some(AgentConfig { url: "http://127.0.0.1:1".into(), token: token.into() });
+        let server = |url: &str, password: &str, token: &str| Config {
+            server: Some(ServerConfig { url: url.into(), password: password.into() }),
+            agent: agent(token),
+            ..Config::default()
+        };
+        let key = connection_key(&server("http://mac:1234", "p", "old"));
+        assert_eq!(connection_key(&server("http://mac:1234", "p", "new")), key);
+        assert_ne!(connection_key(&server("http://mac:1234", "q", "old")), key);
+        assert_ne!(connection_key(&server("http://other:1234", "p", "old")), key);
+
+        let mut app = nd::test::TestApp::new();
+        app.set_global(ThemeState(ThemeRegistry::new(Preset::Adwaita)));
+        Bridge::install(&mut app);
+        let demo = |token: &str| Config { demo: true, agent: agent(token), ..Config::default() };
+        let store = build_store(&demo("old"), crate::rt::handle(), None);
+        let running = store.clone();
+        let window = app.open_window(nd::test::Size { width: 800., height: 600. }, |window, cx| {
+            cx.new(|cx| Root::with_store(demo("old"), store, window, cx))
+        });
+        window.root().update(&mut app, |root, cx| root.apply_config(demo("new"), cx));
+        let root = window.root().read(&app);
+        assert!(std::sync::Arc::ptr_eq(root.store().unwrap().transport(), running.transport()));
+        assert_eq!(running.agent().unwrap().config().token, "new");
+    }
 
     #[test]
     fn search_does_not_wait_for_a_server_connection() {

@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use parking_lot::RwLockReadGuard;
+use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use tokio::task::AbortHandle;
@@ -266,6 +266,9 @@ pub struct StoreOptions {
     pub agent: Option<AgentConfig>,
     /// Last known state, painted before the server answers and kept current afterwards.
     pub cache: Option<Arc<StateCache>>,
+    /// The store this one takes over from. It has stopped, its last send and its
+    /// last cache write included, before this one reads the cache.
+    pub after: Option<MessagesStore>,
 }
 
 /// Cheap to clone; every clone is the same store.
@@ -280,7 +283,13 @@ struct Inner {
     state: Outer<AppState>,
     events: broadcast::Sender<StoreEvent>,
     options: StoreOptions,
-    agent: Option<MacAgentClient>,
+    /// Replaced by `set_agent`. Nothing else is taken while it is held.
+    agent: RwLock<Option<MacAgentClient>>,
+    after: Mutex<Option<MessagesStore>>,
+    /// Held while the store starts and while it stops.
+    lifecycle: tokio::sync::Mutex<()>,
+    /// The cache was read, so writing it loses nothing.
+    restored: AtomicBool,
     /// Internal state not exposed to views: prefs, pending reactions,
     /// typing timers, forced-unread set, draft sync timers, outbox, focus
     /// check times, Find My stream handle, batch depth. Never held across an await.
@@ -293,6 +302,8 @@ struct Inner {
     wake: Notify,
     /// A send was queued or settled while `flush_outbox` waits for one that is due later.
     outbox_changed: Notify,
+    /// `flush_outbox` returned.
+    outbox_rests: Notify,
     me: Weak<Inner>,
 }
 
@@ -350,6 +361,9 @@ const SEND_ATTEMPTS: u32 = 4;
 const SEND_RETRY_MS: u64 = 2000;
 /// How often the deadline of a send whose fate is not known is looked at: a machine that slept has the wall clock move on alone.
 const SEND_POLL: Duration = Duration::from_secs(10);
+/// How long `stop` waits for the answer to a send that is on its way. Past it the
+/// next store finds the send as one whose fate is not known.
+const STOP_GRACE: Duration = Duration::from_secs(5);
 const SEND_UNCONFIRMED: &str = "The Mac did not confirm this message. Check the conversation before sending it again.";
 const DRAFT_SYNC_DEBOUNCE_MS: u64 = 2000;
 const EXPORT_MAX_MESSAGES: usize = 2000;
@@ -757,6 +771,7 @@ struct Private {
     /// Attachments the background pass could not download this connection. The server answers the same way every 30 s, so they wait for a reconnect or a click.
     warm_failed: HashSet<String>,
     warming_focus: bool,
+    details_open: bool,
     locations_timer: Option<AbortHandle>,
     locations_stream: Option<AbortHandle>,
     last_locations_fetch_at: Millis,
@@ -790,8 +805,9 @@ struct Private {
 
 impl MessagesStore {
     /// Builds the store; nothing runs until `start`. `runtime` is where every task the store spawns goes.
-    pub fn new(transport: Arc<dyn Transport>, options: StoreOptions, runtime: tokio::runtime::Handle) -> Self {
-        let agent = options.agent.clone().map(|config| MacAgentClient::new(config, reqwest::Client::new()));
+    pub fn new(transport: Arc<dyn Transport>, mut options: StoreOptions, runtime: tokio::runtime::Handle) -> Self {
+        let agent = options.agent.take().map(|config| MacAgentClient::new(config, reqwest::Client::new()));
+        let after = options.after.take();
         let state = AppState::new(options.gif_favorites.clone());
         let private = Private { prefs: options.prefs.clone(), ..Private::default() };
         let (events, _) = broadcast::channel(1024);
@@ -801,12 +817,16 @@ impl MessagesStore {
             state: Outer::new(state),
             events,
             options,
-            agent,
+            agent: RwLock::new(agent),
+            after: Mutex::new(after),
+            lifecycle: tokio::sync::Mutex::new(()),
+            restored: AtomicBool::new(false),
             private: InnerMutex::new(private),
             directory: InnerRwLock::new(Arc::new(ContactIndex::default())),
             stopped: AtomicBool::new(false),
             wake: Notify::new(),
             outbox_changed: Notify::new(),
+            outbox_rests: Notify::new(),
             me: me.clone(),
         });
         Self { inner }
@@ -823,8 +843,40 @@ impl MessagesStore {
     }
 
     /// The Mac agent, when one is configured. Map snapshots go through it without touching the store.
-    pub fn agent(&self) -> Option<&MacAgentClient> {
-        self.inner.agent.as_ref()
+    pub fn agent(&self) -> Option<MacAgentClient> {
+        self.inner.agent.read().clone()
+    }
+
+    /// Whether `agent` is still the one configured, asked of an answer it gave.
+    fn is_agent(&self, agent: &MacAgentClient) -> bool {
+        self.inner.agent.read().as_ref().is_some_and(|now| now.config() == agent.config())
+    }
+
+    /// Talks to another Mac agent, or to the same one with another token, from here
+    /// on. The conversations, the outbox and the server connection stay as they are.
+    pub fn set_agent(&self, config: Option<AgentConfig>) {
+        {
+            let mut agent = self.inner.agent.write();
+            if agent.as_ref().map(MacAgentClient::config) == config.as_ref() {
+                return;
+            }
+            *agent = config.map(|config| MacAgentClient::new(config, reqwest::Client::new()));
+        }
+        let details_open = {
+            let mut private = self.inner.private.lock();
+            private.last_locations_fetch_at = 0;
+            private.last_locations_at = 0;
+            private.details_open
+        };
+        self.inner.update(|state, events| {
+            state.locations = HashMap::new();
+            state.find_my = FindMyState::Off;
+            push_event(events, StoreEvent::Locations);
+        });
+        self.set_details_open(false);
+        self.set_details_open(details_open);
+        let store = self.clone();
+        self.spawn(async move { tokio::join!(store.sync_prefs(), store.refresh_locations()); });
     }
 
     pub fn transport(&self) -> &Arc<dyn Transport> {
@@ -886,16 +938,52 @@ impl MessagesStore {
         }
     }
 
+    async fn until_stopped(&self) {
+        loop {
+            let woken = self.inner.wake.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            if self.stopped() {
+                return;
+            }
+            woken.await;
+        }
+    }
+
     /// Port of `start`: paints from the cache, connects with backoff, then reconciles or loads chats and starts the timers.
     pub async fn start(&self) {
+        let _lifecycle = self.inner.lifecycle.lock().await;
+        self.stop_the_one_before().await;
+        tokio::select! {
+            biased;
+            () = self.until_stopped() => {}
+            () = self.run() => {}
+        }
+    }
+
+    async fn stop_the_one_before(&self) {
+        let before = self.inner.after.lock().take();
+        if let Some(before) = before {
+            Box::pin(before.stop()).await;
+        }
+    }
+
+    /// Paints what the run before left on disk, and says whether there was a chat list in it.
+    async fn restore(&self) -> bool {
         let cached = match &self.inner.options.cache {
             Some(cache) => cache.load().await,
             None => None,
         };
-        let from_cache = cached.is_some_and(|cached| !cached.chats.is_empty() && {
+        let listed = cached.as_ref().is_some_and(|cached| !cached.chats.is_empty());
+        if let Some(cached) = cached {
             self.paint_cached(cached);
-            true
-        });
+        }
+        self.inner.restored.store(true, Ordering::SeqCst);
+        listed
+    }
+
+    async fn run(&self) {
+        let from_cache = self.restore().await;
         self.spawn_event_loop();
         let passes = self.inner.private.lock().reconcile_passes;
         if self.connect_until_up().await.is_none() {
@@ -1079,10 +1167,15 @@ impl MessagesStore {
         }
     }
 
-    /// Port of `stop`: cancels every timer and stream, sends owed typing stops, disconnects, flushes the cache.
+    /// Port of `stop`: cancels every timer and stream, sends owed typing stops, waits
+    /// for the send under way, disconnects and writes the cache for the last time.
+    /// Whoever calls it while it runs waits for the same end.
     pub async fn stop(&self) {
         self.inner.stopped.store(true, Ordering::SeqCst);
         self.inner.wake.notify_waiters();
+        self.inner.outbox_changed.notify_one();
+        let _lifecycle = self.inner.lifecycle.lock().await;
+        self.stop_the_one_before().await;
         let owed: Vec<String> = {
             let mut guard = self.inner.private.lock();
             let private = &mut *guard;
@@ -1104,9 +1197,24 @@ impl MessagesStore {
         };
         let transport = self.inner.transport.clone();
         futures_util::future::join_all(owed.iter().map(|chat_guid| transport.set_typing(chat_guid, false))).await;
+        if tokio::time::timeout(STOP_GRACE, self.outbox_rested()).await.is_err() {
+            tracing::warn!("outbox: stopped with a send under way");
+        }
         transport.disconnect().await;
         if let Some(cache) = &self.inner.options.cache {
-            cache.flush().await;
+            cache.close().await;
+        }
+    }
+
+    async fn outbox_rested(&self) {
+        loop {
+            let rests = self.inner.outbox_rests.notified();
+            tokio::pin!(rests);
+            rests.as_mut().enable();
+            if !self.inner.private.lock().flushing {
+                return;
+            }
+            rests.await;
         }
     }
 
@@ -1142,6 +1250,7 @@ impl MessagesStore {
 
     /// Port of `setDetailsOpen`: the details panel drives the Find My stream and poll.
     pub fn set_details_open(&self, open: bool) {
+        self.inner.private.lock().details_open = open;
         if !open {
             let mut private = self.inner.private.lock();
             for handle in [private.locations_timer.take(), private.locations_stream.take()].into_iter().flatten() {
@@ -1153,7 +1262,7 @@ impl MessagesStore {
             self.apply_friends(&crate::demo::friends());
             return;
         }
-        if self.inner.agent.is_none() || self.inner.private.lock().locations_timer.is_some() {
+        if self.agent().is_none() || self.inner.private.lock().locations_timer.is_some() {
             return;
         }
         let store = self.clone();
@@ -1199,7 +1308,7 @@ impl MessagesStore {
     /// backoff for as long as the panel is open; an agent too old to serve the
     /// stream is left to the poll.
     async fn stream_locations(&self) {
-        let Some(agent) = &self.inner.agent else { return };
+        let Some(agent) = self.agent() else { return };
         let mut delay = 1000;
         while !self.stopped() {
             let (tx, mut rx) = mpsc::channel(8);
@@ -1232,7 +1341,7 @@ impl MessagesStore {
 
     /// Port of `refreshLocations`. At most once per 20 s; a push that landed meanwhile wins.
     pub async fn refresh_locations(&self) {
-        let Some(agent) = &self.inner.agent else { return };
+        let Some(agent) = self.agent() else { return };
         let now = now_ms();
         {
             let mut private = self.inner.private.lock();
@@ -1241,7 +1350,11 @@ impl MessagesStore {
             }
             private.last_locations_fetch_at = now;
         }
-        match agent.friends().await {
+        let answer = agent.friends().await;
+        if !self.is_agent(&agent) {
+            return;
+        }
+        match answer {
             Ok(response) => {
                 // A push that landed while this request was in flight is the newer answer of the two.
                 if self.inner.private.lock().last_locations_at >= now {
@@ -2347,6 +2460,7 @@ impl MessagesStore {
                     let mut private = self.inner.private.lock();
                     private.flushing = false;
                     if private.outbox.iter().all(|item| item.state.over()) || self.stopped() || state.status != ConnectionStatus::Online {
+                        self.inner.outbox_rests.notify_waiters();
                         return;
                     }
                     private.flushing = true;
@@ -2748,7 +2862,7 @@ impl MessagesStore {
 
     /// Port of `syncPrefs`: pushes this client's entries, applies the merged set and the Mac's own pins.
     pub async fn sync_prefs(&self) {
-        let Some(agent) = &self.inner.agent else { return };
+        let Some(agent) = self.agent() else { return };
         let gifs = {
             let state = self.inner.state.read();
             if state.status != ConnectionStatus::Online {
@@ -2765,7 +2879,11 @@ impl MessagesStore {
             .filter(|(_, entry)| entry.updated_at.is_some())
             .map(|(guid, entry)| (guid.clone(), ChatPrefs { mac_pinned: None, mac_pinned_at: None, ..entry.clone() }))
             .collect();
-        match agent.sync_prefs(&mine, &gifs).await {
+        let answer = agent.sync_prefs(&mine, &gifs).await;
+        if !self.is_agent(&agent) {
+            return;
+        }
+        match answer {
             Ok(shared) => self.apply_shared_prefs(shared),
             Err(error) => tracing::warn!("prefs: {error}"),
         }
@@ -3239,6 +3357,9 @@ impl Inner {
     }
 
     fn schedule_cache(&self) {
+        if !self.restored.load(Ordering::SeqCst) {
+            return;
+        }
         let (Some(cache), Some(snapshot)) = (&self.options.cache, self.snapshot()) else { return };
         let _entered = self.runtime.enter();
         cache.schedule(snapshot);
@@ -3706,7 +3827,6 @@ mod tests {
     use crate::transport::{Page, SearchFilters, StoredMessage, TransportResult};
     use async_trait::async_trait;
     use futures_util::StreamExt;
-    use parking_lot::Mutex;
     use std::sync::atomic::AtomicU64;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -3787,6 +3907,7 @@ mod tests {
         send_failures: VecDeque<Failure>,
         /// The temp guid the next answer to a send carries.
         answer_names: Option<String>,
+        send_delay_ms: u64,
         list_failure: Option<TransportError>,
         /// The rows each `load_rows` asked for.
         row_calls: Vec<i64>,
@@ -3857,6 +3978,7 @@ mod tests {
                 reply_calls: Vec::new(),
                 send_failures: VecDeque::new(),
                 answer_names: None,
+                send_delay_ms: 0,
                 list_failure: None,
                 row_calls: Vec::new(),
                 guid_calls: Vec::new(),
@@ -4036,23 +4158,27 @@ mod tests {
         }
 
         async fn send_text(&self, chat_guid: &str, text: &str, options: SendTextOptions) -> TransportResult<Message> {
-            let mut fake = self.lock();
-            fake.send_calls.push(text.into());
-            fake.reply_calls.push(options.reply_to);
-            match fake.send_failures.pop_front() {
-                Some(Failure::Network) => return Err(TransportError::Network("fetch failed".into())),
-                Some(Failure::Refused) => return Err(TransportError::Unsent("connection refused".into())),
-                Some(Failure::LostReply) => {
-                    fake.messages.push(message(chat_guid, text, now_ms(), true));
-                    return Err(TransportError::Network("connection reset".into()));
+            let (sent, delay) = {
+                let mut fake = self.lock();
+                fake.send_calls.push(text.into());
+                fake.reply_calls.push(options.reply_to);
+                match fake.send_failures.pop_front() {
+                    Some(Failure::Network) => return Err(TransportError::Network("fetch failed".into())),
+                    Some(Failure::Refused) => return Err(TransportError::Unsent("connection refused".into())),
+                    Some(Failure::LostReply) => {
+                        fake.messages.push(message(chat_guid, text, now_ms(), true));
+                        return Err(TransportError::Network("connection reset".into()));
+                    }
+                    Some(Failure::Queued) => return Err(TransportError::Queued("already queued".into())),
+                    Some(Failure::Server) => return Err(TransportError::Server { status: 400, message: "the server said no".into() }),
+                    None => {}
                 }
-                Some(Failure::Queued) => return Err(TransportError::Queued("already queued".into())),
-                Some(Failure::Server) => return Err(TransportError::Server { status: 400, message: "the server said no".into() }),
-                None => {}
-            }
-            let sent = message(chat_guid, text, now_ms(), true);
-            fake.messages.push(sent.clone());
-            Ok(Message { temp_guid: fake.answer_names.take(), ..sent })
+                let sent = message(chat_guid, text, now_ms(), true);
+                fake.messages.push(sent.clone());
+                (Message { temp_guid: fake.answer_names.take(), ..sent }, fake.send_delay_ms)
+            };
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            Ok(sent)
         }
 
         async fn send_attachment(&self, _chat_guid: &str, _path: &Path, _options: SendAttachmentOptions) -> TransportResult<Message> {
@@ -4313,6 +4439,66 @@ mod tests {
             assert!(restarted.state().messages["a"].iter().all(|item| item.guid.starts_with("msg-")));
             restarted.stop().await;
             std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_store_that_takes_over_waits_for_the_last_send_and_the_last_write_of_the_one_before() {
+            for answered_in in [STOP_GRACE / 2, STOP_GRACE * 2] {
+                let dir = crate::dedupe::tests::TestDir::new("handover");
+                let cache = || Some(Arc::new(StateCache::new(&dir.join("cache"))));
+                let transport = FakeTransport::new(vec![chat("a", 1000)]);
+                let before = started(&transport, StoreOptions { cache: cache(), warm_chats: Some(0), ..options() }).await;
+                transport.lock().send_delay_ms = answered_in.as_millis() as u64;
+                before.send("a", "first", None);
+                until("the first send", || transport.lock().send_calls.len() == 1).await;
+                before.send("a", "second", None);
+
+                let second = FakeTransport::new(vec![chat("a", 1000)]);
+                second.lock().messages = transport.lock().messages.clone();
+                let store = store_with(&second, StoreOptions { cache: cache(), warm_chats: Some(0), after: Some(before.clone()), ..options() });
+                // Neither one waits for the other's caller.
+                tokio::join!(store.start(), before.stop());
+                assert!(before.inner.options.cache.as_ref().unwrap().save(before.inner.snapshot().unwrap()).await.is_err());
+                while store.pending_sends() > 0 {
+                    tokio::time::advance(Duration::from_secs(5)).await;
+                    settle(&store).await;
+                }
+                assert_eq!(transport.lock().send_calls, ["first"]);
+                assert_eq!(second.lock().send_calls, ["second"]);
+                let unconfirmed = store.state().messages["a"].iter().filter(|row| row.error.is_some()).count();
+                assert_eq!(unconfirmed, usize::from(answered_in > STOP_GRACE));
+                store.stop().await;
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_store_replaced_before_it_started_still_ends_the_one_it_was_to_follow() {
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            let first = started(&transport, options()).await;
+            let second = store_with(&FakeTransport::new(vec![]), StoreOptions { after: Some(first.clone()), ..options() });
+            let third = store_with(&transport, StoreOptions { after: Some(second.clone()), ..options() });
+            third.start().await;
+            assert!(first.stopped() && second.stopped());
+            second.start().await;
+            assert!(second.inner.private.lock().event_loop.is_none());
+            third.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn what_waits_to_be_sent_does_not_depend_on_a_chat_list_in_the_cache() {
+            let dir = crate::dedupe::tests::TestDir::new("no-chats");
+            let cache = || Some(Arc::new(StateCache::new(&dir.join("cache"))));
+            let transport = FakeTransport::new(vec![]);
+            let store = started(&transport, StoreOptions { cache: cache(), ..options() }).await;
+            transport.emit(TransportEvent::Connection { status: ConnectionStatus::Offline, error: None });
+            settle(&store).await;
+            store.send("a", "while away", None);
+            store.stop().await;
+
+            let restarted = started(&transport, StoreOptions { cache: cache(), ..options() }).await;
+            until("the send", || restarted.pending_sends() == 0).await;
+            assert_eq!(transport.lock().send_calls, ["while away"]);
+            restarted.stop().await;
         }
 
         #[tokio::test(start_paused = true)]
@@ -4637,11 +4823,8 @@ mod tests {
                     reqwest::Client::new(),
                 );
                 let cache = Arc::new(StateCache::new(&self.dir.join("cache")));
-                let cached = cache.load().await;
                 let store = MessagesStore::new(Arc::new(transport), StoreOptions { cache: Some(cache), ..options() }, tokio::runtime::Handle::current());
-                if let Some(cached) = cached {
-                    store.paint_cached(cached);
-                }
+                store.restore().await;
                 store.handle(TransportEvent::Connection { status: ConnectionStatus::Online, error: None });
                 store
             }
@@ -6230,6 +6413,8 @@ mod tests {
     struct AgentMock {
         config: AgentConfig,
         requests: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
+        /// The `Authorization` of each of them.
+        tokens: Arc<Mutex<Vec<String>>>,
         next_prefs: Arc<Mutex<VecDeque<serde_json::Value>>>,
     }
 
@@ -6239,10 +6424,12 @@ mod tests {
             let url = format!("http://{}", listener.local_addr().unwrap());
             let requests: Arc<Mutex<Vec<(String, serde_json::Value)>>> = Arc::default();
             let next_prefs: Arc<Mutex<VecDeque<serde_json::Value>>> = Arc::default();
-            let (log, queue) = (requests.clone(), next_prefs.clone());
+            let tokens: Arc<Mutex<Vec<String>>> = Arc::default();
+            let (log, queue, seen) = (requests.clone(), next_prefs.clone(), tokens.clone());
             tokio::spawn(async move {
                 while let Ok((mut socket, _)) = listener.accept().await {
                     let (log, queue, prefs, friends, stream) = (log.clone(), queue.clone(), prefs.clone(), friends.clone(), stream.clone());
+                    let seen = seen.clone();
                     tokio::spawn(async move {
                         let mut buffer = Vec::new();
                         let mut chunk = [0u8; 4096];
@@ -6270,6 +6457,8 @@ mod tests {
                         }
                         let path = head.split_whitespace().nth(1).unwrap_or("/").split('?').next().unwrap_or("/").to_owned();
                         let body = serde_json::from_slice(&buffer[header_end..]).unwrap_or(serde_json::Value::Null);
+                        let token = head.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("authorization: bearer ").map(str::to_owned));
+                        seen.lock().push(token.unwrap_or_default());
                         log.lock().push((path.clone(), body));
                         if path.ends_with("/findmy/stream") {
                             let Some(snapshot) = stream else {
@@ -6296,7 +6485,7 @@ mod tests {
                     });
                 }
             });
-            Self { config: AgentConfig { url, token: "tok".into() }, requests, next_prefs }
+            Self { config: AgentConfig { url, token: "tok".into() }, requests, tokens, next_prefs }
         }
 
         fn prefs_bodies(&self) -> Vec<serde_json::Value> {
@@ -6335,6 +6524,38 @@ mod tests {
 
             store.toggle_pin("a");
             assert!(!store.state().chats[0].pinned);
+            store.stop().await;
+        }
+
+        #[tokio::test]
+        async fn another_token_goes_to_the_agent_and_leaves_the_connection_and_the_outbox_alone() {
+            let friends = |latitude: f64| serde_json::json!({ "friends": [friend(latitude)], "devices": null, "updatedAt": 5 });
+            let agent = AgentMock::start(no_pins(), serde_json::json!([]), Some(friends(28.1))).await;
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            let store = with_agent(&transport, &agent).await;
+            transport.lock().send_failures = VecDeque::from([Failure::Network]);
+            store.send("a", "under way", None);
+            store.set_details_open(true);
+            wait_for("a location", || !store.state().locations.is_empty()).await;
+            assert!(agent.tokens.lock().iter().all(|token| token == "tok"));
+
+            agent.requests.lock().clear();
+            agent.tokens.lock().clear();
+            store.set_agent(Some(agent.config.clone()));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(agent.requests.lock().is_empty(), "the same agent");
+
+            store.set_agent(Some(AgentConfig { token: "next".into(), ..agent.config.clone() }));
+            assert!(store.state().locations.is_empty());
+            wait_for("the location again", || !store.state().locations.is_empty()).await;
+            wait_for("the prefs", || !agent.prefs_bodies().is_empty()).await;
+            assert!(agent.tokens.lock().iter().all(|token| token == "next"));
+            assert_eq!((transport.lock().connect_attempts, store.pending_sends()), (1, 1));
+            assert_eq!(transport.lock().send_calls, ["under way"]);
+
+            store.set_agent(None);
+            assert_eq!(store.state().find_my, FindMyState::Off);
+            assert!(store.agent().is_none());
             store.stop().await;
         }
 

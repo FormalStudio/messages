@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -58,6 +58,7 @@ struct Shared {
     timer: Mutex<Option<AbortHandle>>,
     /// Held for the length of a write, so `flush` can wait out one in flight.
     writing: tokio::sync::Mutex<()>,
+    closed: AtomicBool,
 }
 
 /// Writes are debounced (2 s, snapshot taken when the timer fires) and atomic
@@ -83,6 +84,7 @@ impl StateCache {
                 pending: Mutex::new(None),
                 timer: Mutex::new(None),
                 writing: tokio::sync::Mutex::new(()),
+                closed: AtomicBool::new(false),
             }),
         }
     }
@@ -139,12 +141,20 @@ impl StateCache {
         write_out(&self.shared, snapshot, true).await
     }
 
-    /// Writes anything pending and waits for an in-flight write, so `stop` leaves the file complete.
+    /// Writes anything pending and waits for an in-flight write.
     pub async fn flush(&self) {
         if let Some(timer) = self.shared.timer.lock().take() {
             timer.abort();
         }
         flush(&self.shared).await;
+    }
+
+    /// The last write. The file is the next store's from here on, so whatever still
+    /// comes in for this one is refused.
+    pub async fn close(&self) {
+        self.flush().await;
+        let _writing = self.shared.writing.lock().await;
+        self.shared.closed.store(true, Ordering::SeqCst);
     }
 }
 
@@ -157,7 +167,11 @@ async fn flush(shared: &Arc<Shared>) {
     }
 }
 
+/// With `writing` held.
 async fn write_out(shared: &Shared, snapshot: Snapshot, sync: bool) -> std::io::Result<()> {
+    if shared.closed.load(Ordering::SeqCst) {
+        return Err(std::io::Error::other("the cache is closed"));
+    }
     let state = snapshot();
     let file = shared.file.clone();
     let temp = shared.temp.clone();

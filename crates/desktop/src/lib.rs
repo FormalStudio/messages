@@ -71,7 +71,7 @@ pub fn open_demo_with(cx: &mut App, (width, height): (f32, f32), chat: Option<&s
     let store = {
         let runtime = rt::handle();
         let _guard = runtime.enter();
-        root::build_store(&config, runtime.clone())
+        root::build_store(&config, runtime.clone(), None)
     };
     rt::handle().block_on(async {
         store.start().await;

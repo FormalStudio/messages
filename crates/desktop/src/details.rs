@@ -194,7 +194,7 @@ impl Details {
             return;
         }
         self.maps.insert(address.to_owned(), (request.clone(), None));
-        let Some(agent) = bridge::store(cx).and_then(|s| s.agent().cloned()) else { return };
+        let Some(agent) = bridge::store(cx).and_then(|s| s.agent()) else { return };
         let key = address.to_owned();
         crate::rt::spawn_for(
             cx.weak_entity(),
