@@ -6,4 +6,5 @@ pub mod codes;
 pub mod config;
 pub mod reader;
 pub mod server;
+mod service;
 pub mod wait;

@@ -9,6 +9,7 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::codes::{self, Code};
 use crate::reader::{Cursor, Reader};
+use crate::service::is_from;
 
 const POLL: Duration = Duration::from_secs(1);
 /// How far outside the wait a time can be and still fit it: networks round, and are slow.
@@ -57,19 +58,12 @@ fn timing(message: &Message, start: Option<Millis>, end: Option<Millis>) -> Timi
 pub struct Waited {
     /// The last to arrive first.
     pub found: Vec<(Found, Timing)>,
-    /// How many codes `from` left out.
+    /// How many codes are not from `from`, or say that they are from someone else.
     pub from_others: usize,
     /// How many messages had no code that was recognised.
     pub without: usize,
     /// Past every row that was looked at.
     pub next: Cursor,
-}
-
-fn is_from(found: &Found, wanted: &str) -> bool {
-    let wanted = wanted.trim().to_lowercase();
-    let sender = found.message.sender.as_ref();
-    let said = [sender.and_then(|sender| sender.name.as_deref()), sender.map(|sender| sender.address.as_str()), found.code.domain.as_deref(), Some(&found.message.text)];
-    said.into_iter().flatten().any(|said| said.to_lowercase().contains(&wanted))
 }
 
 /// `found` with the senders' names, or without when the address book takes past `deadline`.
@@ -102,7 +96,7 @@ pub async fn wait_for_code(reader: &Reader, from: Option<&str>, cursor: Cursor, 
                 without = received - codes;
                 if !found.is_empty() {
                     found = named(reader, found, deadline).await;
-                    found.retain(|found| from.is_none_or(|from| is_from(found, from)));
+                    found.retain(|found| from.is_none_or(|from| is_from(&found.message, found.code.domain.as_deref(), from)));
                 }
                 from_others = codes - found.len();
                 if !found.is_empty() {

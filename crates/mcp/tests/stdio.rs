@@ -661,6 +661,26 @@ async fn a_code_of_another_service_is_passed_over() {
     assert_eq!(counts(&found), [0, 2, 1]);
 }
 
+/// Anyone can write the name of a service in a message.
+#[tokio::test]
+async fn a_code_whose_sender_or_site_is_another_service_is_not_a_match() {
+    let site = |digits: &str, domain: &str| format!("{}\n@{domain} #{digits}", code(digits));
+    let (_server, _, mut agent) = fixture(vec![
+        message("1", GROUP, "Uber", &code("111111"), 1000),
+        message("2", GROUP, "+34600000009", &site("222222", "example.com"), 1000),
+        message("3", GROUP, "Apple", &site("333333", "example.com"), 1000),
+        message("4", GROUP, "+34600000001", &code("444444"), 1000),
+        message("5", GROUP, "+34600000009", &site("555555", "apple.com"), 1000),
+        message("6", GROUP, "+34600000009", &code("666666"), 1000),
+        message("7", GROUP, "Apple", "Your code is 777777", 1000),
+    ])
+    .await;
+    let found = agent.ask("wait_for_code", json!({ "sender": "apple", "cursor": START, "timeout_seconds": 1 })).await;
+    assert_eq!(codes(&found), ["777777", "666666", "555555"]);
+    assert_eq!(counts(&found), [3, 4, 0]);
+    assert_eq!(codes(&agent.ask("wait_for_code", after(START, 1)).await).len(), 7);
+}
+
 #[tokio::test]
 async fn a_cancelled_wait_stops_asking_the_server() {
     let (server, _, mut agent) = fixture(Vec::new()).await;
