@@ -47,6 +47,9 @@ pub struct CachedState {
     /// Chats read here and the newest message date that read covered.
     #[serde(default)]
     pub read_at: HashMap<String, Millis>,
+    /// Messages announced last, which are not all among the rows.
+    #[serde(default)]
+    pub announced: Vec<String>,
 }
 
 pub type Snapshot = Box<dyn FnOnce() -> CachedState + Send>;
@@ -235,6 +238,7 @@ pub fn snapshot_for_cache(state: &AppState, outbox: Vec<crate::store::OutboxItem
         contacts: state.contacts.clone(),
         outbox,
         read_at,
+        announced: Vec::new(),
     }
 }
 
@@ -290,7 +294,7 @@ mod tests {
         let dir = temp_dir("debounce");
         let cache = StateCache::new(&dir);
         let snapshot = |n: i64| -> Snapshot {
-            Box::new(move || CachedState { version: VERSION, synced_at: n, cursor: None, selected_chat: None, chats: vec![], messages: HashMap::new(), contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new() })
+            Box::new(move || CachedState { version: VERSION, synced_at: n, cursor: None, selected_chat: None, chats: vec![], messages: HashMap::new(), contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new(), announced: vec![] })
         };
         cache.schedule(snapshot(1));
         cache.schedule(snapshot(2));
@@ -360,7 +364,7 @@ mod tests {
                 .collect();
             messages.insert(chat.guid.clone(), rows);
         }
-        let state = CachedState { version: VERSION, synced_at: 0, cursor: None, selected_chat: None, chats, messages, contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new() };
+        let state = CachedState { version: VERSION, synced_at: 0, cursor: None, selected_chat: None, chats, messages, contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new(), announced: vec![] };
         let bytes = serde_json::to_vec(&state).unwrap();
         let started = std::time::Instant::now();
         let runs = 20;

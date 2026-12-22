@@ -51,8 +51,10 @@ pub enum FaceTimeStatus {
 pub enum TransportEvent {
     Connection { status: ConnectionStatus, error: Option<String> },
     Server(ServerInfo),
-    /// A new or updated message. Reactions arrive here too, with `reaction` set.
+    /// A new message. Reactions arrive here too, with `reaction` set.
     Message(Message),
+    /// A message from before that was edited, read, delivered or refused since.
+    MessageChanged(Message),
     Chat(Chat),
     ChatRemoved { chat_guid: String },
     /// The address book, each time the transport has read a new one.

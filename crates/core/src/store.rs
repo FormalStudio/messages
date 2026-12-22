@@ -27,7 +27,7 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use tokio::task::AbortHandle;
 
 use crate::agent::{AgentConfig, AgentError, ChatPrefs, MacAgentClient, SharedPrefs, is_pinned};
-use crate::cache::{Snapshot, StateCache, snapshot_for_cache};
+use crate::cache::{CachedState, Snapshot, StateCache, snapshot_for_cache};
 use crate::contacts::ContactIndex;
 use crate::conversations::{
     Grouping, conversation_chats, conversation_guid, conversation_handles, conversation_has_older, conversation_members, conversation_messages, focus_key,
@@ -448,7 +448,7 @@ fn is_young(message: &Message) -> bool {
 fn is_news(private: &Private, message: &Message, arrival: Arrival, is_new: bool, newest: bool) -> bool {
     let read = message.date_read.is_some() || ((arrival != Arrival::Socket || !is_new) && read_here(private, message));
     let recent = match arrival {
-        Arrival::Local | Arrival::History => false,
+        Arrival::Local | Arrival::Changed | Arrival::History => false,
         Arrival::Socket => is_young(message) || (is_new && newest),
         Arrival::CatchUp => is_young(message),
     };
@@ -714,6 +714,8 @@ pub enum Arrival {
     Local,
     /// The server announced it just now.
     Socket,
+    /// The server announced a change to it just now.
+    Changed,
     /// A pass found it: stored or changed since the last one.
     CatchUp,
     /// Paged in with the thread it belongs to.
@@ -726,12 +728,14 @@ pub enum Arrival {
 struct Announced {
     order: VecDeque<String>,
     guids: HashSet<String>,
+    /// What the run before left on disk: it announced what there was to announce.
+    before: HashSet<String>,
 }
 
 impl Announced {
     /// False when it already was.
     fn insert(&mut self, guid: &str) -> bool {
-        if !self.guids.insert(guid.to_owned()) {
+        if self.before.contains(guid) || !self.guids.insert(guid.to_owned()) {
             return false;
         }
         self.order.push_back(guid.to_owned());
@@ -1074,10 +1078,18 @@ impl MessagesStore {
         });
     }
 
-    fn paint_cached(&self, mut cached: crate::cache::CachedState) {
+    fn paint_cached(&self, mut cached: CachedState) {
         let contacts = cached.contacts.clone();
         let outbox = std::mem::take(&mut cached.outbox);
-        self.inner.private.lock().read_locally = std::mem::take(&mut cached.read_at);
+        {
+            let last = cached.chats.iter().filter_map(|chat| chat.last_message.as_ref());
+            let rows = cached.messages.values().flatten().map(|row| &**row).chain(last);
+            let guids = rows.flat_map(|row| std::iter::once(&row.guid).chain(row.tapbacks.iter().map(|tapback| &tapback.guid)));
+            let before = guids.cloned().chain(std::mem::take(&mut cached.announced)).collect();
+            let mut private = self.inner.private.lock();
+            private.announced.before = before;
+            private.read_locally = std::mem::take(&mut cached.read_at);
+        }
         *self.inner.directory.write() = Arc::new(ContactIndex::new(&contacts));
         self.inner.update(|state, events| {
             let chats: Vec<Arc<Chat>> = cached.chats.iter().map(|chat| self.inner.with_prefs_arc(chat)).collect();
@@ -1101,15 +1113,6 @@ impl MessagesStore {
             push_event(events, StoreEvent::Selection);
             self.inner.set_chats(state, events, chats);
         });
-        {
-            // The run before had these, and announced what there was to announce.
-            let state = self.inner.state.read();
-            let mut private = self.inner.private.lock();
-            let last = state.chats.iter().filter_map(|chat| chat.last_message.as_ref());
-            for message in state.messages.values().flatten().map(|row| &**row).chain(last).filter(|message| is_young(message)) {
-                private.announced.insert(&message.guid);
-            }
-        }
         self.inner.transport.seed_contacts(&contacts);
         // Sends that are not confirmed: back on their rows and back in the queue,
         // to go on once the connection is up.
@@ -1496,13 +1499,8 @@ impl MessagesStore {
             }),
             TransportEvent::Contacts(contacts) => self.set_contacts(contacts),
             // iCloud stores messages from years ago on a new Mac, and the server announces them like any other.
-            TransportEvent::Message(message) => {
-                let followup = self.inner.update(|state, events| {
-                    let behind = state.before_window(&message) && !self.inner.awaits(&message);
-                    (!behind).then(|| self.inner.apply_message(state, events, message, Arrival::Socket))
-                });
-                self.follow_up(followup);
-            }
+            TransportEvent::Message(message) => self.apply_event(message, Arrival::Socket),
+            TransportEvent::MessageChanged(message) => self.apply_event(message, Arrival::Changed),
             TransportEvent::Chat(chat) => self.upsert_chat(chat),
             TransportEvent::ChatRemoved { chat_guid } => self.inner.update(|state, events| {
                 let next: Vec<Arc<Chat>> = state.chats.iter().filter(|chat| chat.guid != chat_guid).cloned().collect();
@@ -1538,6 +1536,14 @@ impl MessagesStore {
                 push_event(events, StoreEvent::FaceTime);
             }),
         }
+    }
+
+    fn apply_event(&self, message: Message, arrival: Arrival) {
+        let followup = self.inner.update(|state, events| {
+            let behind = state.before_window(&message) && !self.inner.awaits(&message);
+            (!behind).then(|| self.inner.apply_message(state, events, message, arrival))
+        });
+        self.follow_up(followup);
     }
 
     fn set_contacts(&self, contacts: Vec<Contact>) {
@@ -3379,11 +3385,11 @@ impl Inner {
         let me = self.me.upgrade()?;
         Some(Box::new(move || {
             let state = me.state.read();
-            let (outbox, read_at) = {
-                let private = me.private.lock();
-                (private.outbox.iter().cloned().collect(), private.read_locally.clone())
-            };
-            snapshot_for_cache(&state, outbox, read_at)
+            let private = me.private.lock();
+            let unplaced: HashSet<&str> = private.unplaced.iter().map(|(message, _)| message.guid.as_str()).collect();
+            let announced = private.announced.order.iter().filter(|guid| !unplaced.contains(guid.as_str())).cloned().collect();
+            let kept = snapshot_for_cache(&state, private.outbox.iter().cloned().collect(), private.read_locally.clone());
+            CachedState { announced, ..kept }
         }))
     }
 
@@ -5788,6 +5794,68 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
+        async fn a_change_to_a_message_is_no_news() {
+            let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
+            let history = message("b", "a minute ago", now_ms() - 60_000, false);
+            transport.lock().messages.push(history.clone());
+            let store = paged(&transport).await;
+            let mut events = store.events();
+            let edited = Message { text: "edited".into(), date_edited: Some(now_ms()), ..history.clone() };
+            let reaction = Reaction { target_guid: history.guid.clone(), kind: TapbackKind::Love, emoji: None, removed: false };
+            let tapback = Message { reaction: Some(reaction), ..message("b", "loved", now_ms(), false) };
+            let unseen = message("b", "stored a while ago", now_ms() - 30_000, false);
+            for changed in [edited, tapback, unseen] {
+                transport.emit(TransportEvent::MessageChanged(changed));
+            }
+            settle(&store).await;
+            assert_eq!(texts(&store, "b"), ["edited", "stored a while ago"]);
+            assert_eq!(store.state().messages["b"][0].tapbacks.len(), 1);
+            assert!(announced(&mut events).is_empty());
+
+            transport.emit(TransportEvent::Message(message("b", "new", now_ms(), false)));
+            settle(&store).await;
+            assert_eq!(announced(&mut events), ["new"]);
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn what_the_run_before_had_is_never_news_again() {
+            let dir = crate::dedupe::tests::TestDir::new("known");
+            let cache = || StoreOptions { cache: Some(Arc::new(StateCache::new(&dir.join("cache")))), warm_chats: Some(0), ..options() };
+            let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000), chat("c", 900)]);
+            // Newer than the thread it is in, so the socket makes news of it at any age.
+            let last = message("b", "last of a chat nobody opened", now_ms() - 10 * 60_000, false);
+            transport.lock().messages.push(last.clone());
+            let store = started(&transport, cache()).await;
+            let mut events = store.events();
+            let two = [message("c", "one", now_ms(), false), message("c", "two", now_ms() + 1, false)];
+            for new in &two {
+                transport.lock().messages.push(new.clone());
+                transport.emit(TransportEvent::Message(new.clone()));
+            }
+            settle(&store).await;
+            assert_eq!(announced(&mut events), ["one", "two"]);
+            store.inner.schedule_cache();
+            store.stop().await;
+
+            let store = store_with(&transport, cache());
+            let mut events = store.events();
+            store.start().await;
+            assert!(!store.state().reach.contains_key("b"));
+            for known in two.iter().chain([&last]) {
+                transport.emit(TransportEvent::Message(known.clone()));
+            }
+            store.apply_swept(two.to_vec(), Arrival::CatchUp);
+            settle(&store).await;
+            assert_eq!(announced(&mut events), [""; 0]);
+            let missed = message("b", "missed", now_ms(), false);
+            transport.emit(TransportEvent::Message(missed));
+            settle(&store).await;
+            assert_eq!(announced(&mut events), ["missed"]);
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
         async fn reading_a_thread_again_does_not_make_news_of_its_history() {
             let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
             let recent = Message { attachment_pending: true, ..message("a", "a minute ago", now_ms() - 60_000, false) };
@@ -6919,14 +6987,41 @@ mod tests {
             (seen, missing)
         }
 
+        fn guids_in(cached: &CachedState) -> HashSet<String> {
+            let last = cached.chats.iter().filter_map(|chat| chat.last_message.as_ref());
+            cached.messages.values().flatten().map(|row| &**row).chain(last).map(|row| row.guid.clone()).collect()
+        }
+
+        /// How many messages were announced, how many of them are older than `since`, and how many were `known`.
+        fn news(events: &mut broadcast::Receiver<StoreEvent>, since: Millis, known: &HashSet<String>) -> (usize, usize, usize) {
+            let (mut announced, mut old, mut again) = (0, 0, 0);
+            loop {
+                match events.try_recv() {
+                    Ok(StoreEvent::Incoming(news)) => {
+                        announced += 1;
+                        old += usize::from(news.message.date < since);
+                        again += usize::from(known.contains(&news.message.guid));
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::TryRecvError::Empty) => return (announced, old, again),
+                    Err(error) => panic!("the count is not complete: {error}"),
+                }
+            }
+        }
+
         let config_dir = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| dirs::home_dir().unwrap().join(".config"));
         let config: serde_json::Value = serde_json::from_slice(&std::fs::read(config_dir.join("messages/config.json")).unwrap()).unwrap();
         let dir = crate::dedupe::tests::TestDir::new("live-store");
+        let mut known: HashSet<String> = HashSet::new();
         if let Some(cache) = std::env::var_os("MESSAGES_LIVE_CACHE") {
             std::fs::create_dir_all(dir.join("cache")).unwrap();
             // Without its outbox: a queued message would go out to a real person.
             let mut state: serde_json::Value = serde_json::from_slice(&std::fs::read(PathBuf::from(cache).join("state.json")).unwrap()).unwrap();
             state["outbox"] = serde_json::json!([]);
+            let state: CachedState = serde_json::from_value(state).unwrap();
+            known = guids_in(&state);
+            println!("{} messages in the cache it starts from", known.len());
+            let state = serde_json::to_value(state).unwrap();
             std::fs::write(dir.join("cache/state.json"), state.to_string()).unwrap();
         }
         let transport = Arc::new(BlueBubblesTransport::new(
@@ -6959,20 +7054,9 @@ mod tests {
         store.reconcile().await;
         // What came in during the run is news, and so is what a cached launch missed by a moment.
         let news_since = if std::env::var_os("MESSAGES_LIVE_CACHE").is_some() { launched_at - NEWS_MS } else { launched_at };
-        let (mut announced, mut old) = (0, 0);
-        loop {
-            match events.try_recv() {
-                Ok(StoreEvent::Incoming(news)) => {
-                    announced += 1;
-                    old += usize::from(news.message.date < news_since);
-                }
-                Ok(_) => {}
-                Err(broadcast::error::TryRecvError::Empty) => break,
-                Err(error) => panic!("the count is not complete: {error}"),
-            }
-        }
-        println!("announced on launch: {announced}, {old} of them from before it");
-        assert_eq!(old, 0);
+        let (announced, old, again) = news(&mut events, news_since, &known);
+        println!("announced on launch: {announced}, {old} of them from before it, {again} of them cached");
+        assert_eq!((old, again), (0, 0));
         let (seen, lost) = missing(&store, &transport).await;
         println!("{seen} messages on the newest pages, {lost} missing here");
         assert_eq!(lost, 0);
@@ -6993,6 +7077,23 @@ mod tests {
         println!("forgot {} messages, one pass took {:?}, {lost} missing afterwards, cursor {}", before - after, began.elapsed(), store.state().cursor.as_ref().unwrap().row - cursor.row);
         assert_eq!(lost, 0);
         assert_eq!(store.state().connection_error, None);
+        store.stop().await;
+
+        let cache = Arc::new(StateCache::new(&dir.join("cache")));
+        let known = guids_in(&cache.load().await.unwrap());
+        let options = StoreOptions { cache: Some(cache), warm_chats: Some(0), ..self::options() };
+        let store = MessagesStore::new(transport.clone(), options, tokio::runtime::Handle::current());
+        let mut events = store.events();
+        let relaunched_at = now_ms();
+        store.start().await;
+        store.reconcile().await;
+        store.sync_events().await;
+        let (announced, old, again) = news(&mut events, relaunched_at - NEWS_MS, &known);
+        println!("launched again with {} messages in the cache: {announced} announced, {old} of them old, {again} of them cached", known.len());
+        assert_eq!((old, again), (0, 0));
+        let (seen, lost) = missing(&store, &transport).await;
+        println!("{seen} messages on the newest pages, {lost} missing here");
+        assert_eq!(lost, 0);
         store.stop().await;
     }
 }

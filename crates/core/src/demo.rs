@@ -686,10 +686,11 @@ impl DemoInner {
     }
 
     fn push(&self, message: Message, update_chat: bool) {
-        {
+        let known = {
             let mut state = self.state.lock();
             let list = state.messages.entry(message.chat_guid.clone()).or_default();
-            match list.iter().position(|item| item.guid == message.guid) {
+            let known = list.iter().position(|item| item.guid == message.guid);
+            match known {
                 Some(index) => list[index] = message.clone(),
                 None => list.push(message.clone()),
             }
@@ -699,8 +700,9 @@ impl DemoInner {
                     chat.last_message = Some(message.clone());
                 }
             }
-        }
-        self.emit(TransportEvent::Message(message));
+            known.is_some()
+        };
+        self.emit(if known { TransportEvent::MessageChanged(message) } else { TransportEvent::Message(message) });
     }
 
     fn schedule_reply(self: &Arc<Self>, chat_guid: &str) {
@@ -1228,7 +1230,7 @@ mod tests {
             seen.push(event);
         }
         assert!(matches!(&seen[0], TransportEvent::Message(message) if message.guid == sent.guid));
-        assert!(seen.iter().any(|event| matches!(event, TransportEvent::Message(message) if message.guid == sent.guid && message.date_delivered.is_some())));
+        assert!(seen.iter().any(|event| matches!(event, TransportEvent::MessageChanged(message) if message.guid == sent.guid && message.date_delivered.is_some())));
         assert!(seen.iter().any(|event| matches!(event, TransportEvent::Message(message) if !message.from_me && message.text == "👍")));
     }
 

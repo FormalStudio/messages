@@ -50,7 +50,8 @@ const THUMBNAIL_SIDE: u32 = 256;
 /// What a message query has to join for a message to map completely.
 const FULL_MESSAGE: [&str; 4] = ["chats", "attachments", "payloadData", "attributedBody"];
 
-const MESSAGE_EVENTS: [&str; 3] = ["new-message", "updated-message", "message-send-error"];
+const NEW_MESSAGE: &str = "new-message";
+const CHANGE_EVENTS: [&str; 2] = ["updated-message", "message-send-error"];
 const GROUP_EVENTS: [&str; 6] =
     ["group-name-change", "participant-added", "participant-removed", "participant-left", "group-icon-changed", "group-icon-removed"];
 
@@ -865,7 +866,8 @@ impl Inner {
         let Some(data) = args.into_iter().next() else {
             return;
         };
-        if MESSAGE_EVENTS.contains(&name) || GROUP_EVENTS.contains(&name) {
+        let changed = CHANGE_EVENTS.contains(&name);
+        if name == NEW_MESSAGE || changed || GROUP_EVENTS.contains(&name) {
             let raw: RawMessage = match serde_json::from_value(data) {
                 Ok(raw) => raw,
                 Err(err) => {
@@ -878,7 +880,7 @@ impl Inner {
             if changes_icon(&raw) {
                 self.forget_chat_icon(&chat_guid).await;
             }
-            self.emit(TransportEvent::Message(message));
+            self.emit(if changed { TransportEvent::MessageChanged(message) } else { TransportEvent::Message(message) });
             if GROUP_EVENTS.contains(&name) {
                 let inner = self.clone();
                 let name = name.to_owned();
@@ -1780,6 +1782,20 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn tells_a_new_message_from_a_change_to_one() {
+        let dir = crate::dedupe::tests::TestDir::new("changes");
+        let transport = transport_at("http://127.0.0.1:1", &dir.join("cache"));
+        let mut events = transport.subscribe();
+        let message = json!({ "guid": "g", "text": "hi", "dateCreated": 1, "isFromMe": false, "chats": [{ "guid": "chat" }] });
+        for name in ["new-message", "updated-message", "message-send-error"] {
+            transport.inner.handle_event(name, vec![message.clone()]).await;
+            let event = events.recv().await.unwrap();
+            assert_eq!(matches!(event, TransportEvent::Message(_)), name == "new-message", "{name}");
+            assert_eq!(matches!(event, TransportEvent::MessageChanged(_)), name != "new-message", "{name}");
+        }
+    }
+
     #[test]
     fn rest_urls_carry_the_password_and_encode_guids() {
         let url = transport().inner.url(&format!("/chat/{}/message", enc("any;-;+15555550100")), &[("limit", "10".into())]);
@@ -1922,6 +1938,7 @@ mod tests {
             seen.push(match event {
                 TransportEvent::Connection { status, error } => format!("connection {status:?} {error:?}"),
                 TransportEvent::Server(_) => "server".into(),
+                TransportEvent::MessageChanged(_) => "message changed".into(),
                 TransportEvent::Message(message) => format!("message reaction={} attachments={}", message.reaction.is_some(), message.attachments.len()),
                 TransportEvent::Chat(_) => "chat".into(),
                 TransportEvent::ChatRemoved { .. } => "chat removed".into(),

@@ -64,8 +64,9 @@ and one that never left counts for nothing. What is worth a
 notification (`StoreEvent::Incoming`) is decided by how a message got here
 (`Arrival`), not by whether its row is new: rows come and go. The first page of a
 thread is history and announces nothing, and neither does a row that is read again or
-only changed; the socket and the sweep of new rows announce, each
-guid once (`Private.announced`, seeded from the cache at launch). News from a chat
+only changed (`updated-message` on the socket is `Arrival::Changed`); the socket and the
+sweep of new rows announce, each guid once and never one the run before had
+(`Private.announced`, whose `before` is every guid in the cache at launch). News from a chat
 that is not in the list yet waits in `Private.unplaced` until it is. Names are not part of a
 row either: `ContactIndex` (`contacts.rs`) labels rows as they enter the store
 and labels them all again when the address book changed. A card's number without a
