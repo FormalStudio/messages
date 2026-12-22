@@ -8970,9 +8970,10 @@ mod tests {
         let mut known: HashSet<String> = HashSet::new();
         if let Some(cache) = std::env::var_os("MESSAGES_LIVE_CACHE") {
             std::fs::create_dir_all(dir.join("cache")).unwrap();
-            // Without its outbox: a queued message would go out to a real person.
+            // Without its outbox and deletions: those would reach real people and real chats.
             let mut state: serde_json::Value = serde_json::from_slice(&std::fs::read(PathBuf::from(cache).join("state.json")).unwrap()).unwrap();
             state["outbox"] = serde_json::json!([]);
+            state["deleting"] = serde_json::json!([]);
             let state: CachedState = serde_json::from_value(state).unwrap();
             known = guids_in(&state);
             println!("{} messages in the cache it starts from", known.len());
