@@ -8946,9 +8946,10 @@ mod tests {
             let state = serde_json::to_value(state).unwrap();
             std::fs::write(dir.join("cache/state.json"), state.to_string()).unwrap();
         }
+        let server = crate::testing::read_only(config["server"]["url"].as_str().unwrap()).await;
         let transport = Arc::new(BlueBubblesTransport::new(
             BlueBubblesOptions {
-                url: config["server"]["url"].as_str().unwrap().into(),
+                url: server.url.clone(),
                 password: config["server"]["password"].as_str().unwrap().into(),
                 attachments_dir: dir.join("attachments"),
             },
@@ -9017,5 +9018,13 @@ mod tests {
         println!("{seen} messages on the newest pages, {lost} missing here");
         assert_eq!(lost, 0);
         store.stop().await;
+
+        let mut asked: std::collections::BTreeMap<String, usize> = Default::default();
+        for request in server.requests.lock().iter() {
+            let kind = if request.reads() { request.method.clone() } else { format!("{} {} REFUSED", request.method, request.path()) };
+            *asked.entry(kind).or_default() += 1;
+        }
+        println!("requests: {asked:?}, every POST a query");
+        assert!(server.requests.lock().iter().all(|request| request.reads()));
     }
 }
