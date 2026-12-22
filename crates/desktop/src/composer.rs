@@ -3,7 +3,7 @@
 //! the scheduled sends, and the GIF, effect and send-later popovers around it. A keystroke only
 //! calls `set_draft`, which wakes nothing but the draft's own watchers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -11,6 +11,7 @@ use messages_core::conversations::{conversation_guid, conversation_messages};
 use messages_core::format::{format_scheduled_for, parse_schedule_time};
 use messages_core::gifs::{Gif, KlipyClient, download_gif, favorite_gifs};
 use messages_core::{Message, Service};
+use nd::components::forms::PastedImage;
 use nd::components::media::COMPOSER_ROW;
 use nd::prelude::*;
 
@@ -67,12 +68,25 @@ struct GifState {
     items: Vec<Gif>,
 }
 
+/// A message as it was when it was sent.
+struct Leaving {
+    store: messages_core::MessagesStore,
+    chat: String,
+    /// What comes back when it cannot go.
+    draft: Draft,
+    out: Outgoing,
+    reply_to: Option<String>,
+    effect: Option<&'static str>,
+}
+
 pub struct Composer {
     chat: Option<String>,
     draft: Draft,
     /// What is attached in the conversations that are not open.
     staged: HashMap<String, Draft>,
-    /// The pasted images of a message on its way out are being written to disk.
+    /// Messages that left the field, in order: the first one's pasted images are being written to
+    /// disk while `saving`.
+    leaving: VecDeque<Leaving>,
     saving: bool,
     /// Where pasted images and GIFs are kept.
     dir: PathBuf,
@@ -102,6 +116,7 @@ impl Composer {
             chat: None,
             draft: Draft::default(),
             staged: HashMap::new(),
+            leaving: VecDeque::new(),
             saving: false,
             dir: messages_core::config::attachments_dir(),
             last_draft: String::new(),
@@ -163,8 +178,12 @@ impl Composer {
         if let Some(chat) = std::mem::replace(&mut self.chat, to).filter(|_| !left.attachments.is_empty()) {
             self.staged.insert(chat, left);
         }
-        let back = self.staged.keys().find(|chat| Some(conversation(chat)) == self.chat).cloned();
-        self.draft = back.and_then(|chat| self.staged.remove(&chat)).unwrap_or_default();
+        self.draft = self.chat.clone().and_then(|chat| self.take_staged(&chat, conversation)).unwrap_or_default();
+    }
+
+    fn take_staged(&mut self, chat: &str, conversation: impl Fn(&str) -> String) -> Option<Draft> {
+        let key = self.staged.keys().find(|key| conversation(key) == chat).cloned()?;
+        self.staged.remove(&key)
     }
 
     fn event(&mut self, event: &ComposerEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -198,73 +217,97 @@ impl Composer {
     fn send(&mut self, cx: &mut Context<Self>) {
         let (Some(store), Some(chat)) = (bridge::store(cx), self.chat.clone()) else { return };
         let editing = store.state().editing.get(&chat).cloned();
-        if self.saving || (editing.is_none() && self.save_pasted(&chat, cx)) {
-            return;
-        }
+        let draft = self.draft.clone();
         let Some(out) = self.draft.apply(&ComposerEvent::Send) else { return };
+        let effect = self.effect.take();
+        self.last_draft = String::new();
         if let Some(target) = editing {
             // An edit takes none, so they wait for the next message.
             self.draft.attachments = out.attachments;
             if let Some(text) = out.text {
-                let edit = store.clone();
+                let (edit, chat) = (store.clone(), chat.clone());
                 crate::rt::detach(async move { edit.edit(&chat, &target, &text).await });
             }
-            store.set_editing(&self.chat.clone().unwrap_or_default(), None);
+            store.set_editing(&chat, None);
         } else {
-            deliver(&store, &chat, out, self.effect);
+            let (_, reply_to) = store.clear_composer(&chat, out.text.is_some());
+            self.leaving.push_back(Leaving { store, chat, draft, out, reply_to, effect });
+            self.send_leaving(cx);
         }
-        self.last_draft = String::new();
-        self.effect = None;
         cx.notify();
     }
 
-    /// Writes the pasted images of the draft to the attachment cache, where they are sent from,
-    /// and then sends it. False when there are none. They stay attached until then, and when
-    /// the disk refuses one.
-    fn save_pasted(&mut self, chat: &str, cx: &mut Context<Self>) -> bool {
-        let unsaved = self.draft.attachments.iter().filter(|attachment| attachment.path.is_none());
-        let pasted: Vec<_> = unsaved.filter_map(|a| Some((a.id.clone(), a.name.clone(), a.bytes.clone()?))).collect();
-        if pasted.is_empty() {
-            return false;
-        }
-        self.saving = true;
-        let (chat, text, effect) = (chat.to_owned(), self.draft.text.clone(), self.effect);
-        crate::rt::spawn_for(
-            cx.weak_entity(),
-            save_images(self.dir.clone(), pasted),
-            move |this, saved, cx| {
-                let saved = this.take_saved(&chat, saved);
-                let Some(store) = bridge::store(cx) else { return };
-                if let Err(error) = saved {
-                    store.report(format!("Not sent: the image could not be saved ({error})"));
-                } else if this.chat.as_deref() == Some(&chat) {
-                    this.send(cx);
-                } else if let Some(mut draft) = this.staged.remove(&chat) {
-                    // Another conversation was opened since.
-                    draft.text = text;
-                    if let Some(out) = draft.apply(&ComposerEvent::Send) {
-                        deliver(&store, &chat, out, effect);
+    /// Sends what left the field, one message after the other, each once its pasted images are in
+    /// the attachment cache, where they are sent from.
+    fn send_leaving(&mut self, cx: &mut Context<Self>) {
+        while !self.saving
+            && let Some(mut message) = self.leaving.pop_front()
+        {
+            if message.out.attachments.iter().all(|attachment| attachment.path.is_some()) {
+                message.deliver();
+                continue;
+            }
+            self.saving = true;
+            let saved = save_images(self.dir.clone(), message.out.attachments.clone());
+            crate::rt::spawn_for(cx.weak_entity(), saved, move |this, saved, cx| {
+                this.saving = false;
+                match saved {
+                    Ok(attachments) => {
+                        message.out.attachments = attachments;
+                        message.deliver();
+                    }
+                    Err(error) => {
+                        message.store.report(format!("Not sent: the image could not be saved ({error})"));
+                        this.bring_back(message);
                     }
                 }
+                this.send_leaving(cx);
                 cx.notify();
-            },
-        );
-        true
+            });
+        }
     }
 
-    /// Notes where the images of `chat`'s draft are now.
-    fn take_saved(&mut self, chat: &str, saved: Vec<(SharedString, std::io::Result<PathBuf>)>) -> std::io::Result<()> {
-        self.saving = false;
-        let draft = if self.chat.as_deref() == Some(chat) { Some(&mut self.draft) } else { self.staged.get_mut(chat) };
-        let mut attachments = draft.map(|draft| draft.attachments.iter_mut().collect::<Vec<_>>()).unwrap_or_default();
-        let mut refused = Ok(());
-        for (id, file) in saved {
-            match file {
-                Ok(path) => attachments.iter_mut().filter(|a| a.id == id).for_each(|a| a.path = Some(path.clone())),
-                Err(error) => refused = Err(error),
+    /// Puts a message that could not go back in its conversation's draft, in front of what was
+    /// written there since.
+    fn bring_back(&mut self, message: Leaving) {
+        let Leaving { store, chat, mut draft, reply_to, effect, .. } = message;
+        let conversation = |chat: &str| conversation_guid(&store.state().grouping, chat).to_owned();
+        let chat = conversation(&chat);
+        let open = self.chat.as_deref().map(conversation).as_ref() == Some(&chat);
+        let since = if open {
+            std::mem::take(&mut self.draft)
+        } else {
+            self.take_staged(&chat, conversation).unwrap_or_default()
+        };
+        for attachment in since.attachments {
+            if let Some(path) = attachment.path {
+                draft.attach(path);
+            } else if let Some(bytes) = attachment.bytes {
+                let mime = format!("image/{}", attachment.name.rsplit('.').next().unwrap_or("png")).into();
+                draft.apply(&ComposerEvent::Images(vec![PastedImage { bytes, mime }]));
             }
         }
-        refused
+        if store.state().editing.contains_key(&chat) {
+            store.set_editing(&chat, None);
+        }
+        let written = store.state().drafts.get(&chat).cloned().unwrap_or_default();
+        let text = [draft.text.as_ref(), written.as_str()]
+            .into_iter()
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        store.set_draft(&chat, &text);
+        if reply_to.is_some() && !store.state().replying_to.contains_key(&chat) {
+            store.set_replying_to(&chat, reply_to.as_deref());
+        }
+        if open {
+            draft.text = text.clone().into();
+            self.last_draft = text;
+            self.draft = draft;
+            self.effect = self.effect.or(effect);
+        } else if !draft.attachments.is_empty() {
+            self.staged.insert(chat, draft);
+        }
     }
 
     /// Up on an empty draft edits my last message still inside the edit window.
@@ -722,30 +765,28 @@ impl Composer {
     }
 }
 
-fn deliver(store: &messages_core::MessagesStore, chat: &str, out: Outgoing, effect: Option<&str>) {
-    if let Some(text) = &out.text {
-        store.send(chat, text, effect);
-    }
-    for path in out.attachments.into_iter().filter_map(|attachment| attachment.path) {
-        store.send_attachment(chat, &path, None);
+impl Leaving {
+    fn deliver(self) {
+        if let Some(text) = &self.out.text {
+            self.store.send_text(&self.chat, text, self.reply_to, self.effect);
+        }
+        for path in self.out.attachments.into_iter().filter_map(|attachment| attachment.path) {
+            self.store.send_attachment(&self.chat, &path, None);
+        }
     }
 }
 
-async fn save_images(
-    dir: PathBuf,
-    images: Vec<(SharedString, SharedString, Arc<[u8]>)>,
-) -> Vec<(SharedString, std::io::Result<PathBuf>)> {
+/// The attachments with the pasted images among them written to `dir`.
+async fn save_images(dir: PathBuf, mut attachments: Vec<Attachment>) -> std::io::Result<Vec<Attachment>> {
     let now = ui::now_ms();
-    let mut saved = Vec::new();
-    for (id, name, bytes) in images {
-        let path = dir.join(format!("pasted-{now}-{id}-{name}"));
-        let written = async {
-            tokio::fs::create_dir_all(&dir).await?;
-            tokio::fs::write(&path, &*bytes).await
-        };
-        saved.push((id, written.await.map(|()| path)));
+    for attachment in attachments.iter_mut().filter(|attachment| attachment.path.is_none()) {
+        let Some(bytes) = &attachment.bytes else { continue };
+        let path = dir.join(format!("pasted-{now}-{}-{}", attachment.id, attachment.name));
+        tokio::fs::create_dir_all(&dir).await?;
+        tokio::fs::write(&path, bytes).await?;
+        attachment.path = Some(path);
     }
-    saved
+    Ok(attachments)
 }
 
 /// The reply banner's line for a message.
@@ -907,14 +948,13 @@ impl Render for Composer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::path::Path;
     use std::time::{Duration, Instant};
 
     use messages_core::demo::DemoTransport;
     use messages_core::{MessagesStore, StoreOptions};
-    use nd::components::forms::PastedImage;
     use nd::test::TestApp;
 
     const RUN: &str = "MESSAGES_TEST_COMPOSER_DIR";
@@ -924,16 +964,21 @@ mod tests {
     /// back from tokio waits in one queue per process, which other tests fill too. `None` is
     /// the outer run, where the work is done by then.
     fn alone(name: &str) -> Option<PathBuf> {
+        alone_in("composer", name)
+    }
+
+    pub(crate) fn alone_in(module: &str, name: &str) -> Option<PathBuf> {
         if let Some(dir) = std::env::var_os(RUN) {
             return Some(dir.into());
         }
         let dir = std::env::temp_dir().join(format!("messages-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let run = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &format!("composer::tests::{name}")])
+            .args(["--exact", &format!("{module}::tests::{name}")])
             .env(RUN, &dir)
             .env("PATH", format!("{}:{}", dir.join("bin").display(), std::env::var("PATH").unwrap_or_default()))
             .env("WAYLAND_DISPLAY", "none")
+            .env("XDG_CACHE_HOME", &dir)
             .output()
             .unwrap();
         std::fs::remove_dir_all(&dir).ok();
@@ -1013,14 +1058,14 @@ mod tests {
     }
 
     #[test]
-    fn a_pasted_image_stays_in_the_draft_until_it_is_on_disk() {
-        let Some(dir) = alone("a_pasted_image_stays_in_the_draft_until_it_is_on_disk") else { return };
+    fn a_pasted_image_that_cannot_be_saved_keeps_the_message_from_going() {
+        let Some(dir) = alone("a_pasted_image_that_cannot_be_saved_keeps_the_message_from_going") else { return };
         let in_the_way = dir.join("a file");
         std::fs::write(&in_the_way, b"").unwrap();
         let mut fixture = Fixture::new(&in_the_way);
         fixture.write("look at these");
         fixture.with(|composer, cx| composer.send(cx));
-        assert_eq!(fixture.draft(), ("look at these".to_owned(), 2), "while they are being written");
+        assert_eq!(fixture.draft(), (String::new(), 0), "while they are being written");
         fixture.until("the error", |fixture| !fixture.error().is_empty());
         assert!(fixture.error().starts_with("Not sent: the image could not be saved ("), "{}", fixture.error());
         assert_eq!(fixture.draft(), ("look at these".to_owned(), 2));
@@ -1085,6 +1130,55 @@ mod tests {
         assert_eq!(fixture.sent(&other, "for the first"), (0, 0));
         fixture.open(FIRST);
         assert_eq!(fixture.draft(), (String::new(), 0));
+    }
+
+    #[test]
+    fn what_was_in_the_draft_at_the_click_is_what_goes() {
+        let Some(dir) = alone("what_was_in_the_draft_at_the_click_is_what_goes") else { return };
+        let mut fixture = Fixture::new(&dir);
+        let other = fixture.other();
+        fixture.write("the first");
+        let quoted = fixture.store.state().messages[FIRST].last().unwrap().guid.clone();
+        fixture.store.set_replying_to(FIRST, Some(&quoted));
+        fixture.with(|composer, cx| composer.send(cx));
+        fixture.write("the second");
+        fixture.with(|composer, cx| composer.send(cx));
+        fixture.write("still writing");
+        fixture.open(&other);
+        fixture.until("both", |fixture| fixture.sent(FIRST, "the second").0 == 1);
+        fixture.until("their images", |fixture| fixture.sent(FIRST, "").1 >= 4);
+        assert_eq!(fixture.sent(FIRST, "the first"), (1, 4));
+        assert_eq!(fixture.sent(FIRST, "still writing").0, 0);
+        {
+            let state = fixture.store.state();
+            let row = |text: &str| state.messages[FIRST].iter().position(|row| row.text == text).unwrap();
+            assert!(row("the first") < row("the second"));
+            assert_eq!(state.messages[FIRST][row("the first")].reply_to.as_ref(), Some(&quoted));
+            assert_eq!(state.messages[FIRST][row("the second")].reply_to, None);
+        }
+        fixture.open(FIRST);
+        assert_eq!(fixture.draft(), ("still writing".to_owned(), 2));
+    }
+
+    #[test]
+    fn a_send_that_fails_brings_its_draft_back_with_what_was_written_since() {
+        let Some(dir) = alone("a_send_that_fails_brings_its_draft_back_with_what_was_written_since") else { return };
+        let in_the_way = dir.join("a file");
+        std::fs::write(&in_the_way, b"").unwrap();
+        let mut fixture = Fixture::new(&in_the_way);
+        let other = fixture.other();
+        fixture.write("look at these");
+        fixture.with(|composer, cx| composer.send(cx));
+        fixture.write("and this");
+        fixture.open(&other);
+        fixture.until("the error", |fixture| !fixture.error().is_empty());
+        assert_eq!(fixture.draft(), (String::new(), 0));
+        fixture.open(FIRST);
+        assert_eq!(fixture.draft(), ("look at these\nand this".to_owned(), 4));
+        let ids: std::collections::HashSet<_> =
+            fixture.with(|composer, _| composer.draft.attachments.iter().map(|a| a.id.clone()).collect());
+        assert_eq!(ids.len(), 4);
+        assert_eq!(fixture.sent(FIRST, "look at these"), (0, 0));
     }
 
     #[test]
