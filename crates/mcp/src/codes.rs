@@ -27,6 +27,14 @@ macro_rules! pattern {
 pattern!(AUTOFILL, r"(?m)^@([A-Za-z0-9.-]+\.[A-Za-z]{2,}) #([A-Za-z0-9-]{4,12})(?: [@%]\S+)?\s*$");
 pattern!(LINK, r"(?i)(?:https?://|www\.)\S+|\b[\w.-]+\.[a-z]{2,}/\S*|\S+@\S+\.[a-z]{2,}");
 
+// How a tapback from a phone without iMessage arrives: as a text that quotes the message.
+pattern!(
+    TAPBACK_TEXT,
+    r#"(?ix)^\W*(?:(?:liked|loved|disliked|laughed\s+at|emphasi[sz]ed|questioned|reacted\s.{1,12}\sto|removed\s.{1,30}\sfrom
+        |le\s+(?:gust[oó]|encant[oó])|me\s+(?:gusta|encanta)|no\s+le\s+gust[oó]|reaccion[oó]\s.{1,20}|se\s+ri[oó]\s+de|destac[oó]
+        |vond|vindt|reageerde\s.{1,20})\s*[“"„«])"#
+);
+
 // What else is called a code. Blanked out, so the word does not vouch for the number beside it.
 pattern!(
     OTHER_CODE,
@@ -205,6 +213,9 @@ fn bond(text: &str, one: &Candidate, words: &[Range<usize>]) -> Option<(Bond, us
 
 /// The code `text` was sent for, if it was sent for one.
 pub fn find(text: &str) -> Option<Code> {
+    if TAPBACK_TEXT.is_match(text) {
+        return None;
+    }
     if let Some(line) = AUTOFILL.captures_iter(text).last() {
         let written = &line[2];
         let bare = written.replace('-', "");
@@ -280,6 +291,21 @@ mod tests {
             ("Your order 556677 is waiting. Confirm it with code 1290", "1290"),
         ] {
             assert_eq!(find(text).map(|found| found.code).as_deref(), Some(code), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_tapback_in_words_is_not_the_message_it_quotes() {
+        for text in [
+            "Liked “Your code is 123456”",
+            "Loved \"Your Apple Account code is: 123456. Don't share it with anyone.\"",
+            "Laughed at “Your code is 123456”",
+            "Reacted 👍 to “Your code is 123456”",
+            "Removed a heart from “Your code is 123456”",
+            "Le gustó “Tu código es 123456”",
+            "Reageerde met 👍 op “Je code is 123456”",
+        ] {
+            assert_eq!(find(text), None, "{text}");
         }
     }
 

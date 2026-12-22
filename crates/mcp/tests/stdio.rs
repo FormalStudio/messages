@@ -427,6 +427,34 @@ async fn a_wait_that_timed_out_says_from_when_to_go_on() {
     assert_eq!(codes(&agent.ask("wait_for_code", json!({ "since": waited["since"], "timeout_seconds": 5 })).await), ["111111"]);
 }
 
+/// Each is a row with the text of a message and a date of its own, and none is a new message.
+#[tokio::test]
+async fn only_a_message_as_it_was_sent_has_a_code() {
+    let text = code("111111");
+    let row = |guid: &str, fields: Value| {
+        let mut row = message(guid, APPLE, "Apple", &text, 500);
+        row.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        row
+    };
+    let rows = vec![
+        row("tapback", json!({ "associatedMessageGuid": "p:0/1", "associatedMessageType": "like" })),
+        row("removed", json!({ "associatedMessageGuid": "p:0/1", "associatedMessageType": "-like" })),
+        row("emoji", json!({ "associatedMessageGuid": "p:0/1", "associatedMessageType": 2006 })),
+        row("sticker", json!({ "associatedMessageGuid": "p:0/1", "associatedMessageType": "sticker" })),
+        row("unknown", json!({ "associatedMessageType": 4000 })),
+        row("edited", json!({ "dateEdited": now() })),
+        row("unsent", json!({ "dateRetracted": now() })),
+        row("renamed", json!({ "itemType": 2, "groupTitle": text })),
+        row("other event", json!({ "itemType": 9 })),
+    ];
+    let (_server, table, mut agent) = fixture(rows).await;
+    let since = now() - 5000;
+    assert!(codes(&agent.ask("latest_codes", json!({})).await).is_empty());
+    assert!(codes(&agent.ask("wait_for_code", json!({ "since": since, "timeout_seconds": 1 })).await).is_empty());
+    table.lock().push(row("sent", json!({ "associatedMessageGuid": null, "itemType": 0 })));
+    assert_eq!(codes(&agent.ask("latest_codes", json!({})).await), ["111111"]);
+}
+
 #[tokio::test]
 async fn a_code_of_another_service_is_passed_over() {
     let (_server, _, mut agent) = fixture(vec![

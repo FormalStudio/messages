@@ -124,6 +124,18 @@ impl Chats {
     }
 }
 
+/// A message without the names of its people.
+fn plain(raw: &RawMessage) -> Message {
+    to_message(raw, None, &MapOptions::default())
+}
+
+/// Not a tapback, a sticker, an edit, an unsent message or something that happened to a group.
+/// Those can repeat the text of an older message under a date of their own.
+fn original(raw: &RawMessage) -> bool {
+    let empty = |field: &Option<String>| field.as_deref().is_none_or(|field| matches!(field, "" | "0"));
+    raw.item_type == 0 && empty(&raw.associated_message_guid) && empty(&raw.associated_message_type) && raw.date_edited.is_none() && raw.date_retracted.is_none()
+}
+
 fn name(messages: Vec<Message>, names: &ContactIndex) -> Vec<Message> {
     messages.into_iter().map(|message| names.relabel_message(&message).unwrap_or(message)).collect()
 }
@@ -209,8 +221,8 @@ impl Reader {
         Ok(Chats { all, grouping, names: index })
     }
 
-    /// Newest first, one request. Senders carry no names yet.
-    async fn page(&self, text: Option<&str>, filters: &SearchFilters, limit: u32, offset: u32) -> Result<Look, String> {
+    /// Newest first, one request, and how far the server's clock is ahead.
+    async fn page(&self, text: Option<&str>, filters: &SearchFilters, limit: u32, offset: u32) -> Result<(Vec<RawMessage>, Millis), String> {
         let mut clauses: Vec<Value> =
             build_search_where(filters).into_iter().map(|clause| json!({ "statement": clause.statement, "args": clause.args.unwrap_or_else(|| json!({})) })).collect();
         if let Some(text) = text {
@@ -223,23 +235,23 @@ impl Reader {
         if let Some(after) = filters.after {
             body["after"] = json!(after);
         }
-        let (raw, skew) = self.ask_at::<Vec<RawMessage>>(Route::Messages, Some(body)).await?;
-        Ok(Look { messages: raw.iter().map(|raw| to_message(raw, None, &MapOptions::default())).collect(), skew })
+        self.ask_at(Route::Messages, Some(body)).await
     }
 
-    /// Everything dated from `after` on by the server's clock, newest first.
+    /// Every message as it was first sent, dated from `after` on by the server's clock, newest first.
     pub async fn since(&self, after: Millis) -> Result<Look, String> {
         let filters = SearchFilters { after: Some(after), ..SearchFilters::default() };
-        let mut look = self.page(None, &filters, MESSAGE_LIMIT, 0).await?;
-        let mut last = look.messages.len();
+        let (mut rows, skew) = self.page(None, &filters, MESSAGE_LIMIT, 0).await?;
+        let mut last = rows.len();
         while last == MESSAGE_LIMIT as usize {
-            let page = self.page(None, &filters, MESSAGE_LIMIT, look.messages.len() as u32).await?;
-            last = page.messages.len();
-            look.messages.extend(page.messages);
+            let (page, _) = self.page(None, &filters, MESSAGE_LIMIT, rows.len() as u32).await?;
+            last = page.len();
+            rows.extend(page);
         }
         // One that arrives between two pages moves the rest down, so the next page repeats a row.
         let mut seen = HashSet::new();
-        look.messages.retain(|message| seen.insert(message.guid.clone()));
+        rows.retain(|row| seen.insert(row.guid.clone()) && original(row));
+        let look = Look { messages: rows.iter().map(plain).collect(), skew };
         if look.skew.abs() > MAX_SKEW {
             let side = if look.skew > 0 { "ahead of" } else { "behind" };
             return Err(format!("The clock of the Mac is {} minutes {side} the one here, so what is new cannot be told. Set the wrong one right.", look.skew.abs() / 60_000));
@@ -252,11 +264,11 @@ impl Reader {
         let filters = SearchFilters { chat_guids: chats, ..SearchFilters::default() };
         let mut found = Vec::new();
         for page in 0..PAGES {
-            let rows = self.page(text, &filters, PAGE, page * PAGE).await?.messages;
+            let (rows, _) = self.page(text, &filters, PAGE, page * PAGE).await?;
             let last = rows.len() < PAGE as usize;
             // `%` and `_` in the text are wildcards to the server.
             let said = |message: &Message| text.is_none_or(|text| message.text.to_lowercase().contains(&text.to_lowercase()));
-            found.extend(rows.into_iter().filter(|message| message.reaction.is_none() && message.group_event.is_none() && said(message)));
+            found.extend(rows.iter().map(plain).filter(|message| message.reaction.is_none() && message.group_event.is_none() && said(message)));
             if last || found.len() >= limit {
                 break;
             }
