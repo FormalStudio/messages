@@ -38,6 +38,11 @@ pub struct BlueBubblesOptions {
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// The server answers a send once the message shows up in chat.db, and waits two
+/// minutes for a text and twenty for an attachment. Giving up before it does
+/// would report, or repeat, a send that is still under way.
+const SEND_TEXT_TIMEOUT: Duration = Duration::from_secs(2 * 60 + 15);
+const SEND_ATTACHMENT_TIMEOUT: Duration = Duration::from_secs(21 * 60);
 const ICON_TIMEOUT: Duration = Duration::from_secs(3);
 const ICON_SLOTS: usize = 6;
 /// Every contact photo is a full RGBA bitmap while it is cut square.
@@ -304,8 +309,7 @@ impl Inner {
         builder = match body {
             Body::None => builder.timeout(timeout),
             Body::Json(json) => builder.timeout(timeout).json(&json),
-            // An upload is as slow as the file is big.
-            Body::Form(form) => builder.timeout(TRANSFER_TIMEOUT).multipart(form),
+            Body::Form(form) => builder.timeout(timeout).multipart(form),
         };
         let response = builder.send().await.map_err(network)?;
         let http = response.status();
@@ -328,6 +332,14 @@ impl Inner {
 
     async fn data<T: DeserializeOwned>(&self, method: reqwest::Method, path: &str, query: &[(&str, String)], body: Body) -> TransportResult<T> {
         self.request(method, path, query, body).await?.ok_or_else(|| TransportError::Server { status: 200, message: "The server sent no data".into() })
+    }
+
+    async fn send(&self, path: &str, body: Body, timeout: Duration) -> TransportResult<RawMessage> {
+        match self.request_within(reqwest::Method::POST, path, &[], body, timeout).await {
+            // The answer to a repeat while the first copy is still going out.
+            Err(TransportError::Server { message, .. }) if message.contains("already queued") => Err(TransportError::Network(message)),
+            other => other?.ok_or_else(|| TransportError::Server { status: 200, message: "The server sent no data".into() }),
+        }
     }
 
     /// One `POST /message/query`, and how many messages match it beyond its limit.
@@ -1055,7 +1067,7 @@ impl Transport for BlueBubblesTransport {
             ("selectedMessageGuid", options.reply_to.map(Value::from)),
             ("partIndex", replying.then(|| Value::from(0))),
         ]);
-        let raw: RawMessage = self.inner.data(reqwest::Method::POST, "/message/text", &[], Body::Json(body)).await?;
+        let raw = self.inner.send("/message/text", Body::Json(body), SEND_TEXT_TIMEOUT).await?;
         Ok(self.inner.map_message(&raw, Some(chat_guid)).await)
     }
 
@@ -1073,7 +1085,7 @@ impl Transport for BlueBubblesTransport {
         if options.is_audio {
             form = form.text("isAudioMessage", "true");
         }
-        let raw: RawMessage = self.inner.data(reqwest::Method::POST, "/message/attachment", &[], Body::Form(form)).await?;
+        let raw = self.inner.send("/message/attachment", Body::Form(form), SEND_ATTACHMENT_TIMEOUT).await?;
         Ok(self.inner.map_message(&raw, Some(chat_guid)).await)
     }
 
@@ -1216,7 +1228,7 @@ impl Transport for BlueBubblesTransport {
 
     async fn set_group_icon(&self, chat_guid: &str, path: &Path) -> TransportResult<()> {
         let form = reqwest::multipart::Form::new().part("icon", file_part(path, file_name(path)).await?);
-        self.inner.call(reqwest::Method::POST, &format!("/chat/{}/icon", enc(chat_guid)), Body::Form(form)).await
+        self.inner.request_within::<IgnoredAny>(reqwest::Method::POST, &format!("/chat/{}/icon", enc(chat_guid)), &[], Body::Form(form), TRANSFER_TIMEOUT).await.map(|_| ())
     }
 
     /// The helper answers "unknown" for a Focus the person does not share, the same as none from here.
@@ -1260,6 +1272,7 @@ fn link(data: &Value) -> TransportResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{Response, serve};
 
     fn filters() -> SearchFilters {
         SearchFilters::default()
@@ -1357,6 +1370,18 @@ mod tests {
             BlueBubblesOptions { url: "http://mac.local:1234/ignored".into(), password: "p&w".into(), attachments_dir: "/cache/attachments".into() },
             reqwest::Client::new(),
         )
+    }
+
+    fn transport_at(url: &str, dir: &Path) -> BlueBubblesTransport {
+        BlueBubblesTransport::new(BlueBubblesOptions { url: url.into(), password: "p".into(), attachments_dir: dir.join("attachments") }, reqwest::Client::new())
+    }
+
+    #[tokio::test]
+    async fn a_repeat_of_a_send_still_under_way_is_tried_again_later() {
+        let server = serve(|_| Response::json(400, json!({ "status": 400, "message": "bad", "error": { "message": "Message is already queued to be sent! (Temp GUID: t)" } }))).await;
+        let dir = crate::dedupe::tests::TestDir::new("queued");
+        let error = transport_at(&server.url, &dir.join("cache")).send_text("chat", "hi", SendTextOptions::default()).await.unwrap_err();
+        assert!(error.is_retryable(), "{error}");
     }
 
     #[test]

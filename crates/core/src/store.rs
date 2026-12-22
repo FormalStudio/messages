@@ -41,7 +41,7 @@ use crate::model::{
 };
 use crate::transport::{
     AttachmentPathOptions, ConnectionStatus, EditOptions, FaceTimeStatus, ListChatsOptions, LoadMessagesOptions, ReactOptions, RowCursor,
-    SearchFilters, SendAttachmentOptions, SendTextOptions, Transport, TransportError, TransportEvent, TransportKind,
+    SendAttachmentOptions, SendTextOptions, Transport, TransportError, TransportEvent, TransportKind,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -464,9 +464,11 @@ fn merge_attachments(existing: &[Attachment], incoming: &[Attachment]) -> Vec<At
         .collect()
 }
 
-/// An optimistic row and a server row describe the same send when text and attachment names agree.
+/// An optimistic row and a server row describe the same send when text and
+/// attachment names agree, unless the server's is from before it: an old "ok" is not this one.
 fn same_send(mine: &Message, theirs: &Message) -> bool {
-    mine.text == theirs.text
+    theirs.date + CLOCK_SLACK_MS >= mine.date
+        && mine.text == theirs.text
         && mine.attachments.len() == theirs.attachments.len()
         && mine.attachments.iter().zip(&theirs.attachments).all(|(a, b)| a.name == b.name)
 }
@@ -799,7 +801,8 @@ impl MessagesStore {
         // out once the connection is up.
         for item in outbox {
             self.apply_message(item.optimistic.clone(), false, false);
-            self.inner.private.lock().outbox.push_back(item);
+            // The app may have closed with this one on its way out.
+            self.inner.private.lock().outbox.push_back(OutboxItem { attempts: 1, ..item });
         }
     }
 
@@ -2009,7 +2012,18 @@ impl MessagesStore {
                 self.inner.private.lock().outbox.pop_front();
                 continue;
             }
-            match self.run_send(&item).await {
+            // The attempt before may have gone out with only its answer lost, and
+            // sending it again would reach a person twice: the thread knows.
+            let looked = if item.attempts > 0 { self.load_newest(&item.chat_guid).await } else { Ok(()) };
+            if self.settled(&item) {
+                self.inner.private.lock().outbox.pop_front();
+                continue;
+            }
+            let outcome = match looked {
+                Err(error) if error.is_retryable() => Err(error),
+                _ => self.run_send(&item).await,
+            };
+            match outcome {
                 Ok(sent) => {
                     self.inner.private.lock().outbox.pop_front();
                     self.apply_message(Message { temp_guid: Some(item.temp_guid.clone()), ..sent }, false, false);
@@ -3157,7 +3171,7 @@ mod tests {
     use crate::conversations::conversation_focus;
     use crate::gifs::favorite_gifs;
     use crate::model::Reaction;
-    use crate::transport::{Page, StoredMessage, TransportResult};
+    use crate::transport::{Page, SearchFilters, StoredMessage, TransportResult};
     use async_trait::async_trait;
     use futures_util::StreamExt;
     use std::sync::atomic::AtomicU64;
@@ -3218,6 +3232,8 @@ mod tests {
     #[derive(Clone, Copy, PartialEq)]
     enum Failure {
         Network,
+        /// The message goes out and the answer does not come back.
+        LostReply,
         Server,
     }
 
@@ -3441,6 +3457,10 @@ mod tests {
             fake.reply_calls.push(options.reply_to);
             match fake.send_failures.pop_front() {
                 Some(Failure::Network) => return Err(TransportError::Network("fetch failed".into())),
+                Some(Failure::LostReply) => {
+                    fake.messages.push(message(chat_guid, text, now_ms(), true));
+                    return Err(TransportError::Network("connection reset".into()));
+                }
                 Some(Failure::Server) => return Err(TransportError::Server { status: 400, message: "the server said no".into() }),
                 None => {}
             }
@@ -3729,6 +3749,24 @@ mod tests {
             settle(&store).await;
             assert_eq!(transport.lock().send_calls.last().map(String::as_str), Some("refused"));
             assert!(store.state().messages["a"].iter().filter(|item| item.text == "refused").all(|item| item.error.is_none()));
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn does_not_send_again_what_went_out_without_an_answer() {
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            let store = started(&transport, options()).await;
+            // An earlier message with the same words is not the one being sent.
+            transport.lock().messages.push(message("a", "ok", now_ms() - 3_600_000, true));
+            transport.lock().send_failures = VecDeque::from([Failure::LostReply]);
+            store.send("a", "ok", None);
+            settle(&store).await;
+            tokio::time::advance(Duration::from_millis(2000)).await;
+            settle(&store).await;
+            assert_eq!(transport.lock().send_calls, ["ok"]);
+            assert_eq!(store.pending_sends(), 0);
+            assert_eq!(texts(&store, "a"), ["ok", "ok"]);
+            assert!(store.state().messages["a"].iter().all(|item| item.error.is_none() && item.guid.starts_with("msg-")));
             store.stop().await;
         }
 
