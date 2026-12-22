@@ -5841,6 +5841,8 @@ mod tests {
                 tokio::time::advance(Duration::from_millis(2)).await;
                 settle(&board.store).await;
                 board.transport.lock().send_delay_ms = 0;
+                // A queue that is still at its last write would go on by itself once there is a connection.
+                until("the queue to rest", || !board.store.inner.private.lock().flushing).await;
                 board.expect(["queued", "confirmed", "waiting", "unconfirmed", "refused", "never left"]);
                 board
             }
@@ -5876,7 +5878,7 @@ mod tests {
                     return if confirmed { "confirmed" } else { "gone" };
                 };
                 let row = self.store.state().find_message(column, &item.temp_guid).cloned();
-                assert!(row.is_none_or(|row| row.error == item.state.error()), "{column}");
+                assert_eq!(row.expect(column).error, item.state.error(), "{column}");
                 match item.state {
                     SendState::Queued => "queued",
                     SendState::Attempted { .. } if self.store.inner.private.lock().in_flight.as_ref() == Some(&item.temp_guid) => "in flight",
@@ -6046,30 +6048,34 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn a_disk_that_refuses_what_became_of_a_send_gets_it_later() {
             let board = Board::idle().await;
-            let writing = board.store.inner.options.cache.as_ref().unwrap().hold().await;
-            let kept = std::fs::read(board.file()).unwrap();
-            std::fs::remove_dir_all(board.dir.join("cache")).unwrap();
-            std::fs::write(board.dir.join("cache"), b"in the way").unwrap();
-            drop(writing);
+            let on_disk = || {
+                let state: CachedState = serde_json::from_slice(&std::fs::read(board.file()).unwrap()).unwrap();
+                state.outbox.into_iter().map(|item| item.temp_guid).collect::<Vec<_>>()
+            };
+            let cache = board.store.inner.options.cache.as_ref().unwrap();
+            let writing = cache.hold().await;
             let temp_guid = Some(board.temps["waiting"].clone());
             board.emit(TransportEvent::Message(Message { temp_guid, ..message("waiting", "echo", now_ms(), true) })).await;
             for column in ["unconfirmed", "refused", "never left"] {
                 board.store.discard(column, &board.temps[column]);
             }
             board.expect(["queued", "confirmed", "confirmed", "gone", "gone", "gone"]);
-            assert!(board.store.inner.save().await.is_err());
+            // The write every change asks for is waiting for the disk by now as well, and fails with the rest.
+            board.pass(Duration::from_secs(3)).await;
+            let kept = std::fs::read(board.file()).unwrap();
+            std::fs::remove_dir_all(board.dir.join("cache")).unwrap();
+            std::fs::write(board.dir.join("cache"), b"in the way").unwrap();
+            drop(writing);
+            let writing = cache.hold().await;
             settle(&board.store).await;
-            let writing = board.store.inner.options.cache.as_ref().unwrap().hold().await;
             std::fs::remove_file(board.dir.join("cache")).unwrap();
             std::fs::create_dir(board.dir.join("cache")).unwrap();
             std::fs::write(board.file(), kept).unwrap();
             drop(writing);
+            settle(&board.store).await;
+            assert_eq!(on_disk().len(), 5);
             board.pass(Duration::from_secs(3)).await;
-            until("the disk", || {
-                let state: CachedState = serde_json::from_slice(&std::fs::read(board.file()).unwrap()).unwrap();
-                state.outbox.iter().map(|item| item.temp_guid.as_str()).eq([board.temps["queued"].as_str()])
-            })
-            .await;
+            until("the disk", || on_disk() == [board.temps["queued"].clone()]).await;
         }
 
         #[tokio::test(start_paused = true)]
@@ -6080,6 +6086,15 @@ mod tests {
             std::fs::write(board.file(), left).unwrap();
             let board = board.next().await;
             board.expect(["queued", "waiting", "waiting", "unconfirmed", "refused", "never left"]);
+
+            // The attempt is on disk by the time the request arrives.
+            board.emit(connection(ConnectionStatus::Online)).await;
+            until("the send", || board.item("queued").is_none()).await;
+            board.transport.lock().send_delay_ms = HOUR_MS;
+            board.store.send("queued", "next", None);
+            until("the request", || board.sent().last().is_some_and(|text| text == "next")).await;
+            let state: CachedState = serde_json::from_slice(&std::fs::read(board.file()).unwrap()).unwrap();
+            assert!(matches!(state.outbox.last().unwrap().state, SendState::Attempted { .. }));
         }
 
         #[tokio::test(start_paused = true)]
@@ -6125,6 +6140,7 @@ mod tests {
             let board = Board::new(HOUR_MS).await;
             board.store.set_agent(Some(AgentConfig { url: "http://127.0.0.1:1".into(), token: "next".into() }));
             settle(&board.store).await;
+            assert_eq!(board.store.inner.agent.read().as_ref().map(|agent| agent.config().token.clone()).as_deref(), Some("next"));
             board.expect(COLUMNS);
         }
 
