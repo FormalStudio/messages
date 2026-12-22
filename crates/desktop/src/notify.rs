@@ -164,7 +164,10 @@ mod tests {
     use messages_core::demo::DemoTransport;
     use messages_core::store::{StoreEvent, StoreOptions};
     use messages_core::{Chat, MessagesStore};
+    use nd::backend::{Backend, Constraint, NodeKind, Props, PropsPatch, SurfaceOp};
+    use nd::events::EventQueue;
     use nd::test::TestApp;
+    use nd_ui::{NodeId, Rect, WindowId};
 
     #[test]
     fn a_conversation_is_unread_when_any_of_its_chats_is() {
@@ -177,6 +180,37 @@ mod tests {
         assert_eq!(guids, ["phone"]);
     }
 
+    /// Ends the process on the spot, as AppKit does. `TestBackend` lets a quit pass.
+    struct QuittingHost;
+
+    impl Backend for QuittingHost {
+        fn quit(&mut self) {
+            std::process::exit(0);
+        }
+
+        fn set_event_queue(&mut self, _events: EventQueue) {}
+        fn begin(&mut self, _window: WindowId) {}
+        fn create(&mut self, _node: NodeId, _kind: NodeKind, _props: &Props) {}
+        fn insert(&mut self, _parent: NodeId, _node: NodeId, _before: Option<NodeId>) {}
+        fn move_node(&mut self, _node: NodeId, _parent: NodeId, _before: Option<NodeId>) {}
+        fn remove(&mut self, _node: NodeId) {}
+        fn update(&mut self, _node: NodeId, _patch: &PropsPatch) {}
+        fn set_frame(&mut self, _node: NodeId, _frame: Rect) {}
+        fn surface(&mut self, _node: NodeId, _op: &SurfaceOp) {}
+        fn focus(&mut self, _node: Option<NodeId>) {}
+        fn release(&mut self, _node: NodeId) {}
+        fn commit(&mut self, _window: WindowId) {}
+        fn measure(&mut self, _node: NodeId, _constraint: Constraint) -> nd_ui::Size {
+            nd_ui::Size::default()
+        }
+        fn boundary_size(&self, _node: NodeId) -> Option<nd_ui::Size> {
+            None
+        }
+        fn retains_frames(&self) -> bool {
+            true
+        }
+    }
+
     /// Runs itself again as the app that quits, with a store that writes nothing before it stops.
     #[test]
     fn quitting_from_the_tray_keeps_what_was_just_written() {
@@ -185,13 +219,12 @@ mod tests {
             let cache = Some(Arc::new(messages_core::cache::StateCache::new(&dir)));
             let options = StoreOptions { cache, ..StoreOptions::default() };
             let store = MessagesStore::new(Arc::new(DemoTransport::new()), options, crate::rt::handle());
-            let mut cx = TestApp::new();
+            let mut cx = App::with_backend(Box::new(QuittingHost));
             Bridge::install(&mut cx);
             bridge::set_store(&mut cx, store.clone());
             store.send("chat", "one more thing", None);
             event(&SystemEvent::Tray { tray: nd::system::TrayId(String::new()), item: Some("quit".into()) }, &mut cx);
-            // Where every quit ends, the window's and the menu's too.
-            std::process::exit(0);
+            panic!("the app is still there after Quit");
         }
         let dir = std::env::temp_dir().join(format!("messages-quit-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
