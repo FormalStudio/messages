@@ -47,6 +47,7 @@ for core items and `apps/desktop/src/ui/` for UI items at that commit
 
 ### Reconcile
 - [x] Runs every 30 s (`reconcile_every_ms`, 0 disables) and after every reconnect (store.ts:402-403, 586)
+- [x] Rust only: every 5 s between passes, the rows after the cursor alone (`catch_up`), for the late rows BlueBubbles sends no event for
 - [x] One pass at a time; skipped while not online (store.ts:633)
 - [x] Order: address book, chat list, the open thread's newest page, the sweep, then the receipts and edits since the last pass (store.ts:637-658)
 - [x] Sweep: 10 rows of the message table per request from `AppState::cursor`, a row number and not a date, because iCloud stores messages long after their own date; over `REPAGE_ROWS` behind, or a table built anew, pages the threads again instead

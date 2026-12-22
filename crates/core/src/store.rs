@@ -336,6 +336,9 @@ const PENDING_WAIT_MAX: Duration = Duration::from_secs(6 * 3600);
 const KEEP_MESSAGES: usize = 100;
 /// The server is slow per message once attributedBody is requested, and one big request can hang it for minutes.
 const SWEEP_PAGE: u32 = 10;
+/// BlueBubbles announces no row that reached chat.db more than 30 s after its date,
+/// and messages come in that late whenever the Mac's push connection was down.
+const CATCH_UP_EVERY_MS: u64 = 5_000;
 /// Further behind than this, paging the threads again is cheaper than walking the rows.
 const REPAGE_ROWS: u64 = 500;
 /// Receipts and edits are looked up by the Mac's clock, which this one can run ahead of.
@@ -1133,27 +1136,7 @@ impl MessagesStore {
         if self.inner.state.read().capabilities.scheduled_messages {
             self.refresh_scheduled().await;
         }
-        let every = self.inner.options.reconcile_every_ms.unwrap_or(30_000);
-        if every > 0 {
-            let store = self.clone();
-            let reconcile = self.spawn_task(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_millis(every)).await;
-                    store.reconcile().await;
-                }
-            });
-            let store = self.clone();
-            let focus = self.spawn_task(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_millis(FOCUS_POLL_MS)).await;
-                    let selected = store.inner.state.read().selected_chat.clone();
-                    store.refresh_focus(selected.as_deref(), None).await;
-                }
-            });
-            let mut private = self.inner.private.lock();
-            private.reconcile_timer = Some(reconcile);
-            private.focus_timer = Some(focus);
-        }
+        self.start_timers();
         let store = self.clone();
         self.spawn(async move { store.sync_prefs().await });
         let store = self.clone();
@@ -1656,6 +1639,38 @@ impl MessagesStore {
         });
     }
 
+    fn start_timers(&self) {
+        let every = self.inner.options.reconcile_every_ms.unwrap_or(30_000);
+        if every > 0 {
+            let store = self.clone();
+            let reconcile = self.spawn_task(async move {
+                let mut since_pass = 0;
+                loop {
+                    let wait = CATCH_UP_EVERY_MS.min(every - since_pass);
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                    since_pass += wait;
+                    if since_pass < every {
+                        store.catch_up().await;
+                    } else {
+                        since_pass = 0;
+                        store.reconcile().await;
+                    }
+                }
+            });
+            let store = self.clone();
+            let focus = self.spawn_task(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(FOCUS_POLL_MS)).await;
+                    let selected = store.inner.state.read().selected_chat.clone();
+                    store.refresh_focus(selected.as_deref(), None).await;
+                }
+            });
+            let mut private = self.inner.private.lock();
+            private.reconcile_timer = Some(reconcile);
+            private.focus_timer = Some(focus);
+        }
+    }
+
     /// Port of `reconcile`: chat list, open thread, then the rows stored since `cursor` in pages of ten.
     pub async fn reconcile(&self) {
         if self.claim_reconcile() {
@@ -1676,6 +1691,35 @@ impl MessagesStore {
         private.reconciling = true;
         private.reconcile_passes += 1;
         true
+    }
+
+    /// The rows the socket said nothing about, without the rest of a pass.
+    async fn catch_up(&self) {
+        {
+            let state = self.inner.state.read();
+            let mut private = self.inner.private.lock();
+            if state.status != ConnectionStatus::Online || private.reconciling || !private.caught_up {
+                return;
+            }
+            private.reconciling = true;
+        }
+        if let Err(error) = self.new_rows().await {
+            tracing::debug!("catch up: {error}");
+        }
+        let reconnected = {
+            let mut private = self.inner.private.lock();
+            private.reconciling = false;
+            !private.caught_up
+        };
+        // The pass a reconnect asks for found the slot taken.
+        if reconnected {
+            self.reconcile().await;
+        }
+    }
+
+    async fn new_rows(&self) -> Result<bool, TransportError> {
+        let behind = self.rows_behind().await?;
+        self.sweep_rows(behind).await
     }
 
     async fn reconcile_claimed(&self) {
@@ -6237,6 +6281,55 @@ mod tests {
             }
         }
 
+        /// A row that is in the table and that no socket event names.
+        #[tokio::test(start_paused = true)]
+        async fn a_late_row_is_read_from_the_server_before_the_next_pass() {
+            let (still, held) = std::sync::mpsc::channel::<()>();
+            tokio::task::spawn_blocking(move || held.recv());
+            let rows: Arc<Mutex<Vec<Value>>> = Arc::default();
+            let table = rows.clone();
+            let server = serve(move |request| {
+                if request.path() != "/api/v1/message/query" {
+                    return Response::json(404, json!({ "status": 404, "message": "Not Found" }));
+                }
+                let query = request.json();
+                let args = &query["where"][0]["args"];
+                let row = |row: &Value| row["originalROWID"].as_i64().unwrap();
+                let wanted = |found: &Value| match (args["row"].as_i64(), args["after"].as_i64()) {
+                    (Some(at), _) if query["where"][0]["statement"].as_str().unwrap().contains('=') => row(found) == at,
+                    (Some(at), _) => row(found) > at,
+                    (_, Some(after)) => row(found) > after && row(found) <= args["through"].as_i64().unwrap(),
+                    _ => false,
+                };
+                let found: Vec<Value> = table.lock().iter().filter(|row| wanted(row)).cloned().collect();
+                Response::json(200, json!({ "status": 200, "metadata": { "total": found.len() }, "data": found }))
+            })
+            .await;
+            let transport = BlueBubblesTransport::new(
+                BlueBubblesOptions { url: server.url.clone(), password: "p".into(), attachments_dir: std::env::temp_dir() },
+                reqwest::Client::new(),
+            );
+            let store = MessagesStore::new(Arc::new(transport), StoreOptions { warm_chats: Some(0), ..StoreOptions::default() }, tokio::runtime::Handle::current());
+            store.handle(TransportEvent::Connection { status: ConnectionStatus::Online, error: None });
+            store.handle(TransportEvent::Chat(chat("a", 1000)));
+            {
+                let mut state = store.inner.state.write();
+                state.cursor = Some(RowCursor { row: 0, guid: None });
+                state.reach.insert("a".into(), Reach::Whole);
+            }
+            store.inner.private.lock().caught_up = true;
+            store.start_timers();
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            let late = json!({ "originalROWID": 1, "guid": "late", "text": "late", "dateCreated": now_ms() - 240_000, "isFromMe": false, "chats": [{ "guid": "a" }] });
+            rows.lock().push(late);
+            tokio::time::advance(Duration::from_secs(6)).await;
+            until("the late row", || texts(&store, "a") == ["late"]).await;
+            store.stop().await;
+            drop(still);
+        }
+
         /// Everything that has ever made the app ask again.
         async fn stir(store: &MessagesStore) {
             let connection = |status| TransportEvent::Connection { status, error: None };
@@ -7401,6 +7494,24 @@ mod tests {
             assert!(announced(&mut events).is_empty());
             store.stop().await;
             std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_row_the_socket_never_named_is_announced_within_seconds() {
+            let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
+            let store = started(&transport, StoreOptions { warm_chats: Some(0), reconcile_every_ms: None, ..options() }).await;
+            let mut events = store.events();
+            let passes = transport.lock().change_calls;
+            transport.lock().messages.push(message("b", "a minute late", now_ms() - 60_000, false));
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            settle(&store).await;
+            assert_eq!(announced(&mut events), ["a minute late"]);
+            assert_eq!(transport.lock().change_calls, passes);
+            tokio::time::sleep(Duration::from_secs(26)).await;
+            settle(&store).await;
+            assert_eq!(transport.lock().change_calls, passes + 1);
+            assert!(announced(&mut events).is_empty());
+            store.stop().await;
         }
 
         #[tokio::test(start_paused = true)]
