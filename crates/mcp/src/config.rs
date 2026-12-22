@@ -41,7 +41,11 @@ fn combine(stored: Option<ServerConfig>, url: Option<String>, password: Option<S
 }
 
 pub async fn server() -> Result<ServerConfig, String> {
-    let url = env("MESSAGES_SERVER_URL").or_else(|| settings_url(&settings_dir()));
+    // Off the async threads: a home directory on a disk that hangs would stop the timeouts too.
+    let url = match env("MESSAGES_SERVER_URL") {
+        Some(url) => Some(url),
+        None => tokio::task::spawn_blocking(|| settings_url(&settings_dir())).await.map_err(|error| error.to_string())?,
+    };
     combine(load_config().await.server, url, env("MESSAGES_SERVER_PASSWORD"))
 }
 

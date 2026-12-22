@@ -86,6 +86,8 @@ pattern!(JOINED, r"(?i)(?:[:=]|\b(?:is|es|luidt|zijn|are|son))\W*$");
 pattern!(IS, r"(?i)^\W*(?:is|es|=|as|como|als)\b");
 pattern!(SENTENCE_END, r"[.!?]\s");
 
+/// Longer than any text message a service sends. More is someone's story, and slow to read.
+const LONGEST: usize = 2000;
 /// How far from the word a number can be. Four digits are many other things as well.
 const NEAR: usize = 80;
 const NEAR_SHORT: usize = 25;
@@ -213,7 +215,7 @@ fn bond(text: &str, one: &Candidate, words: &[Range<usize>]) -> Option<(Bond, us
 
 /// The code `text` was sent for, if it was sent for one.
 pub fn find(text: &str) -> Option<Code> {
-    if TAPBACK_TEXT.is_match(text) {
+    if text.len() > LONGEST || TAPBACK_TEXT.is_match(text) {
         return None;
     }
     if let Some(line) = AUTOFILL.captures_iter(text).last() {

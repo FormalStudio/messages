@@ -16,6 +16,8 @@ const CLOCKS: Millis = 30_000;
 /// than this is one the Mac only now got from iCloud.
 const UNDER_WAY: Millis = 5 * 60_000;
 
+pub const NO_ANSWER: &str = "The Messages server did not answer within the timeout.";
+
 #[derive(Debug)]
 pub struct Found {
     pub code: Code,
@@ -23,8 +25,16 @@ pub struct Found {
 }
 
 /// The codes in `messages`, in the same order. Mine are none: those are codes I passed on.
-pub fn codes_in(messages: Vec<Message>) -> Vec<Found> {
-    messages.into_iter().filter(|message| !message.from_me).filter_map(|message| Some(Found { code: codes::find(&message.text)?, message })).collect()
+/// Gives way after each message, so a deadline around it holds however many there are.
+pub async fn codes_in(messages: Vec<Message>) -> Vec<Found> {
+    let mut found = Vec::new();
+    for message in messages.into_iter().filter(|message| !message.from_me) {
+        if let Some(code) = codes::find(&message.text) {
+            found.push(Found { code, message });
+        }
+        tokio::task::yield_now().await;
+    }
+    found
 }
 
 /// How a wait ended.
@@ -86,19 +96,20 @@ async fn named(reader: &Reader, found: Vec<Found>, deadline: Instant) -> Vec<Fou
 }
 
 /// The first code that arrived since `since`, or since now, as soon as there is one. None when
-/// `timeout` passes without any. Every request ends at the timeout too.
-pub async fn wait_for_code(reader: &Reader, from: Option<&str>, since: Option<Millis>, timeout: Duration) -> Result<Waited, String> {
-    let deadline = Instant::now() + timeout;
+/// `deadline` passes without any. All it does ends there: the requests, and reading the answers.
+pub async fn wait_for_code(reader: &Reader, from: Option<&str>, since: Option<Millis>, deadline: Instant) -> Result<Waited, String> {
     let mut arrivals = Arrivals { since, start: since.unwrap_or_else(|| chrono::Utc::now().timestamp_millis()), there: None };
     // A server that does not answer at all is worth knowing at once. Later it is waited out.
     let first = timeout_at(deadline, reader.since(arrivals.oldest(-MAX_SKEW))).await;
-    let mut answer = Ok(first.map_err(|_| "The Messages server did not answer within the timeout.")??);
+    let mut answer = Ok(first.map_err(|_| NO_ANSWER)??);
     let mut skew = 0;
     loop {
         let missed = match answer {
             Ok(look) => {
                 skew = look.skew;
-                let mut found = codes_in(arrivals.take(look));
+                let Ok(mut found) = timeout_at(deadline, codes_in(arrivals.take(look))).await else {
+                    return Err("The timeout passed before all the messages were read. Call again with a longer one.".into());
+                };
                 if !found.is_empty() {
                     found = named(reader, found, deadline).await;
                     found.retain(|found| from.is_none_or(|from| is_from(found, from)));
@@ -135,6 +146,12 @@ mod tests {
 
     fn taken(arrivals: &mut Arrivals, skew: Millis, messages: Vec<Message>) -> Vec<String> {
         arrivals.take(Look { messages, skew }).into_iter().map(|message| message.guid).collect()
+    }
+
+    #[tokio::test]
+    async fn a_deadline_holds_while_codes_are_looked_for() {
+        let messages = (0..20_000).map(|n| Message { guid: n.to_string(), text: "the code of 1234 and 5678 again ".repeat(40), ..Message::default() }).collect();
+        assert!(tokio::time::timeout(Duration::from_millis(50), codes_in(messages)).await.is_err());
     }
 
     #[test]

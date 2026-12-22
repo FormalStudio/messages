@@ -14,9 +14,10 @@ use rmcp::{RoleServer, ServerHandler, schemars, tool, tool_handler, tool_router}
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
+use tokio::time::{Instant, timeout_at};
 
 use crate::reader::{Chats, Look, MAX_SKEW, Reader};
-use crate::wait::{Found, codes_in, wait_for_code};
+use crate::wait::{Found, NO_ANSWER, codes_in, wait_for_code};
 
 const DEFAULT_MINUTES: u32 = 10;
 const MAX_MINUTES: u32 = 24 * 60;
@@ -346,17 +347,20 @@ impl MessagesMcp {
         let after = chrono::Utc::now().timestamp_millis() - i64::from(minutes) * 60_000;
         let Look { mut messages, skew } = reader.since(after - MAX_SKEW).await?;
         messages.retain(|message| message.date >= after + skew.min(0));
-        let found = codes_in(messages);
+        let found = codes_in(messages).await;
         let messages = reader.named(found.iter().map(|found| found.message.clone()).collect()).await;
         let codes: Vec<CodeEntry> = found.into_iter().zip(messages).map(|(found, message)| Found { message, ..found }.into()).collect();
         Ok(answer(Codes { codes }))
     }
 
     async fn await_code(&self, params: WaitForCode) -> Result<CallToolResult, Failure> {
+        let called = Instant::now();
         let timeout = within("timeout_seconds", params.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT), 1, MAX_TIMEOUT)?;
         let since = params.since.map(|since| since.millis(chrono::Utc::now().timestamp_millis())).transpose()?;
         let sender = params.sender.as_deref().filter(|sender| !sender.trim().is_empty());
-        let waited = wait_for_code(self.reader().await?, sender, since, Duration::from_secs(timeout)).await?;
+        let deadline = called + Duration::from_secs(timeout);
+        let reader = timeout_at(deadline, self.reader()).await.map_err(|_| NO_ANSWER)??;
+        let waited = wait_for_code(reader, sender, since, deadline).await?;
         let since = Local.timestamp_millis_opt(waited.since).single().map(|time| time.to_rfc3339_opts(SecondsFormat::Millis, true)).unwrap_or_default();
         Ok(answer(WaitedCode { codes: waited.first.into_iter().map(CodeEntry::from).collect(), more: waited.more, since }))
     }

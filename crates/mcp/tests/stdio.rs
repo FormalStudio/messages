@@ -341,6 +341,29 @@ async fn a_slow_address_book_does_not_hold_up_the_code_past_the_timeout() {
     assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
 }
 
+/// A configuration that never finishes loading, like one on a disk that hangs.
+#[tokio::test]
+async fn a_slow_start_counts_towards_the_timeout() {
+    let (_server, _, mut agent) = fixture(Vec::new()).await;
+    let config = agent.home.join("config/messages");
+    std::fs::create_dir_all(&config).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(config.join("config.json")).status().unwrap().success());
+    let started = Instant::now();
+    agent.refused("wait_for_code", json!({ "timeout_seconds": 1 })).await;
+    assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
+}
+
+/// Enough text to be seconds of work.
+#[tokio::test]
+async fn reading_many_messages_ends_at_the_timeout() {
+    let text = "the code of 1234 and 5678 again ".repeat(60);
+    let rows = (0..3000).map(|n| message(&format!("{n}"), GROUP, "+34600000002", &text, 100)).collect();
+    let (_server, _, mut agent) = fixture(rows).await;
+    let started = Instant::now();
+    agent.call("wait_for_code", json!({ "since": now() - 5000, "timeout_seconds": 4 })).await;
+    assert!(started.elapsed() < Duration::from_millis(4600), "{:?}", started.elapsed());
+}
+
 #[tokio::test]
 async fn since_covers_the_time_between_the_request_and_the_call() {
     let (_server, _, mut agent) = fixture(vec![message("1", APPLE, "Apple", &code("111111"), 9000), message("2", APPLE, "Apple", &code("222222"), 2000)]).await;
