@@ -116,15 +116,16 @@ impl StateCache {
         &self.shared.file
     }
 
-    /// None when there is none. A null attachment mime reads back as UNKNOWN_MIME. One that
-    /// is damaged or from another version makes way for the next write and keeps only what
-    /// waits to be sent; the error is for when even that cannot be told.
+    /// None when there is none. A null attachment mime reads back as UNKNOWN_MIME. Of one
+    /// that is damaged or from another version only what waits to be sent is left; the error
+    /// is for when even that cannot be told. The file stays until the next write is on disk
+    /// in its place, or a launch cut short here would leave the one after it nothing.
     pub async fn load(&self) -> std::io::Result<Option<CachedState>> {
         let bytes = match self.read().await {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
-                self.set_aside(&error).await;
+                self.keep_copy(&error).await;
                 return Err(error);
             }
         };
@@ -138,7 +139,7 @@ impl StateCache {
         match tokio::task::spawn_blocking(parse).await.map_err(std::io::Error::other)? {
             Ok(state) => Ok(Some(state)),
             Err((error, kept)) => {
-                self.set_aside(&error).await;
+                self.keep_copy(&error).await;
                 Ok(Some(kept?.into()))
             }
         }
@@ -155,10 +156,20 @@ impl StateCache {
         }
     }
 
-    async fn set_aside(&self, error: &(dyn std::fmt::Display + Sync)) {
-        let file = &self.shared.file;
-        tracing::warn!("cache: setting {} aside: {error}", file.display());
-        if let Err(error) = tokio::fs::rename(file, file.with_extension("json.unreadable")).await {
+    async fn keep_copy(&self, error: &(dyn std::fmt::Display + Sync)) {
+        let file = self.shared.file.clone();
+        tracing::warn!("cache: {} cannot be used, a copy stays beside it: {error}", file.display());
+        let copy = file.with_extension("json.unreadable");
+        let link = move || {
+            std::fs::remove_file(&copy).ok();
+            #[cfg(test)]
+            crashes::note(&file);
+            let linked = std::fs::hard_link(&file, &copy);
+            #[cfg(test)]
+            crashes::note(&file);
+            linked
+        };
+        if let Err(error) = tokio::task::spawn_blocking(link).await.map_err(std::io::Error::other).flatten() {
             tracing::warn!("cache: {error}");
         }
     }
@@ -301,7 +312,7 @@ pub(crate) fn snapshot_for_cache(state: &AppState, outbox: Vec<crate::store::Out
     }
 }
 
-/// What a crash at each step of a write leaves in a cache directory.
+/// What a crash at each step of a write or a recovery leaves in a cache directory.
 #[cfg(test)]
 pub(crate) mod crashes {
     use super::*;
@@ -374,26 +385,34 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_file_it_cannot_use_makes_way_and_says_so_when_something_may_be_lost() {
+    async fn a_file_it_cannot_use_stays_until_the_next_write_and_says_so_when_something_may_be_lost() {
         let dir = temp_dir("corrupt");
         let cache = StateCache::new(&dir);
-        let aside = dir.join("state.json.unreadable");
+        let copy = dir.join("state.json.unreadable");
         assert_eq!(cache.load().await.unwrap(), None);
 
         std::fs::write(cache.file(), b"{ not json").unwrap();
-        assert!(cache.load().await.is_err());
-        assert_eq!((std::fs::read(&aside).unwrap(), cache.file().exists()), (b"{ not json".to_vec(), false));
+        assert!(cache.load().await.is_err() && cache.load().await.is_err());
+        assert_eq!(std::fs::read(cache.file()).unwrap(), b"{ not json");
+        cache.save(Box::new(CachedState::default)).await.unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), b"{ not json");
 
         std::fs::write(cache.file(), br#"{"version":3,"chats":[]}"#).unwrap();
         let foreign = cache.load().await.unwrap().unwrap();
         assert_eq!((foreign.version, foreign.chats.len(), foreign.outbox.len()), (VERSION, 0, 0));
-        assert!(foreign.synced_at > 0 && !cache.file().exists());
+        assert!(foreign.synced_at > 0);
+        assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(cache.file()).unwrap());
 
-        // A disk that fails: reading a directory does.
-        std::fs::create_dir(cache.file()).unwrap();
-        std::fs::remove_file(&aside).unwrap();
-        assert!(cache.load().await.is_err());
-        assert!(aside.is_dir() && !cache.file().exists());
+        // A disk that fails: a link to itself cannot be read.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(cache.file()).unwrap();
+            std::os::unix::fs::symlink(cache.file(), cache.file()).unwrap();
+            assert!(cache.load().await.is_err());
+            assert!(cache.file().is_symlink());
+            cache.save(Box::new(|| CachedState { version: VERSION, ..CachedState::default() })).await.unwrap();
+            assert!(cache.load().await.unwrap().is_some());
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 

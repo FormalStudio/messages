@@ -6686,6 +6686,38 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
+        async fn a_recovery_cut_short_at_any_step_leaves_the_next_launch_every_send() {
+            let fixture = Fixture::new([Fate::AnswerLost]).await;
+            let store = fixture.store().await;
+            store.send("a", "left", None);
+            turn(&store).await;
+            store.handle(TransportEvent::Connection { status: ConnectionStatus::Offline, error: None });
+            store.send("a", "waiting", None);
+            store.stop().await;
+            let cache = fixture.dir.join("cache");
+            let mut state: Value = serde_json::from_slice(&std::fs::read(cache.join("state.json")).unwrap()).unwrap();
+            state["chats"] = json!(9);
+            std::fs::write(cache.join("state.json"), state.to_string()).unwrap();
+
+            let recover = async || {
+                let store = fixture.offline_store();
+                store.restore().await;
+                let outbox: Vec<(String, bool)> = store.inner.private.lock().outbox.iter().map(|item| (item.optimistic.text.clone(), item.state == SendState::Queued)).collect();
+                assert_eq!(outbox, [("left".to_owned(), false), ("waiting".to_owned(), true)]);
+                store.stop().await;
+            };
+            crate::cache::crashes::watch(&cache);
+            recover().await;
+            let crashes = crate::cache::crashes::taken(&cache);
+            assert!(crashes.len() >= 5);
+            for left in crashes {
+                left.put_back(&cache);
+                recover().await;
+                assert_eq!(fixture.on_disk(), ["left", "waiting"]);
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
         async fn a_file_nobody_can_read_is_not_passed_over_in_silence() {
             let fixture = Fixture::new([]).await;
             let store = fixture.store().await;
