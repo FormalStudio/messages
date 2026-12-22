@@ -124,6 +124,9 @@ struct NewCodes {
     codes: Vec<CodeEntry>,
     /// How many codes there are besides the first.
     more: usize,
+    /// How many messages with a code were left out, because no time on them says whether they
+    /// are from after `since`.
+    skipped: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<String>,
     /// To wait for the next code, pass this as `since`. It is past every code in this answer.
@@ -357,9 +360,17 @@ impl MessagesMcp {
         let reader = timeout_at(deadline, self.reader()).await.map_err(|_| NO_ANSWER)??;
         let waited = wait_for_code(reader, sender, since, deadline).await?;
         let more = waited.found.len().saturating_sub(1);
+        let mut note = Vec::new();
+        if more > 0 {
+            note.push("The first code is the newest, and the one a login triggered just now wants. An earlier one is superseded.".to_owned());
+        }
+        if waited.unclear > 0 {
+            note.push(format!("Messages with a code that were skipped, because no time on them says whether they are new: {}.", waited.unclear));
+        }
         Ok(answer(NewCodes {
             more,
-            note: (more > 0).then(|| "The first code is the newest, and the one a login triggered just now wants. An earlier one is superseded.".into()),
+            skipped: waited.unclear,
+            note: (!note.is_empty()).then(|| note.join(" ")),
             since: written(waited.since, SecondsFormat::Millis),
             codes: waited.found.into_iter().map(CodeEntry::from).collect(),
         }))

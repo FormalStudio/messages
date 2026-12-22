@@ -1,17 +1,18 @@
 //! Waiting for a code that arrives after a moment, and only for one that does.
 
-use std::collections::HashSet;
 use std::time::Duration;
 
 use messages_core::{Message, Millis};
 use tokio::time::{Instant, timeout_at};
 
 use crate::codes::{self, Code};
-use crate::reader::{Look, MAX_SKEW, Reader};
+use crate::reader::{MAX_SKEW, Reader, SKEW_PRECISION};
 
 const POLL: Duration = Duration::from_secs(1);
-/// A message can be dated a little before it was asked for, when the clock of the sender is off.
+/// An SMS is dated by the network it came through, whose clock can be a little off.
 const CLOCKS: Millis = 30_000;
+/// A message from further in the future than this has no date to go by.
+const AHEAD: Millis = 60_000;
 
 pub const NO_ANSWER: &str = "The Messages server did not answer within the timeout.";
 
@@ -40,6 +41,8 @@ pub struct Waited {
     pub found: Vec<Found>,
     /// The `since` that has all of these behind it.
     pub since: Millis,
+    /// How many messages with a code have no time that says whether they are new.
+    pub unclear: usize,
 }
 
 /// When the Mac got it, which it does not note for every message.
@@ -54,28 +57,29 @@ fn is_from(found: &Found, wanted: &str) -> bool {
     said.into_iter().flatten().any(|said| said.to_lowercase().contains(&wanted))
 }
 
-/// Which messages are new.
-struct Arrivals {
-    /// By the server's clock.
-    since: Millis,
-    /// What was there at the first look, None before it.
-    there: Option<HashSet<String>>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Age {
+    New,
+    Old,
+    Unclear,
 }
 
-impl Arrivals {
-    /// Nothing dated before this counts, whenever it arrived: iCloud can bring the Mac an old
-    /// message at any time. The Mac's clock dates some messages and the sender's others, so
-    /// this goes by whichever is behind.
-    fn oldest(&self, skew: Millis) -> Millis {
-        self.since - skew.max(0) - CLOCKS
-    }
-
-    /// What the first look did not have arrived after it, whatever the clocks say. What it had
-    /// counts only from `since` on. The Mac notes when it got an SMS; the rest has one date.
-    fn take(&mut self, Look { messages, skew }: Look) -> Vec<Message> {
-        let oldest = self.oldest(skew);
-        let there = self.there.get_or_insert_with(|| messages.iter().map(|message| message.guid.clone()).collect());
-        messages.into_iter().filter(|message| message.date >= oldest && (!there.contains(&message.guid) || arrived(message) >= self.since)).collect()
+/// Whether `message` is from after `since`, going by the times on it and never by when it was
+/// first seen: the Mac can get an old message from iCloud at any moment.
+///
+/// `since` and `date_delivered` are by the Mac's clock. The date is the sender's or the
+/// network's, so it is compared with `since` as both clocks have it. `now` is the later of them.
+fn age(message: &Message, since: Millis, skew: Millis, now: Millis) -> Age {
+    let usable = |at: Millis| at > 0 && at <= now + AHEAD;
+    let roughly = if skew == 0 { 0 } else { SKEW_PRECISION };
+    let (least, most) = (since - skew.max(0) - roughly, since - skew.min(0) + roughly);
+    match message.date_delivered.filter(|at| usable(*at)) {
+        Some(delivered) if delivered >= since && message.date >= least - CLOCKS => Age::New,
+        Some(_) => Age::Old,
+        None if !usable(message.date) => Age::Unclear,
+        None if message.date >= most => Age::New,
+        None if message.date >= least => Age::Unclear,
+        None => Age::Old,
     }
 }
 
@@ -92,26 +96,35 @@ async fn named(reader: &Reader, found: Vec<Found>, deadline: Instant) -> Vec<Fou
 /// when `deadline` passes without any. All it does ends there: the requests, and reading the
 /// answers.
 pub async fn wait_for_code(reader: &Reader, from: Option<&str>, since: Millis, deadline: Instant) -> Result<Waited, String> {
-    let mut arrivals = Arrivals { since, there: None };
+    // What `age` can call new is never dated before this.
+    let oldest = |skew: Millis| since - skew.max(0) - CLOCKS;
     // A server that does not answer at all is worth knowing at once. Later it is waited out.
-    let first = timeout_at(deadline, reader.since(arrivals.oldest(MAX_SKEW))).await;
+    let first = timeout_at(deadline, reader.since(oldest(MAX_SKEW))).await;
     let mut answer = Ok(first.map_err(|_| NO_ANSWER)??);
     let mut skew = 0;
+    let mut unclear = 0;
     loop {
         let missed = match answer {
             Ok(look) => {
                 skew = look.skew;
-                let Ok(mut found) = timeout_at(deadline, codes_in(arrivals.take(look))).await else {
+                let local = chrono::Utc::now().timestamp_millis();
+                let age = |message: &Message| age(message, since, skew, local.max(local + skew));
+                let mut messages = look.messages;
+                messages.retain(|message| age(message) != Age::Old);
+                let Ok(mut found) = timeout_at(deadline, codes_in(messages)).await else {
                     return Err("The timeout passed before all the messages were read. Call again with a longer one.".into());
                 };
                 if !found.is_empty() {
                     found = named(reader, found, deadline).await;
                     found.retain(|found| from.is_none_or(|from| is_from(found, from)));
                 }
+                let all = found.len();
+                found.retain(|found| age(&found.message) == Age::New);
+                unclear = all - found.len();
                 found.sort_by_key(|found| std::cmp::Reverse(arrived(&found.message)));
                 if let Some(newest) = found.first() {
                     let since = since.max(arrived(&newest.message) + 1);
-                    return Ok(Waited { found, since });
+                    return Ok(Waited { found, since, unclear });
                 }
                 None
             }
@@ -119,11 +132,11 @@ pub async fn wait_for_code(reader: &Reader, from: Option<&str>, since: Millis, d
         };
         let next = async {
             tokio::time::sleep(POLL).await;
-            reader.since(arrivals.oldest(skew)).await
+            reader.since(oldest(skew)).await
         };
         answer = match timeout_at(deadline, next).await {
             Ok(answer) => answer,
-            Err(_) => return missed.map_or(Ok(Waited { found: Vec::new(), since }), Err),
+            Err(_) => return missed.map_or(Ok(Waited { found: Vec::new(), since, unclear }), Err),
         };
     }
 }
@@ -132,14 +145,6 @@ pub async fn wait_for_code(reader: &Reader, from: Option<&str>, since: Millis, d
 mod tests {
     use super::*;
 
-    fn message(guid: &str, date: Millis, delivered: Option<Millis>) -> Message {
-        Message { guid: guid.into(), date, date_delivered: delivered, ..Message::default() }
-    }
-
-    fn taken(arrivals: &mut Arrivals, skew: Millis, messages: Vec<Message>) -> Vec<String> {
-        arrivals.take(Look { messages, skew }).into_iter().map(|message| message.guid).collect()
-    }
-
     #[tokio::test]
     async fn a_deadline_holds_while_codes_are_looked_for() {
         let messages = (0..20_000).map(|n| Message { guid: n.to_string(), text: "the code of 1234 and 5678 again ".repeat(40), ..Message::default() }).collect();
@@ -147,26 +152,33 @@ mod tests {
     }
 
     #[test]
-    fn only_what_arrives_after_the_moment_counts() {
-        let mut arrivals = Arrivals { since: 100_000, there: None };
-        let first = vec![
-            message("before", 99_000, Some(99_500)),
-            message("undated", 99_000, None),
-            message("between", 101_000, None),
-            message("late", 99_000, Some(100_500)),
-            message("backfill", 10_000, Some(100_500)),
-        ];
-        assert_eq!(taken(&mut arrivals, 0, first), ["between", "late"]);
-        let then = vec![message("undated", 99_000, None), message("new", 99_000, None), message("old", 10_000, None)];
-        assert_eq!(taken(&mut arrivals, 0, then), ["new"]);
-    }
-
-    /// The Mac's clock is behind and the sender's is right: the code before `since` has a later
-    /// date than the moment does by the Mac's clock.
-    #[test]
-    fn the_arrival_is_by_the_clock_of_the_mac() {
-        let mut arrivals = Arrivals { since: 820_000, there: None };
-        let first = vec![message("before", 990_000, Some(810_000)), message("after", 1_005_000, Some(825_000))];
-        assert_eq!(taken(&mut arrivals, -180_000, first), ["after"]);
+    fn only_a_time_from_after_the_cutoff_makes_a_message_new() {
+        const SINCE: Millis = 1_000_000;
+        const MINUTE: Millis = 60_000;
+        for (what, skew, date, delivered, expected) in [
+            ("an SMS from before", 0, -5000, Some(-4000), Age::Old),
+            ("an SMS from after", 0, 5000, Some(6000), Age::New),
+            ("an SMS the network dates early", 0, -2000, Some(3000), Age::New),
+            ("an old SMS that iCloud brings now", 0, -10 * MINUTE, Some(3000), Age::Old),
+            ("at the cutoff itself", 0, 0, Some(0), Age::New),
+            ("an iMessage from before", 0, -1, None, Age::Old),
+            ("an iMessage from after", 0, 1, None, Age::New),
+            // The clock of the Mac is three minutes slow and the sender's is right.
+            ("an SMS from before, slow", -3 * MINUTE, 2 * MINUTE, Some(-MINUTE), Age::Old),
+            ("an SMS from after, slow", -3 * MINUTE, 3 * MINUTE + 5000, Some(5000), Age::New),
+            ("an iMessage from before, slow", -3 * MINUTE, 2 * MINUTE, None, Age::Unclear),
+            ("an iMessage from after, slow", -3 * MINUTE, 3 * MINUTE + 5000, None, Age::New),
+            // Three minutes fast.
+            ("an SMS from before, fast", 3 * MINUTE, -4 * MINUTE, Some(-MINUTE), Age::Old),
+            ("an SMS from after, fast", 3 * MINUTE, -3 * MINUTE + 5000, Some(5000), Age::New),
+            ("an iMessage from before, fast", 3 * MINUTE, -4 * MINUTE, None, Age::Old),
+            ("an iMessage from after, fast", 3 * MINUTE, -3 * MINUTE + 5000, None, Age::Unclear),
+            ("no date", 0, -SINCE, None, Age::Unclear),
+            ("a date in the future", 0, 60 * MINUTE, None, Age::Unclear),
+            ("a delivery in the future", 0, -5000, Some(60 * MINUTE), Age::Old),
+        ] {
+            let message = Message { date: SINCE + date, date_delivered: delivered.map(|at| SINCE + at), ..Message::default() };
+            assert_eq!(age(&message, SINCE, skew, SINCE + 5 * MINUTE), expected, "{what}");
+        }
     }
 }

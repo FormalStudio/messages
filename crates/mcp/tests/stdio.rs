@@ -392,11 +392,15 @@ async fn since_covers_the_time_between_the_request_and_the_call() {
     assert!(without.to_string().contains("missing field `since`"), "{without}");
 }
 
-/// A Mac whose clock is `skew` off and dates its messages by it, with the moment it got them or not.
-async fn new_by_the_clock_of_the_mac(skew: i64, noted: bool) {
+/// A Mac whose clock is `skew` off, with SMS that it marks with when it got them.
+/// They are dated by that clock too, or by a network whose clock is right.
+async fn new_by_the_clock_of_the_mac(skew: i64, dated_by_mac: bool) {
     let row = |guid: &str, digits: &str, ago: i64| {
-        let row = message(guid, APPLE, "Apple", &code(digits), ago - skew);
-        if noted { delivered(row) } else { row }
+        let mut row = delivered(message(guid, APPLE, "Apple", &code(digits), ago - skew));
+        if !dated_by_mac {
+            row["dateCreated"] = json!(now() - ago);
+        }
+        row
     };
     let (_server, table, mut agent) = fixture_with(vec![row("old", "111111", 5000)], clock(skew)).await;
     let since = agent.moment().await;
@@ -423,6 +427,34 @@ async fn a_mac_three_minutes_ahead_or_behind_gives_the_same_codes() {
         new_by_the_clock_of_the_mac(-180_000, false),
         new_by_the_clock_of_the_mac(-180_000, true),
     );
+}
+
+/// iCloud brings the Mac a message it did not have, with the times of when it was sent.
+#[tokio::test]
+async fn an_old_message_that_turns_up_during_the_wait_is_not_new() {
+    let (_server, table, mut agent) = fixture(Vec::new()).await;
+    let since = agent.moment().await;
+    agent.send("tools/call", json!({ "name": "wait_for_code", "arguments": { "since": since, "timeout_seconds": 4 } })).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    table.lock().extend([delivered(message("sms", APPLE, "Apple", &code("111111"), 15_000)), message("imessage", APPLE, "Apple", &code("222222"), 10_000)]);
+    let found = agent.read().await["result"]["structuredContent"].take();
+    assert!(codes(&found).is_empty(), "{found}");
+    assert_eq!(found["skipped"], 0);
+}
+
+/// Dated by a sender whose clock is right, on a Mac whose clock is not, and not marked with
+/// when it got there. By the one clock it is from before `now` and by the other from after.
+#[tokio::test]
+async fn a_message_that_can_be_old_or_new_is_only_counted() {
+    for (skew, ago) in [(180_000, 0), (-180_000, 60_000)] {
+        let (_server, table, mut agent) = fixture_with(Vec::new(), clock(skew)).await;
+        let since = agent.moment().await;
+        table.lock().push(message("1", APPLE, "Apple", &code("111111"), ago));
+        let found = agent.ask("wait_for_code", json!({ "since": since, "timeout_seconds": 1 })).await;
+        assert!(codes(&found).is_empty(), "{skew}: {found}");
+        assert_eq!(found["skipped"], 1, "{skew}");
+        assert!(found["note"].as_str().unwrap().contains("skipped"));
+    }
 }
 
 #[tokio::test]

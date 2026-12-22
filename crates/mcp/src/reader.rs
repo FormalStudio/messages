@@ -75,6 +75,9 @@ struct Book {
 /// How far apart the two clocks may be. More than this is a clock to set right.
 pub const MAX_SKEW: Millis = 10 * 60_000;
 
+/// The date on an answer is in whole seconds, and the server renews it about once a second.
+pub const SKEW_PRECISION: Millis = 2000;
+
 /// The clock of the server, from the date on an answer.
 #[derive(Clone, Copy)]
 struct Clock {
@@ -103,9 +106,9 @@ pub struct Look {
 }
 
 /// The least difference that explains `date`, the server's clock at some moment between `sent`
-/// and `received`. It is in whole seconds, and the server renews it about once a second.
+/// and `received`.
 fn skew(date: Millis, sent: Millis, received: Millis) -> Millis {
-    0.max(date - received).min(date + 2000 - sent)
+    0.max(date - received).min(date + SKEW_PRECISION - sent)
 }
 
 fn now() -> Millis {

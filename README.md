@@ -225,7 +225,9 @@ messages dated from 30 seconds before `since` on. The first look goes 10 minutes
 that is found costs one `GET /api/v1/contact` when the names are more than 10 minutes old. A
 wait of 50 seconds without a code is about 50 requests, and `now` is one more. `since` is by
 the Mac's clock, which `now` takes from the `Date` of an answer. The two clocks can be 10
-minutes apart; more is an error.
+minutes apart; more is an error. A code is new only when the time the Mac got it says so, or
+for an iMessage, which has none, when its date does by both clocks. One that cannot be told is
+counted in `skipped` and not returned.
 
 Anyone can send you a message, so every answer keeps what other people wrote (texts, names,
 addresses, chat ids) under `untrusted`, apart from what the server itself says, and tells the
