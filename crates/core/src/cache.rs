@@ -145,6 +145,12 @@ impl StateCache {
         write_out(&self.shared, snapshot, true).await
     }
 
+    /// Keeps every write waiting, as a slow disk does.
+    #[cfg(test)]
+    pub(crate) async fn hold(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.shared.writing.clone().lock_owned().await
+    }
+
     /// Writes anything pending and waits for an in-flight write.
     pub async fn flush(&self) {
         flush(&self.shared).await;

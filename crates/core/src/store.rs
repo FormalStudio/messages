@@ -624,11 +624,6 @@ impl SendState {
         matches!(self, SendState::Unconfirmed | SendState::Failed { .. })
     }
 
-    /// Whether the server may know of it. What names one it cannot know is about another message.
-    fn attempted(&self) -> bool {
-        !matches!(self, SendState::Queued | SendState::Failed { attempted: false, .. })
-    }
-
     fn unsaved(error: &std::io::Error) -> Self {
         SendState::Failed { error: format!("Not sent: the message could not be saved first ({error})"), attempted: false }
     }
@@ -659,6 +654,9 @@ pub(crate) struct OutboxItem {
     /// Who was to send it. Without one it is never sent on its own accord.
     #[serde(default)]
     account: Option<ServerIdentity>,
+    /// Being written down as attempted: no request exists yet. Not on disk, where it can only be found after a crash.
+    #[serde(skip)]
+    writing: bool,
     /// Requests in a row that never left.
     #[serde(skip)]
     unsent: u32,
@@ -668,6 +666,11 @@ pub(crate) struct OutboxItem {
 }
 
 impl OutboxItem {
+    /// Whether the server may know of it. What names one it cannot know is about another message.
+    fn confirmable(&self) -> bool {
+        !self.writing && !matches!(self.state, SendState::Queued | SendState::Failed { attempted: false, .. })
+    }
+
     /// Nobody wrote the deadline down, or the clock was turned back since.
     fn clamp_deadline(&mut self, now: Millis) {
         if let SendState::Attempted { deadline } = &mut self.state {
@@ -2650,6 +2653,7 @@ impl MessagesStore {
             let queued = private.outbox.iter_mut().find(|queued| queued.temp_guid == item.temp_guid && queued.state == SendState::Queued)?;
             queued.state = SendState::Attempted { deadline };
             let begun = queued.clone();
+            queued.writing = true;
             private.in_flight = Some(begun.temp_guid.clone());
             begun
         };
@@ -2661,7 +2665,10 @@ impl MessagesStore {
             let mut private = self.inner.private.lock();
             let same = private.account.as_ref().zip(begun.account.as_ref()).is_some_and(|(here, meant)| meant.compare(here) == Likeness::Same);
             let still = same && !self.stopped() && state.status == ConnectionStatus::Online && private.link == link;
-            let queued = private.outbox.iter_mut().find(|queued| queued.temp_guid == begun.temp_guid);
+            let mut queued = private.outbox.iter_mut().find(|queued| queued.temp_guid == begun.temp_guid);
+            if let Some(queued) = &mut queued {
+                queued.writing = false;
+            }
             let go = saved.is_ok() && still && queued.is_some();
             if let Some(queued) = queued.filter(|_| saved.is_ok() && !still) {
                 queued.state = SendState::Queued;
@@ -3596,6 +3603,7 @@ impl Inner {
                 send,
                 state: SendState::Queued,
                 account,
+                writing: false,
                 unsent: 0,
                 due: None,
             });
@@ -3613,7 +3621,7 @@ impl Inner {
         let early = early.into_iter().map(|item| OutboxItem { account: item.account.or_else(|| account.clone()), ..item });
         for mut item in outbox.into_iter().chain(early) {
             let named = |row: &Arc<Message>| row.temp_guid.as_ref() == Some(&item.temp_guid);
-            if item.state.attempted() && state.messages.values().flatten().any(named) {
+            if item.confirmable() && state.messages.values().flatten().any(named) {
                 continue;
             }
             item.clamp_deadline(now_ms());
@@ -3650,7 +3658,7 @@ impl Inner {
 
     /// Whether the server names one of the sends in the outbox as `message`.
     fn awaits(&self, message: &Message) -> bool {
-        message.temp_guid.as_ref().is_some_and(|temp| self.private.lock().outbox.iter().any(|item| item.temp_guid == *temp && item.state.attempted()))
+        message.temp_guid.as_ref().is_some_and(|temp| self.private.lock().outbox.iter().any(|item| item.temp_guid == *temp && item.confirmable()))
     }
 
     fn set_error(&self, error: String) {
@@ -3986,7 +3994,7 @@ impl Inner {
         // One message is one send: the one that has it keeps it.
         let taken = |row: &Arc<Message>| row.guid == incoming.guid && row.temp_guid.is_some() && row.temp_guid != incoming.temp_guid;
         let misnamed = incoming.temp_guid.as_ref().filter(|temp| **temp != incoming.guid).is_some_and(|temp| {
-            let never_left = |item: &OutboxItem| item.temp_guid == *temp && !item.state.attempted();
+            let never_left = |item: &OutboxItem| item.temp_guid == *temp && !item.confirmable();
             list.iter().any(taken) || self.private.lock().outbox.iter().any(never_left)
         });
         let incoming = if misnamed { Message { temp_guid: None, ..incoming } } else { incoming };
@@ -5203,6 +5211,32 @@ mod tests {
             store.send("a", "for them", None);
             settle(&store).await;
             assert_eq!(transport.lock().send_calls, ["lost", "for them"]);
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn an_echo_that_comes_before_the_request_exists_does_not_take_its_place() {
+            let dir = crate::dedupe::tests::TestDir::new("early-echo");
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            let cache = Some(Arc::new(StateCache::new(&dir.join("cache"))));
+            let store = started(&transport, StoreOptions { cache, warm_chats: Some(0), ..options() }).await;
+            offline(&transport);
+            settle(&store).await;
+            store.send("a", "mine", None);
+            until("the disk", || std::fs::read_to_string(dir.join("cache/state.json")).is_ok_and(|state| state.contains("mine"))).await;
+            let busy = store.inner.options.cache.as_ref().unwrap().hold().await;
+            online(&transport);
+            settle(&store).await;
+            assert!(matches!(store.inner.private.lock().outbox[0].state, SendState::Attempted { .. }));
+            assert!(transport.lock().send_calls.is_empty());
+            let temp_guid = temps(&store).pop();
+            transport.emit(TransportEvent::Message(Message { temp_guid, ..message("a", "not mine", now_ms(), true) }));
+            settle(&store).await;
+            assert_eq!((store.pending_sends(), texts(&store, "a")), (1, vec!["mine".to_owned(), "not mine".to_owned()]));
+            drop(busy);
+            until("the send", || store.pending_sends() == 0).await;
+            assert_eq!(transport.lock().send_calls, ["mine"]);
+            assert_eq!(texts(&store, "a").len(), 2);
             store.stop().await;
         }
 

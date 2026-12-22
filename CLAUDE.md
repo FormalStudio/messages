@@ -91,8 +91,9 @@ in one `SendState`:
 
 - `Queued`: no byte of it left this machine.
 - `Attempted`: the server may have it. On disk, with the time the server gives up on it
-  too, before the POST. It is "in flight" while the request here is under way and
-  "waiting" after that. Never sent again by itself.
+  too, before the POST, but the server can only name it once the request was handed to the
+  transport (`OutboxItem::confirmable`). It is "in flight" while the request here is under
+  way and "waiting" after that. Never sent again by itself.
 - `Unconfirmed`: that time is up and nothing said what became of it.
 - `Failed`: `attempted: true` when the server refused it, `false` when it never left.
 
@@ -120,6 +121,7 @@ What happens in every state (`-` is nothing, "waits" is `Attempted` until its de
 | Another account signs in on the Mac, and the connection stays | asked before each send: Failed, never left | - | goes on | - | - |
 | The same Mac at another address, restarted, updated, or with another password | sent | - | goes on | - | - |
 | Server does not say who it is | as `Unsent` | - | - | - | - |
+| Echo with our temp guid while the attempt is written down | a row of its own, then sent | - | - | - | - |
 | Connection or account changes while the attempt is written down | stays Queued | - | - | - | - |
 | Deadline | - | the request's own time limit comes first | Unconfirmed | - | - |
 | Clock turned back or forward | - | - | at most the full time again; ends early | - | - |
