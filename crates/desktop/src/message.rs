@@ -250,6 +250,22 @@ fn rich_body(runs: &[RichRun]) -> RichText {
     RichText::new(runs.iter().map(span_of))
 }
 
+/// Whether any of the blocks is laid out in the width media gets. Asked of every
+/// row on every refresh, so it does not work the blocks out: it can say yes to a
+/// text that only looks like it has a link.
+pub fn sized_by_width(message: &Message) -> bool {
+    let runs = message.parts.iter().flatten().filter_map(|part| match part {
+        MessagePart::Text { runs } => Some(runs),
+        MessagePart::Attachment { .. } => None,
+    });
+    let link = |text: &str| text.contains("://") || (text.contains('.') && text.to_ascii_lowercase().contains("www."));
+    !message.attachments.is_empty()
+        || message.attachment_pending
+        || message.url_preview.is_some()
+        || link(&message.text)
+        || runs.flatten().any(|run| run.link.is_some() || link(&run.text))
+}
+
 pub fn blocks_of(message: &Message) -> Vec<Block> {
     if emoji_only(message) {
         return Vec::new();
@@ -1265,6 +1281,18 @@ mod tests {
         let blocks = blocks_of(&message);
         assert_eq!(blocks.len(), 3);
         assert!(matches!(&blocks[1], Block::Link { host, .. } if host == "example.com"));
+    }
+
+    #[test]
+    fn only_a_message_with_something_beside_text_depends_on_the_width() {
+        let said = |text: &str| Message { text: text.into(), ..Message::default() };
+        assert!(!sized_by_width(&said("just text. nothing else: really")));
+        for text in ["look https://example.com/a here", "WWW.example.com", "http://mac:1234"] {
+            assert!(blocks_of(&said(text)).iter().any(|block| matches!(block, Block::Link { .. })), "{text}");
+            assert!(sized_by_width(&said(text)), "{text}");
+        }
+        assert!(sized_by_width(&Message { attachment_pending: true, ..Message::default() }));
+        assert!(sized_by_width(&Message { attachments: vec![attachment()], ..Message::default() }));
     }
 
     #[test]

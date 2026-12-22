@@ -962,7 +962,7 @@ fn version(slot: &Slot, media: &Media) -> u64 {
             data.receipt.as_ref().map(|r| (&r.text, r.failed)).hash(&mut h);
             (&props.quote, &props.replies, props.highlighted, &props.translation, props.assistant, props.picker)
                 .hash(&mut h);
-            (props.hovered, props.max_width).hash(&mut h);
+            (props.hovered, message::sized_by_width(&data.message).then_some(props.max_width)).hash(&mut h);
             format!("{:?}", props.capabilities).hash(&mut h);
             for attachment in &data.message.attachments {
                 let guid = &attachment.guid;
