@@ -36,8 +36,25 @@ impl Address {
     }
 }
 
+/// The ITU country calling codes: 1 and 7, the two-digit ones, and three digits in every other zone.
+fn is_calling_code(digits: &str) -> bool {
+    let Ok(code) = digits.parse::<u16>() else { return false };
+    let two = |code: u16| matches!(code, 20 | 27 | 30..=34 | 36 | 39..=41 | 43..=49 | 51..=58 | 60..=66 | 81 | 82 | 84 | 86 | 90..=95 | 98);
+    match digits.len() {
+        1 => matches!(code, 1 | 7),
+        2 => two(code),
+        3 => (200..1000).contains(&code) && !(700..800).contains(&code) && !two(code / 10),
+        _ => false,
+    }
+}
+
+/// Whether `national` is `international` without its country code.
+fn is_national_form(national: &str, international: &str) -> bool {
+    international.strip_suffix(national).is_some_and(is_calling_code)
+}
+
 /// Values by address. An exact number wins; a number stored without its country
-/// code matches the international one that ends in it. Two international numbers
+/// code matches the international one it is the rest of. Two international numbers
 /// only match when they are equal, so +1 212 555 0100 never answers for +1 312 555 0100.
 #[derive(Clone, Debug)]
 pub struct AddressMap<T> {
@@ -81,7 +98,7 @@ impl<T: Clone> AddressMap<T> {
                     .iter()
                     .rev()
                     .find(|(other, other_international, _)| {
-                        !(international && *other_international) && (digits.ends_with(other.as_str()) || other.ends_with(digits.as_str()))
+                        !(international && *other_international) && (is_national_form(other, &digits) || is_national_form(&digits, other))
                     })
                     .map(|(_, _, value)| value)
             }),
@@ -231,6 +248,8 @@ mod tests {
         assert_eq!(contacts.resolve("+4520123456"), Some("Mads"));
         assert_eq!(contacts.resolve("222"), Some("Carrier"));
         assert_eq!(contacts.resolve("+34600111222"), None);
+        // Ends in the same eight digits, but what is in front of them is no country.
+        assert_eq!(contacts.resolve("+12120123456"), None);
     }
 
     #[test]
