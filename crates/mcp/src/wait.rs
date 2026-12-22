@@ -12,9 +12,6 @@ use crate::reader::{Look, MAX_SKEW, Reader};
 const POLL: Duration = Duration::from_secs(1);
 /// A message can be dated a little before it was asked for, when the clock of the sender is off.
 const CLOCKS: Millis = 30_000;
-/// Without a `since` the code can have been asked for well before the call. A message older
-/// than this is one the Mac only now got from iCloud.
-const UNDER_WAY: Millis = 5 * 60_000;
 
 pub const NO_ANSWER: &str = "The Messages server did not answer within the timeout.";
 
@@ -39,11 +36,9 @@ pub async fn codes_in(messages: Vec<Message>) -> Vec<Found> {
 
 /// How a wait ended.
 pub struct Waited {
-    /// The code that arrived first.
-    pub first: Option<Found>,
-    /// How many others arrived with it.
-    pub more: usize,
-    /// From when on it looked, by this machine's clock.
+    /// Every new code, the newest first.
+    pub found: Vec<Found>,
+    /// The `since` that has all of these behind it.
     pub since: Millis,
 }
 
@@ -59,11 +54,10 @@ fn is_from(found: &Found, wanted: &str) -> bool {
     said.into_iter().flatten().any(|said| said.to_lowercase().contains(&wanted))
 }
 
-/// Which messages are new. All times but the server's are by this machine's clock.
+/// Which messages are new.
 struct Arrivals {
-    since: Option<Millis>,
-    /// `since`, or when the wait began.
-    start: Millis,
+    /// By the server's clock.
+    since: Millis,
     /// What was there at the first look, None before it.
     there: Option<HashSet<String>>,
 }
@@ -73,7 +67,7 @@ impl Arrivals {
     /// message at any time. The Mac's clock dates some messages and the sender's others, so
     /// this goes by whichever is behind.
     fn oldest(&self, skew: Millis) -> Millis {
-        self.start + skew.min(0) - if self.since.is_some() { CLOCKS } else { UNDER_WAY }
+        self.since - skew.max(0) - CLOCKS
     }
 
     /// What the first look did not have arrived after it, whatever the clocks say. What it had
@@ -81,8 +75,7 @@ impl Arrivals {
     fn take(&mut self, Look { messages, skew }: Look) -> Vec<Message> {
         let oldest = self.oldest(skew);
         let there = self.there.get_or_insert_with(|| messages.iter().map(|message| message.guid.clone()).collect());
-        let in_time = |message: &Message| self.since.is_some_and(|since| arrived(message) >= since + skew);
-        messages.into_iter().filter(|message| message.date >= oldest && (!there.contains(&message.guid) || in_time(message))).collect()
+        messages.into_iter().filter(|message| message.date >= oldest && (!there.contains(&message.guid) || arrived(message) >= self.since)).collect()
     }
 }
 
@@ -95,12 +88,13 @@ async fn named(reader: &Reader, found: Vec<Found>, deadline: Instant) -> Vec<Fou
     }
 }
 
-/// The first code that arrived since `since`, or since now, as soon as there is one. None when
-/// `deadline` passes without any. All it does ends there: the requests, and reading the answers.
-pub async fn wait_for_code(reader: &Reader, from: Option<&str>, since: Option<Millis>, deadline: Instant) -> Result<Waited, String> {
-    let mut arrivals = Arrivals { since, start: since.unwrap_or_else(|| chrono::Utc::now().timestamp_millis()), there: None };
+/// The codes that arrived since `since`, by the server's clock, as soon as there is one. None
+/// when `deadline` passes without any. All it does ends there: the requests, and reading the
+/// answers.
+pub async fn wait_for_code(reader: &Reader, from: Option<&str>, since: Millis, deadline: Instant) -> Result<Waited, String> {
+    let mut arrivals = Arrivals { since, there: None };
     // A server that does not answer at all is worth knowing at once. Later it is waited out.
-    let first = timeout_at(deadline, reader.since(arrivals.oldest(-MAX_SKEW))).await;
+    let first = timeout_at(deadline, reader.since(arrivals.oldest(MAX_SKEW))).await;
     let mut answer = Ok(first.map_err(|_| NO_ANSWER)??);
     let mut skew = 0;
     loop {
@@ -114,12 +108,10 @@ pub async fn wait_for_code(reader: &Reader, from: Option<&str>, since: Option<Mi
                     found = named(reader, found, deadline).await;
                     found.retain(|found| from.is_none_or(|from| is_from(found, from)));
                 }
-                // The server gives the newest first, and one look can bring several.
-                found.reverse();
-                found.sort_by_key(|found| arrived(&found.message));
-                let more = found.len().saturating_sub(1);
-                if let Some(first) = found.into_iter().next() {
-                    return Ok(Waited { first: Some(first), more, since: arrivals.start });
+                found.sort_by_key(|found| std::cmp::Reverse(arrived(&found.message)));
+                if let Some(newest) = found.first() {
+                    let since = since.max(arrived(&newest.message) + 1);
+                    return Ok(Waited { found, since });
                 }
                 None
             }
@@ -131,7 +123,7 @@ pub async fn wait_for_code(reader: &Reader, from: Option<&str>, since: Option<Mi
         };
         answer = match timeout_at(deadline, next).await {
             Ok(answer) => answer,
-            Err(_) => return missed.map_or(Ok(Waited { first: None, more: 0, since: arrivals.start }), Err),
+            Err(_) => return missed.map_or(Ok(Waited { found: Vec::new(), since }), Err),
         };
     }
 }
@@ -156,7 +148,7 @@ mod tests {
 
     #[test]
     fn only_what_arrives_after_the_moment_counts() {
-        let mut arrivals = Arrivals { since: Some(100_000), start: 100_000, there: None };
+        let mut arrivals = Arrivals { since: 100_000, there: None };
         let first = vec![
             message("before", 99_000, Some(99_500)),
             message("undated", 99_000, None),
@@ -169,19 +161,11 @@ mod tests {
         assert_eq!(taken(&mut arrivals, 0, then), ["new"]);
     }
 
-    #[test]
-    fn without_a_moment_what_was_there_is_old_whatever_its_date() {
-        let mut arrivals = Arrivals { since: None, start: 1_000_000, there: None };
-        assert!(taken(&mut arrivals, 0, vec![message("there", 1_000_500, Some(1_000_500))]).is_empty());
-        let then = vec![message("there", 1_000_500, Some(1_000_500)), message("new", 990_000, Some(999_000)), message("backfill", 600_000, None)];
-        assert_eq!(taken(&mut arrivals, 0, then), ["new"]);
-    }
-
     /// The Mac's clock is behind and the sender's is right: the code before `since` has a later
     /// date than the moment does by the Mac's clock.
     #[test]
     fn the_arrival_is_by_the_clock_of_the_mac() {
-        let mut arrivals = Arrivals { since: Some(1_000_000), start: 1_000_000, there: None };
+        let mut arrivals = Arrivals { since: 820_000, there: None };
         let first = vec![message("before", 990_000, Some(810_000)), message("after", 1_005_000, Some(825_000))];
         assert_eq!(taken(&mut arrivals, -180_000, first), ["after"]);
     }

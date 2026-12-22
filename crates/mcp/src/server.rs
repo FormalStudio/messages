@@ -1,4 +1,4 @@
-//! The five tools. Each answers with structured JSON, and the same JSON as text. Anyone can text
+//! The tools. Each answers with structured JSON, and the same JSON as text. Anyone can text
 //! the owner, so what other people wrote is under `untrusted` in every answer and error.
 
 use std::time::Duration;
@@ -119,13 +119,21 @@ struct Codes {
 }
 
 #[derive(Serialize, JsonSchema)]
-struct WaitedCode {
-    /// The first code that arrived, or none.
+struct NewCodes {
+    /// Every code that arrived since `since`, the newest first.
     codes: Vec<CodeEntry>,
-    /// How many other codes arrived with it. latest_codes has them.
+    /// How many codes there are besides the first.
     more: usize,
-    /// To go on waiting without a gap, pass this as `since`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    /// To wait for the next code, pass this as `since`. It is past every code in this answer.
     since: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Time {
+    /// What time the server has. Pass it as `since`.
+    now: String,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -179,8 +187,12 @@ struct ChatList {
     chats: Vec<ChatEntry>,
 }
 
+fn written(ms: Millis, precision: SecondsFormat) -> String {
+    Local.timestamp_millis_opt(ms).single().map(|time| time.to_rfc3339_opts(precision, true)).unwrap_or_default()
+}
+
 fn stamp(ms: Millis) -> String {
-    Local.timestamp_millis_opt(ms).single().map(|time| time.to_rfc3339_opts(SecondsFormat::Secs, true)).unwrap_or_default()
+    written(ms, SecondsFormat::Secs)
 }
 
 /// Their name, and their address when that is something else.
@@ -231,33 +243,16 @@ fn within<T: PartialOrd + std::fmt::Display>(name: &str, value: T, least: T, mos
     if value < least || value > most { Err(format!("`{name}` has to be from {least} to {most}.")) } else { Ok(value) }
 }
 
-/// A moment, as an agent writes one down: RFC 3339, or Unix time in seconds or milliseconds.
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(untagged)]
-enum Moment {
-    Unix(i64),
-    Written(String),
-}
-
-impl Moment {
-    fn millis(&self, now: Millis) -> Result<Millis, String> {
-        let unix = |value: i64| if value < 100_000_000_000 { value * 1000 } else { value };
-        let since = match self {
-            Moment::Unix(value) => unix(*value),
-            Moment::Written(text) => match text.trim().parse() {
-                Ok(value) => unix(value),
-                Err(_) => DateTime::parse_from_rfc3339(text.trim()).map_err(|_| "`since` has to be a time like 2026-01-31T09:30:00Z, or Unix seconds.")?.timestamp_millis(),
-            },
-        };
-        // `date` rounds down, so a second of the future is a clock and not a mistake.
-        if since > now + 1000 {
-            return Err("`since` is in the future.".into());
-        }
-        if since < now - MAX_SINCE {
-            return Err("`since` is more than an hour ago. Use latest_codes to look back.".into());
-        }
-        Ok(since)
+/// The moment `since` names. The server's clock can be up to `MAX_SKEW` from `now`.
+fn cutoff(since: &str, now: Millis) -> Result<Millis, String> {
+    let since = DateTime::parse_from_rfc3339(since.trim()).map_err(|_| "`since` has to be the time that `now` gave.")?.timestamp_millis();
+    if since > now + MAX_SKEW {
+        return Err("`since` is in the future. Pass the time that `now` gave.".into());
     }
+    if since < now - MAX_SINCE - MAX_SKEW {
+        return Err("`since` is more than an hour ago. Use latest_codes to look back.".into());
+    }
+    Ok(since)
 }
 
 /// The chat ids of the conversation `wanted` names, by id or by name.
@@ -294,10 +289,10 @@ struct WaitForCode {
     /// Only a code from this sender: part of a name, a number, or the service the message
     /// names, such as "apple". Services send from changing numbers, so prefer the service.
     sender: Option<String>,
-    /// The moment just before you asked for the code, as RFC 3339 (`date -u +%FT%TZ`) or Unix
-    /// seconds. A code that arrived between then and this call is returned at once, an older
-    /// one never. Defaults to now.
-    since: Option<Moment>,
+    /// What `now` gave right before you made the service send the code, or the `since` of the
+    /// last answer. A code that arrived between then and this call is returned at once, an
+    /// older one never.
+    since: String,
     /// 1 to 300. Defaults to 50. After a timeout call again with the `since` of the answer.
     timeout_seconds: Option<u64>,
 }
@@ -356,13 +351,23 @@ impl MessagesMcp {
     async fn await_code(&self, params: WaitForCode) -> Result<CallToolResult, Failure> {
         let called = Instant::now();
         let timeout = within("timeout_seconds", params.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT), 1, MAX_TIMEOUT)?;
-        let since = params.since.map(|since| since.millis(chrono::Utc::now().timestamp_millis())).transpose()?;
+        let since = cutoff(&params.since, chrono::Utc::now().timestamp_millis())?;
         let sender = params.sender.as_deref().filter(|sender| !sender.trim().is_empty());
         let deadline = called + Duration::from_secs(timeout);
         let reader = timeout_at(deadline, self.reader()).await.map_err(|_| NO_ANSWER)??;
         let waited = wait_for_code(reader, sender, since, deadline).await?;
-        let since = Local.timestamp_millis_opt(waited.since).single().map(|time| time.to_rfc3339_opts(SecondsFormat::Millis, true)).unwrap_or_default();
-        Ok(answer(WaitedCode { codes: waited.first.into_iter().map(CodeEntry::from).collect(), more: waited.more, since }))
+        let more = waited.found.len().saturating_sub(1);
+        Ok(answer(NewCodes {
+            more,
+            note: (more > 0).then(|| "The first code is the newest, and the one a login triggered just now wants. An earlier one is superseded.".into()),
+            since: written(waited.since, SecondsFormat::Millis),
+            codes: waited.found.into_iter().map(CodeEntry::from).collect(),
+        }))
+    }
+
+    async fn read_time(&self) -> Result<CallToolResult, Failure> {
+        let now = self.reader().await?.time().await?;
+        Ok(answer(Time { now: written(now, SecondsFormat::Millis) }))
     }
 
     async fn read_messages(&self, query: Option<&str>, chat: Option<&str>, limit: Option<usize>) -> Result<CallToolResult, Failure> {
@@ -393,6 +398,15 @@ impl MessagesMcp {
 #[tool_router]
 impl MessagesMcp {
     #[tool(
+        description = concat!("What time the Messages server has. Call it right before you make a service send a verification code, and pass the time to wait_for_code as `since`.", " ", notice!()),
+        output_schema = schema_for_output::<Answer<Time>>(),
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn now(&self) -> CallToolResult {
+        told(self.read_time().await)
+    }
+
+    #[tool(
         description = concat!("Verification codes received by SMS or iMessage in the last minutes, newest first, each with its sender, time and text. To get a code you are about to request, use wait_for_code: this one also returns codes that are used up.", " ", notice!()),
         output_schema = schema_for_output::<Answer<Codes>>(),
         annotations(read_only_hint = true, open_world_hint = true)
@@ -402,8 +416,8 @@ impl MessagesMcp {
     }
 
     #[tool(
-        description = concat!("Wait for a verification code to arrive by SMS or iMessage and return the first one. Note the time, make the service send the code, then call this with that time as `since`. Never returns a code from before `since`. An empty list means none came in time: call again with the `since` of the answer. When `more` is not 0 other codes arrived with it: latest_codes has them.", " ", notice!()),
-        output_schema = schema_for_output::<Answer<WaitedCode>>(),
+        description = concat!("Wait for a verification code to arrive by SMS or iMessage. Call `now`, make the service send the code, then call this with that time as `since`. Returns every code that arrived since, the newest first, as soon as there is one, and never an older one. When `more` is not 0, the first is the one a login triggered just now wants: do not try the others. An empty list means none came in time: call again with the `since` of the answer.", " ", notice!()),
+        output_schema = schema_for_output::<Answer<NewCodes>>(),
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn wait_for_code(&self, Parameters(params): Parameters<WaitForCode>, context: RequestContext<RoleServer>) -> CallToolResult {
@@ -457,15 +471,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_a_moment_however_it_is_written() {
+    fn a_cutoff_is_a_recent_time() {
         let now = 1_790_000_000_000;
-        assert_eq!(Moment::Unix(1_789_999_990).millis(now), Ok(1_789_999_990_000));
-        assert_eq!(Moment::Unix(1_789_999_990_500).millis(now), Ok(1_789_999_990_500));
-        assert_eq!(Moment::Written("1789999990".into()).millis(now), Ok(1_789_999_990_000));
-        assert_eq!(Moment::Written("2026-09-21T14:13:10Z".into()).millis(now), Ok(1_789_999_990_000));
-        assert_eq!(Moment::Written("2026-09-21T16:13:10+02:00".into()).millis(now), Ok(1_789_999_990_000));
-        assert!(Moment::Written("just now".into()).millis(now).unwrap_err().contains("since"));
-        assert!(Moment::Unix(1_790_000_100).millis(now).unwrap_err().contains("future"));
-        assert!(Moment::Unix(1_789_990_000).millis(now).unwrap_err().contains("an hour"));
+        assert_eq!(cutoff("2026-09-21T14:13:10Z", now), Ok(1_789_999_990_000));
+        assert_eq!(cutoff(" 2026-09-21T16:13:10.250+02:00", now), Ok(1_789_999_990_250));
+        assert!(cutoff("just now", now).unwrap_err().contains("since"));
+        assert!(cutoff("1789999990", now).unwrap_err().contains("since"));
+        assert!(cutoff("2026-09-21T14:33:20Z", now).unwrap_err().contains("future"));
+        assert!(cutoff("2026-09-21T11:13:20Z", now).unwrap_err().contains("an hour"));
     }
 }

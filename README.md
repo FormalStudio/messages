@@ -213,19 +213,19 @@ codex mcp add messages -- "$PWD/target/release/messages-mcp"
 
 | Tool | |
 |---|---|
-| `wait_for_code` | waits for a verification code that arrives after `since` (default now), returns the first and counts the others in `more` |
+| `now` | what time the server has, to take right before asking a service for a code |
+| `wait_for_code` | waits for the verification codes that arrive after `since`, the time `now` gave, and returns them newest first |
 | `latest_codes` | the codes of the last `minutes` (default 10) |
 | `recent_messages` | the newest messages, in every chat or one |
 | `search_messages` | messages that contain a text |
 | `list_chats` | chats with their names and last activity |
 
 `wait_for_code` looks once a second, and each look is one `POST /api/v1/message/query` for the
-messages dated from 30 seconds before `since` on, or of the last 5 minutes without one. The
-first look goes 10 minutes further back, 1000 messages make it a second request, and a code
+messages dated from 30 seconds before `since` on. The first look goes 10 minutes further back, 1000 messages make it a second request, and a code
 that is found costs one `GET /api/v1/contact` when the names are more than 10 minutes old. A
-wait of 50 seconds without a code is about 50 requests. `since` is by the clock of the machine
-the agent is on: the `Date` of each answer tells how far the Mac's is from it, to about two
-seconds, and more than 10 minutes is an error.
+wait of 50 seconds without a code is about 50 requests, and `now` is one more. `since` is by
+the Mac's clock, which `now` takes from the `Date` of an answer. The two clocks can be 10
+minutes apart; more is an error.
 
 Anyone can send you a message, so every answer keeps what other people wrote (texts, names,
 addresses, chat ids) under `untrusted`, apart from what the server itself says, and tells the
