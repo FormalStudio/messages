@@ -5,10 +5,12 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::Stdio;
 
 #[cfg(any(test, all(unix, not(target_os = "macos"))))]
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+#[cfg(not(windows))]
 use tokio::process::Command;
 
 use crate::config::attachments_dir;
