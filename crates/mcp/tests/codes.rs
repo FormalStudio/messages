@@ -146,6 +146,8 @@ const CODES: &[(&str, &str)] = &[
     ("Código:482913", "482913"),
     // What a door or a parcel has too, for a login.
     ("Your verification code is 2024", "2024"),
+    ("Your verification code is 20-24", "2024"),
+    ("G-2024 is your Example verification code", "2024"),
     ("Your PIN is 2089", "2089"),
     ("Your code is 1850", "1850"),
     ("Your login code for the Parcel app is 4829", "4829"),
@@ -351,6 +353,11 @@ const NOT_CODES: &[&str] = &[
     "De code van je bestelling is 556677",
     // A year.
     "Your PIN is 2024",
+    "Your PIN is 20 24",
+    "Your code is 20-24",
+    "Your code: 2-0-2-4",
+    "G-2024 is your code",
+    "Your code is G-2024",
     "The building code 2024 applies",
     "Code: 2026 edition",
     "The new dress code: 2026",
@@ -395,6 +402,10 @@ fn an_autofill_line_counts_only_as_the_last_one_and_with_a_code_on_it() {
         ("Hello\n@example.com #123456", Some("123456")),
         ("Hello\n@example.com #123456 %example.com\n", Some("123456")),
         ("Hello\n@example.com #123-456", Some("123456")),
+        // The line says what it is for, so a year on it is a code.
+        ("Your code is 2024\n@example.com #2024", Some("2024")),
+        ("Hello\n@example.com #20-24", Some("2024")),
+        ("Your code is 2024\n@example.com #2024\nThat was an example.", None),
         ("Hello\n@example.com #AB12-CD34", Some("AB12-CD34")),
         ("@example.com #------", None),
         ("@example.com #hello", None),

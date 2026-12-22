@@ -300,7 +300,7 @@ fn for_something_else(text: &str, one: &Candidate) -> bool {
     let end = CLAUSE_END.find(&text[one.at.end..]).map_or(text.len(), |end| one.at.end + end.start());
     let sentence = SENTENCE_END.find(&text[one.at.end..]).map_or(text.len(), |end| one.at.end + end.start());
     let clause = blank(&text[start..end], &IN_ORDER_TO);
-    (PLACE.is_match(text) || ORDER.is_match(&clause) || YEAR.is_match(&text[one.at.clone()])) && !FOR_LOGIN_ONLY.is_match(&text[start..sentence])
+    (PLACE.is_match(text) || ORDER.is_match(&clause) || YEAR.is_match(&one.code)) && !FOR_LOGIN_ONLY.is_match(&text[start..sentence])
 }
 
 /// Longer than any text message a service sends. More is someone's story, and slow to read.
