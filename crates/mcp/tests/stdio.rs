@@ -10,8 +10,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use messages_core::config::ServerConfig;
+use messages_core::{Handle, Message, Service};
 use messages_mcp::reader::{Card, ROUTES, Reader};
-use messages_mcp::wait::wait_for_code;
+use messages_mcp::codes::Code;
+use messages_mcp::wait::{Found, look_up, wait_for_code};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use testing::{Request, Response, temp_dir};
@@ -884,6 +886,42 @@ async fn a_name_from_an_earlier_read_does_not_say_who_sent_a_code() {
     *broken.lock() = false;
     pass(Duration::from_secs(31)).await;
     assert_eq!((card(&reader).await, asked_for_contacts(&server)), (named, 3));
+}
+
+fn found_from(address: String) -> Found {
+    let sender = Some(Handle { address, service: Service::Sms, name: None, avatar: None });
+    Found { code: Code { code: "111111".into(), domain: None }, message: Message { sender, ..Message::default() }, card: Card::Unresolved }
+}
+
+/// More senders than there is time for: those after the deadline were not looked up, and are not
+/// strangers.
+#[tokio::test]
+async fn looking_up_senders_ends_at_the_deadline() {
+    let (server, _) = scripted(vec![message("1", GROUP, "+34600000009", &code("111111"), 1000)], |_, response| response).await;
+    let reader = reader(&server);
+    assert_eq!(card(&reader).await, Card::None);
+    let mut found: Vec<Found> = (0..300_000).map(|n| found_from(format!("+34700{n:06}"))).collect();
+    look_up(&reader, &mut found, tokio::time::Instant::now() + Duration::from_millis(30)).await;
+    let looked_up = found.iter().take_while(|found| found.card == Card::None).count();
+    assert!(looked_up < found.len());
+    assert!(found[looked_up..].iter().all(|found| found.card == Card::Unresolved));
+
+    let mut found = vec![found_from("+34700000000".into())];
+    look_up(&reader, &mut found, tokio::time::Instant::now()).await;
+    assert_eq!(found[0].card, Card::Unresolved, "no time at all");
+}
+
+/// Going through the cards for each sender takes a minute here.
+#[tokio::test]
+async fn many_senders_in_a_large_address_book_fit_in_a_wait() {
+    let book: Vec<Value> = (0..4000).map(|n| json!({ "id": n.to_string(), "displayName": format!("Contact {n}"), "phoneNumbers": [{ "address": format!("+34800{n:06}") }], "emails": [] })).collect();
+    let rows = (0..900).map(|n| message(&format!("{n}"), GROUP, &format!("+34700{n:06}"), &code("111111"), 1000)).collect();
+    let (server, _) = scripted(rows, contacts(move || Response::json(200, json!({ "data": book })))).await;
+    let reader = reader(&server);
+    let started = Instant::now();
+    let found = wait_for_code(&reader, START.parse().unwrap(), tokio::time::Instant::now() + Duration::from_secs(10)).await.unwrap().found;
+    assert!(started.elapsed() < Duration::from_secs(11), "{:?}", started.elapsed());
+    assert_eq!(found.iter().filter(|(found, _)| found.card == Card::None).count(), 900);
 }
 
 /// There is a card, so "none" would be wrong, and it has no name to give.

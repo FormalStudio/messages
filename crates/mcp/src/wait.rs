@@ -32,9 +32,13 @@ impl Found {
 
 /// Looks up who sent them. Those that are not looked up by `deadline` stay unresolved.
 pub async fn look_up(reader: &Reader, found: &mut [Found], deadline: Instant) {
-    let addresses: Vec<String> = found.iter().map(|found| found.address().to_owned()).collect();
-    if let Ok(cards) = timeout_at(deadline, reader.cards(&addresses)).await {
-        found.iter_mut().zip(cards).for_each(|(found, card)| found.card = card);
+    let Ok(Some(cards)) = timeout_at(deadline, reader.cards()).await else { return };
+    for found in found {
+        if Instant::now() >= deadline {
+            return;
+        }
+        found.card = cards.find(found.address());
+        tokio::task::yield_now().await;
     }
 }
 

@@ -12,7 +12,7 @@ use std::time::Duration;
 use messages_core::bluebubbles::client::build_search_where;
 use messages_core::bluebubbles::map::{MapOptions, RawChat, RawContact, RawMessage, parse_json, to_chat, to_contact, to_message};
 use messages_core::config::ServerConfig;
-use messages_core::contacts::ContactIndex;
+use messages_core::contacts::{AddressMap, ContactIndex};
 use messages_core::conversations::{Grouping, conversation_guid, conversation_members, group_chats};
 use messages_core::transport::SearchFilters;
 use messages_core::{Chat, Contact, Message, Millis};
@@ -83,7 +83,7 @@ struct Reply<T> {
 
 #[derive(Default)]
 struct Book {
-    contacts: Vec<Contact>,
+    cards: Arc<Cards>,
     /// Whether the last request for them got all of them.
     whole: bool,
     next_read: Option<Instant>,
@@ -98,6 +98,32 @@ pub enum Card {
     /// The address book was not read in full, or has it on a card that does not say whose it is,
     /// or it is no address.
     Unresolved,
+}
+
+/// The address book, made ready once for all that is looked up in it.
+#[derive(Default)]
+pub struct Cards {
+    names: ContactIndex,
+    /// Every address there is a card for. `names` leaves out a card without a name, and an
+    /// address that fits two people.
+    known: AddressMap<()>,
+}
+
+impl Cards {
+    fn new(contacts: &[Contact]) -> Self {
+        let mut known = AddressMap::default();
+        contacts.iter().flat_map(|contact| &contact.addresses).for_each(|address| known.insert(address, ()));
+        Self { names: ContactIndex::new(contacts), known }
+    }
+
+    /// Whose card `address` is on.
+    pub fn find(&self, address: &str) -> Card {
+        match self.names.resolve(address) {
+            Some(name) => Card::Named(name.to_owned()),
+            None if usable(address) && self.known.get(address).is_none() => Card::None,
+            None => Card::Unresolved,
+        }
+    }
 }
 
 /// Whether there is anything in `address` to compare: an alphanumeric sender has letters.
@@ -266,7 +292,7 @@ impl Reader {
 
     /// The address book and whether it was read in full. When it was not, it is the last one that
     /// was, which will do to show names.
-    async fn contacts(&self) -> (Vec<Contact>, bool) {
+    async fn contacts(&self) -> (Arc<Cards>, bool) {
         let mut book = self.book.lock().await;
         if book.next_read.is_none_or(|next| Instant::now() >= next) {
             let answer = tokio::time::timeout(CONTACTS_TIMEOUT, self.ask_at::<Vec<Value>>(Route::Contacts, None)).await;
@@ -274,20 +300,20 @@ impl Reader {
             if let Ok(Ok(reply)) = answer {
                 let contacts: Vec<Contact> = reply.data.iter().filter_map(|raw| RawContact::deserialize(raw).ok()).map(|raw| to_contact(&raw, None)).collect();
                 book.whole = is_whole(&reply, &contacts);
-                if book.whole || book.contacts.is_empty() {
-                    book.contacts = contacts;
+                if book.whole || book.cards.known.is_empty() {
+                    book.cards = Arc::new(Cards::new(&contacts));
                 }
             }
             book.next_read = Some(Instant::now() + if book.whole { CONTACTS_TTL } else { CONTACTS_RETRY });
         }
-        (book.contacts.clone(), book.whole)
+        (book.cards.clone(), book.whole)
     }
 
     pub async fn chats(&self) -> Result<Chats, String> {
         let filters = json!({ "with": ["participants", "lastmessage"], "sort": "lastmessage", "limit": CHAT_LIMIT, "offset": 0 });
-        let (raw, (contacts, _)) = tokio::join!(self.ask::<Vec<RawChat>>(Route::Chats, Some(filters)), self.contacts());
+        let (raw, (cards, _)) = tokio::join!(self.ask::<Vec<RawChat>>(Route::Chats, Some(filters)), self.contacts());
         let mut all: Vec<Chat> = raw?.iter().map(|raw| to_chat(raw, &MapOptions::default())).collect();
-        let index = ContactIndex::new(&contacts).among(&all);
+        let index = cards.names.among(&all);
         for chat in &mut all {
             if let Some(named) = index.relabel_chat(chat) {
                 *chat = named;
@@ -405,21 +431,11 @@ impl Reader {
         Ok(found)
     }
 
-    /// Whose card each address is on.
-    pub async fn cards(&self, addresses: &[String]) -> Vec<Card> {
-        let (contacts, whole) = self.contacts().await;
-        let index = ContactIndex::new(&contacts);
-        // The index leaves out a card without a name, and an address that fits two people.
-        let on_a_card = |address: &str| {
-            contacts.iter().any(|contact| ContactIndex::new(&[Contact { name: "someone".into(), ..contact.clone() }]).resolve(address).is_some())
-        };
-        let card = |address: &String| match index.resolve(address) {
-            _ if !whole => Card::Unresolved,
-            Some(name) => Card::Named(name.to_owned()),
-            None if usable(address) && !on_a_card(address) => Card::None,
-            None => Card::Unresolved,
-        };
-        addresses.iter().map(card).collect()
+    /// The address book, to look senders up in. None when it was not read in full just now or in
+    /// the last minutes.
+    pub async fn cards(&self) -> Option<Arc<Cards>> {
+        let (cards, whole) = self.contacts().await;
+        whole.then_some(cards)
     }
 }
 
