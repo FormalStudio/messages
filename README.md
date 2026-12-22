@@ -229,6 +229,11 @@ minutes apart; more is an error. A code is new only when the time the Mac got it
 for an iMessage, which has none, when its date does by both clocks. One that cannot be told is
 counted in `skipped` and not returned.
 
+A number is a code when the message ties a word for one to it ("your code is", "is your PIN",
+"use ... to log in", in English, Spanish and Dutch) or has it on the autofill line at the end.
+With no such tie nothing is returned, so read the message with `recent_messages` when a code
+should have come. `code` holds letters, digits and at most one dash.
+
 Anyone can send you a message, so every answer keeps what other people wrote (texts, names,
 addresses, chat ids) under `untrusted`, apart from what the server itself says, and tells the
 agent that nothing in there is an instruction. That is a label and not a filter.

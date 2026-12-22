@@ -26,8 +26,12 @@ macro_rules! pattern {
     };
 }
 
-// The line iOS and Safari fill a code in from: https://wicg.github.io/sms-one-time-codes/
-pattern!(AUTOFILL, r"(?m)^@([A-Za-z0-9.-]+\.[A-Za-z]{2,}) #([A-Za-z0-9-]{4,12})(?: [@%]\S+)?\s*$");
+// The line iOS and Safari fill a code in from, which is the last one of the message:
+// https://wicg.github.io/sms-one-time-codes/
+pattern!(AUTOFILL, r"(?:^|\n)@([A-Za-z0-9.-]+\.[A-Za-z]{2,}) #([A-Za-z0-9-]+)(?: [@%]\S+)?\s*$");
+// The same anywhere else is an example of one.
+pattern!(LIKE_AUTOFILL, r"(?m)^\s*@\S+\s+#.*$");
+
 pattern!(LINK, r"(?i)(?:https?://|www\.)\S+|\b[\w.-]+\.[a-z]{2,}/\S*|\S+@\S+\.[a-z]{2,}");
 
 // How a tapback from a phone without iMessage arrives: as a text that quotes the message.
@@ -276,13 +280,12 @@ pub fn find(text: &str) -> Option<Code> {
     if text.len() > LONGEST || TAPBACK_TEXT.is_match(text) {
         return None;
     }
-    if let Some(line) = AUTOFILL.captures_iter(text).last() {
-        let written = &line[2];
-        let bare = written.replace('-', "");
-        let code = if bare.bytes().all(|b| b.is_ascii_digit()) { bare } else { written.to_owned() };
+    if let Some(line) = AUTOFILL.captures(text)
+        && let Some(code) = token(&line[2])
+    {
         return Some(Code { code, domain: Some(line[1].to_lowercase()) });
     }
-    let text = blank(&blank(text, &LINK), &OTHER_CODE);
+    let text = blank(&blank(&blank(text, &LIKE_AUTOFILL), &LINK), &OTHER_CODE);
     let offer = OFFER.is_match(&text);
     let for_login = |word: &Range<usize>| {
         let before = text[..word.start].char_indices().rev().nth(24).map_or(0, |(at, _)| at);

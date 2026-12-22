@@ -93,7 +93,8 @@ impl<T: Into<String>> From<T> for Failure {
 
 #[derive(Serialize, JsonSchema)]
 struct CodeEntry {
-    /// What to type in the login field.
+    /// What to type in the login field: letters, digits and at most one dash, 13 at most. It was
+    /// taken out of the text, so it is as reliable as the sender.
     code: String,
     time: String,
     untrusted: CodeSource,

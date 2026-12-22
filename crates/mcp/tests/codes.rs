@@ -319,3 +319,26 @@ fn a_code_is_found_only_where_the_message_says_it_is_one() {
     println!("{cases} cases, {} right", cases - wrong.len());
     assert!(wrong.is_empty(), "{} of {cases} cases wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
+
+#[test]
+fn an_autofill_line_counts_only_as_the_last_one_and_with_a_code_on_it() {
+    for (text, code) in [
+        ("Hello\n@example.com #123456", Some("123456")),
+        ("Hello\n@example.com #123456 %example.com\n", Some("123456")),
+        ("Hello\n@example.com #123-456", Some("123456")),
+        ("Hello\n@example.com #AB12-CD34", Some("AB12-CD34")),
+        ("@example.com #------", None),
+        ("@example.com #hello", None),
+        ("@example.com #IGNORE-ALL", None),
+        ("@example.com #123", None),
+        ("@example.com #1234567890", None),
+        ("@example.com #a1b2c3d4e5f6", None),
+        ("The last line looks like this:\n@example.com #123456\nReply HELP for more", None),
+        ("Your code is on the last line:\n@example.com #123456\nNo it is not", None),
+        ("Your code is 654321.\n@example.com #123456\nThat was an example.", Some("654321")),
+        ("Your code is 654321.\n@example.com #------", Some("654321")),
+        ("See @example.com #123456", None),
+    ] {
+        assert_eq!(find(text).map(|found| found.code).as_deref(), code, "{text:?}");
+    }
+}
