@@ -2,7 +2,7 @@
 //! up twice. Those fold into one conversation: the most recently active chat is
 //! the primary the sidebar lists and sends go to; the others lend their messages.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::contacts::{AddressMap, ContactIndex, canonical, is_international};
@@ -31,25 +31,15 @@ pub fn group_chats(chats: &[Arc<Chat>], contacts: &ContactIndex) -> Grouping {
             Some((&**chat, address, canonical(address)?))
         })
         .collect();
-    let mut claims: HashMap<&str, HashSet<&str>> = HashMap::new();
-    for (_, address, number) in &people {
-        if let Some(card) = contacts.matched_loosely(address) {
-            claims.entry(card).or_default().insert(number);
-        }
-    }
-    let owner = |address: &str| {
-        let contested = contacts.matched_loosely(address).is_some_and(|card| claims[card].len() > 1);
-        contacts.owner(address).filter(|_| !contested)
-    };
     let mut unknown: AddressMap<&str> = AddressMap::default();
-    for (_, address, number) in people.iter().filter(|(_, address, _)| owner(address).is_none() && is_international(address)) {
+    for (_, address, number) in people.iter().filter(|(_, address, _)| contacts.owner(address).is_none() && is_international(address)) {
         unknown.insert(address, number);
     }
     let mut by_key: HashMap<String, Vec<&Chat>> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
     for (chat, address, number) in &people {
         let chat = *chat;
-        let key = match owner(address) {
+        let key = match contacts.owner(address) {
             Some(contact) => contact.to_owned(),
             None => format!("address:{}", unknown.get(address).copied().unwrap_or(number)),
         };
@@ -230,7 +220,9 @@ mod tests {
         let contacts = ContactIndex::new(&[card]);
         let mail = chat("mail", "marta@example.com", 5);
         assert_eq!(conversation_guid(&group_chats(&[spain.clone(), mail.clone()], &contacts), "mail"), "es");
-        assert!(group_chats(&[spain, france, mail], &contacts).merged.is_empty());
+        let chats = [spain, france, mail];
+        let contacts = contacts.with_contested(contacts.contest(chats.iter().map(|chat| &**chat)));
+        assert!(group_chats(&chats, &contacts).merged.is_empty());
     }
 
     #[test]

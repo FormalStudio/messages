@@ -1,7 +1,7 @@
 //! The address book as a lookup: which contact owns a phone number or an email,
 //! however either side wrote it down.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::model::{Chat, Contact, GroupEvent, Handle, Message};
 
@@ -146,6 +146,9 @@ struct Entry {
 pub struct ContactIndex {
     entries: Vec<Entry>,
     by_address: AddressMap<usize>,
+    /// Numbers on a card without their country code that more than one of the
+    /// people in the chats could have. They name neither.
+    contested: HashSet<String>,
 }
 
 impl ContactIndex {
@@ -166,15 +169,29 @@ impl ContactIndex {
         self.entries.is_empty()
     }
 
-    /// The number on a card, written without its country code, that `address`
-    /// was matched to. More than one number can be.
-    pub(crate) fn matched_loosely(&self, address: &str) -> Option<&str> {
-        let own = canonical(address)?;
-        self.by_address.find(address).map(|(key, _)| key).filter(|key| *key != own)
+    /// What `contested` is with these chats.
+    pub(crate) fn contest<'a>(&self, chats: impl IntoIterator<Item = &'a Chat>) -> HashSet<String> {
+        let mut claims: HashMap<&str, HashSet<String>> = HashMap::new();
+        for handle in chats.into_iter().flat_map(|chat| &chat.participants) {
+            if let Some((card, _)) = self.by_address.find(&handle.address) {
+                claims.entry(card).or_default().extend(canonical(&handle.address).filter(|own| own != card));
+            }
+        }
+        claims.into_iter().filter(|(_, numbers)| numbers.len() > 1).map(|(card, _)| card.to_owned()).collect()
+    }
+
+    pub(crate) fn contested(&self) -> &HashSet<String> {
+        &self.contested
+    }
+
+    pub(crate) fn with_contested(&self, contested: HashSet<String>) -> Self {
+        Self { contested, ..self.clone() }
     }
 
     fn lookup(&self, address: &str) -> Option<&Entry> {
-        self.by_address.get(address).map(|&entry| &self.entries[entry])
+        let (card, &entry) = self.by_address.find(address)?;
+        let doubtful = self.contested.contains(card) && canonical(address).is_none_or(|own| own != card);
+        (!doubtful).then(|| &self.entries[entry])
     }
 
     /// The id of the contact that owns `address`.
@@ -193,6 +210,13 @@ impl ContactIndex {
     fn matches(&self, handle: &Handle) -> bool {
         let entry = self.lookup(&handle.address);
         handle.name.as_deref() == entry.map(|entry| entry.name.as_str()) && handle.avatar.as_deref() == entry.and_then(|entry| entry.avatar.as_deref())
+    }
+
+    pub(crate) fn named(&self, mut handle: Handle) -> Handle {
+        if !self.is_empty() {
+            self.label(&mut handle);
+        }
+        handle
     }
 
     fn label(&self, handle: &mut Handle) {

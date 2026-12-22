@@ -56,7 +56,9 @@ boundary again and pages on by offset until it is past it. An attachment can arr
 after its message without moving any date the sweep asks about, so every pass
 reads the loaded messages that are `attachment_pending` again by guid. Names are not part of a
 row either: `ContactIndex` (`contacts.rs`) labels rows as they enter the store
-and labels them all again when the address book changed.
+and labels them all again when the address book changed. A card's number without a
+country code that two people in the chats could have names neither of them
+(`ContactIndex::contested`), and grouping goes by the same lookup.
 
 chat.db keeps one chat per address, so one person can be two rows. The store
 folds one-to-one chats that share a contact (or an address) into one

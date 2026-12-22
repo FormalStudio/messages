@@ -1389,7 +1389,7 @@ impl MessagesStore {
                 self.inner.patch_chat(state, events, &guid, |chat| chat.unread = !read);
             }),
             TransportEvent::FaceTime { call_uuid, status, from, can_answer } => self.inner.update(|state, events| {
-                let from = from.as_ref().map(|handle| handle_name(handle).to_owned());
+                let from = from.map(|handle| handle_name(&self.inner.directory.read().named(handle)).to_owned());
                 if status == FaceTimeStatus::Ended {
                     if let Some(current) = &mut state.facetime {
                         if current.call_uuid == call_uuid && current.status != FaceTimeCallStatus::Ready {
@@ -1406,24 +1406,15 @@ impl MessagesStore {
     }
 
     fn set_contacts(&self, contacts: Vec<Contact>) {
-        let directory = Arc::new(ContactIndex::new(&contacts));
+        let directory = ContactIndex::new(&contacts);
         self.inner.update(|state, events| {
-            *self.inner.directory.write() = directory.clone();
             if *state.contacts != contacts {
                 state.contacts = Arc::new(contacts);
                 push_event(events, StoreEvent::Contacts);
             }
-            // Names are part of every row, so the ones already here take the new ones.
-            let chats = state.chats.iter().map(|chat| directory.relabel_chat(chat).map_or_else(|| chat.clone(), Arc::new)).collect();
-            self.inner.set_chats(state, events, chats);
-            for (chat_guid, list) in state.messages.iter_mut() {
-                for row in list.iter_mut() {
-                    if let Some(next) = directory.relabel_message(row) {
-                        push_event(events, StoreEvent::Thread(chat_guid.clone()));
-                        *row = Arc::new(next);
-                    }
-                }
-            }
+            let contested = directory.contest(state.chats.iter().map(|chat| &**chat));
+            self.inner.name_from(state, events, directory.with_contested(contested));
+            self.inner.regroup(state, events);
         });
     }
 
@@ -1939,6 +1930,12 @@ impl MessagesStore {
         // Refused, the thread is paged from its newest row again and may not reach back to here.
         request.commit(epoch, page.items, |_| reach);
         Ok(())
+    }
+
+    /// What the server finds, under the names the rest of the app shows.
+    pub async fn search_messages(&self, query: &str, filters: &crate::transport::SearchFilters) -> Result<Vec<Message>, TransportError> {
+        let found = self.inner.transport.search_messages(query, filters).await?;
+        Ok(found.into_iter().map(|message| self.inner.named_message(message)).collect())
     }
 
     pub fn apply_message(&self, message: Message, from_server: bool, silent: bool) {
@@ -3393,7 +3390,31 @@ impl Inner {
         true
     }
 
+    /// Names are part of every row, so the ones already here take those in `directory`.
+    fn name_from(&self, state: &mut AppState, events: &mut Vec<StoreEvent>, directory: ContactIndex) {
+        for chat in state.chats.iter_mut() {
+            if let Some(next) = directory.relabel_chat(chat) {
+                push_event(events, StoreEvent::Chat(chat.guid.clone()));
+                *chat = Arc::new(next);
+            }
+        }
+        for (chat_guid, list) in state.messages.iter_mut() {
+            for row in list.iter_mut() {
+                if let Some(next) = directory.relabel_message(row) {
+                    push_event(events, StoreEvent::Thread(chat_guid.clone()));
+                    *row = Arc::new(next);
+                }
+            }
+        }
+        *self.directory.write() = Arc::new(directory);
+    }
+
     fn regroup(&self, state: &mut AppState, events: &mut Vec<StoreEvent>) {
+        let known = self.directory.read().clone();
+        let contested = known.contest(state.chats.iter().map(|chat| &**chat));
+        if contested != *known.contested() {
+            self.name_from(state, events, known.with_contested(contested));
+        }
         let directory = self.directory.read().clone();
         let grouping = group_chats(&state.chats, &directory);
         if grouping == state.grouping {
@@ -5496,6 +5517,40 @@ mod tests {
                 assert_eq!(state.messages["g"][1].tapbacks[0].sender.as_ref().unwrap().name.as_deref(), Some(name));
                 assert!(events.contains(&StoreEvent::Contacts) && events.contains(&StoreEvent::Thread("g".into())));
             }
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_number_that_can_be_two_people_names_neither() {
+            let with = |guid: &str, address: &str| Chat { participants: vec![handle(address)], ..chat(guid, 1000) };
+            let transport = FakeTransport::new(vec![with("es", "+34612345678"), with("bare", "612345678")]);
+            transport.lock().messages.push(Message { sender: Some(handle("+34612345678")), ..message("es", "hi", 10, false) });
+            let card = Contact { id: "1".into(), name: "Marta".into(), addresses: vec!["612345678".into()], avatar: Some("/marta.jpg".into()) };
+            transport.lock().next_contacts = Some(vec![card]);
+            let store = started(&transport, StoreOptions { warm_chats: Some(0), ..options() }).await;
+            store.reconcile().await;
+            settle(&store).await;
+            let shown = |guid: &str| {
+                let state = store.state();
+                let who = &state.chat(guid).unwrap().participants[0];
+                (who.name.clone(), who.avatar.clone())
+            };
+            let said_by = || store.state().messages["es"][0].sender.as_ref().unwrap().name.clone();
+            let marta = (Some("Marta".to_owned()), Some("/marta.jpg".to_owned()));
+            assert_eq!((shown("es"), shown("bare"), said_by()), (marta.clone(), marta.clone(), marta.0.clone()));
+
+            // Now it can be someone in France as well.
+            transport.emit(TransportEvent::Chat(with("fr", "+33612345678")));
+            settle(&store).await;
+            assert_eq!((shown("es"), shown("fr"), said_by()), ((None, None), (None, None), None));
+            assert_eq!(shown("bare"), marta);
+            let state = store.state();
+            assert_eq!(conversation_guid(&state.grouping, "es"), "es");
+            drop(state);
+
+            transport.emit(TransportEvent::ChatRemoved { chat_guid: "fr".into() });
+            settle(&store).await;
+            assert_eq!((shown("es"), said_by()), (marta.clone(), marta.0));
             store.stop().await;
         }
     }

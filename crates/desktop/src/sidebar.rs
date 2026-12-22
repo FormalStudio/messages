@@ -224,7 +224,7 @@ impl Sidebar {
         let search = store.clone();
         crate::rt::spawn_for(
             cx.weak_entity(),
-            async move { search.transport().search_messages(&text, &filters).await },
+            async move { search.search_messages(&text, &filters).await },
             move |this, outcome, cx| {
                 if this.search_epoch != epoch {
                     return;
