@@ -44,8 +44,15 @@ navigation.
 "Since" is a row number of the Mac's message table (`AppState::cursor`), never a
 date: iCloud stores messages with their own old date hours or days later, and a
 date moves past them. A paged thread holds everything from its oldest row up to
-the cursor. When the table is a new one, or more than `REPAGE_ROWS` came in,
-every thread is marked as never paged and read again. Names are not part of a
+the cursor. When the table is a new one, or more than `REPAGE_ROWS` came in or
+changed, every thread is marked as never paged and read again (`repage_all`),
+and so are the group photos. A page and the sweep can cross: rows the sweep
+finds for a thread whose page is in flight are held in `Private.paging` and
+join it, and a page asked for before a `repage_all` is thrown away. `before` is
+a date and many rows can share one, so `page_before` asks for the boundary
+again and grows the page until it is past it. An attachment can arrive long
+after its message without moving any date the sweep asks about, so every pass
+reads the loaded messages that are `attachment_pending` again by guid. Names are not part of a
 row either: `ContactIndex` (`contacts.rs`) labels rows as they enter the store
 and labels them all again when the address book changed.
 
@@ -57,12 +64,19 @@ primary the sidebar lists and sends go to, `state.primary_of` and
 merged thread, unread and typing state. Message actions use the message's own
 `chatGuid`; conversation state (drafts, replying, editing) keys on the primary.
 
-Sends go through an outbox in the store: one at a time, in order, queued
-while the connection is down and flushed on reconnect. The queue travels in
+Sends go through an outbox in the store: one at a time and in order within a
+chat, queued while the connection is down and flushed on reconnect. The queue travels in
 the state cache with everything else, so a relaunch while offline puts the
 waiting rows back and sends them once the connection is up. A send the server
-refused (`TransportError`) fails at once; one the network dropped is retried
-a few times. The connection itself is retried with backoff until it comes up.
+refused (`TransportError::Server`) fails at once. One whose answer was lost may
+have gone out, so it is never simply sent again: the attempt is written to the
+cache before the POST, and a retry first reads the thread back to the time of
+that attempt (`find_sent`). Only a lookup that succeeded and found nothing
+allows another POST; a failed one keeps the send waiting. "Already queued"
+(`TransportError::Queued`) means the server is still at it, so the outbox polls
+until the server's own deadline without counting that as a failure. A message
+stands in for a send only when it was tried around then, with the same text and
+reply target, and nothing else fits. The connection itself is retried with backoff until it comes up.
 The reconcile sweep asks for ten messages at a time and keeps paging, so a
 long absence catches up progressively instead of in one request that hangs.
 It re-reads the open thread before the sweep, so what is on screen never waits
