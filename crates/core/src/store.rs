@@ -2461,7 +2461,7 @@ impl MessagesStore {
                 push_event(events, StoreEvent::Scheduled);
             }),
             Err(error) => {
-                self.inner.set_error(may_have_arrived(&error).then(|| SCHEDULE_UNCONFIRMED.to_owned()).unwrap_or_else(|| format!("Not scheduled: {error}")));
+                self.inner.set_error(if may_have_arrived(&error) { SCHEDULE_UNCONFIRMED.to_owned() } else { format!("Not scheduled: {error}") });
                 // Back in the composer, unless something else was typed there since.
                 if self.inner.state.read().drafts.get(chat_guid).is_none_or(String::is_empty) {
                     self.set_draft(chat_guid, text);
@@ -5459,7 +5459,7 @@ mod tests {
             store.send("d", "text", None);
             until("the text", || transport.lock().send_calls == ["text"]).await;
             settle(&store).await;
-            assert_eq!(transport.lock().prepare_calls, [slow.clone()]);
+            assert_eq!(transport.lock().prepare_calls, std::slice::from_ref(&slow));
 
             transport.lock().send_delay_ms = 60_000;
             tokio::time::sleep(PREPARE_LIMIT).await;
