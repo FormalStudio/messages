@@ -75,7 +75,7 @@ for core items and `apps/desktop/src/ui/` for UI items at that commit
 - [x] Incoming message in the open conversation sends a read receipt at once (store.ts:978-979)
 - [x] Message for an unknown chat fetches the chat (store.ts:980-985)
 - [x] An incoming message clears the typing bubble for every member (store.ts:986)
-- [x] Incoming notification hook for new messages and added tapbacks in unmuted chats, not for silent (sweep, page) applies (store.ts:873-876, 977)
+- [x] Incoming notification hook for new messages and added tapbacks in unmuted chats, not for silent (sweep, page) applies unless the message is under two minutes old and unread (store.ts:873-876, 977)
 - [x] Group events (itemType 1, 2, 3) mapped to rename, join, leave, photo (bluebubbles/map.ts:272-284)
 - [x] `error` code becomes "Not delivered (error N)" (bluebubbles/map.ts:634)
 

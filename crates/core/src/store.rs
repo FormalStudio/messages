@@ -305,6 +305,8 @@ const SWEEP_PAGE: u32 = 10;
 const REPAGE_ROWS: u64 = 500;
 /// Receipts and edits are looked up by the Mac's clock, which this one can run ahead of.
 const CLOCK_SLACK_MS: Millis = 2 * 60_000;
+/// A message a pass finds before the socket delivers it is still news when it is this young.
+const NEWS_MS: Millis = 2 * 60_000;
 const WARM_CHATS: usize = 40;
 /// Gap between background pages, so warming never crowds out a send or an open thread.
 const WARM_GAP_MS: u64 = 400;
@@ -3107,6 +3109,8 @@ impl Inner {
         }
         let newest_is_this = state.messages.get(&chat_guid).and_then(|list| list.last()).is_some_and(|newest| newest.guid == message.guid)
             && state.chat(&chat_guid).and_then(|chat| chat.last_message.as_ref()).is_none_or(|last| last.date <= message.date);
+        // A pass can find a message in the second before the socket delivers it, and the socket's copy is then no longer new.
+        let news = !silent || (message.date_read.is_none() && now_ms() - message.date < NEWS_MS);
         match state.chat(&chat_guid).cloned() {
             Some(chat) if newest_is_this => {
                 let primary = conversation_guid(&state.grouping, &chat_guid);
@@ -3126,7 +3130,7 @@ impl Inner {
                     row.last_activity = row.last_activity.max(message.date);
                     row.unread = unread;
                 });
-                if is_new && !message.from_me && from_server && !silent && !chat.muted {
+                if is_new && !message.from_me && from_server && news && !chat.muted {
                     let chat = state.chat(&chat_guid).cloned().unwrap_or(chat);
                     events.push(StoreEvent::Incoming(Incoming { chat, message: message.clone(), target: None }));
                 }
@@ -4014,6 +4018,21 @@ mod tests {
             transport.lock().messages.remove(1);
             store.reconcile().await;
             assert_eq!(texts(&store, "a"), ["row 0", "row 2"]);
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_pass_that_sees_a_new_message_before_the_socket_still_announces_it() {
+            let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
+            let store = paged(&transport).await;
+            let mut events = store.events();
+            let fresh = message("b", "hello", now_ms(), false);
+            transport.lock().messages.extend([message("b", "yesterday", now_ms() - 86_400_000, false), fresh.clone()]);
+            store.reconcile().await;
+            transport.emit(TransportEvent::Message(fresh));
+            settle(&store).await;
+            let announced = drain(&mut events).iter().filter(|event| matches!(event, StoreEvent::Incoming(_))).count();
+            assert_eq!(announced, 1);
             store.stop().await;
         }
 
