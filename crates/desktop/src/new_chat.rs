@@ -6,7 +6,6 @@ use messages_core::format::format_address;
 use nd::prelude::*;
 
 use crate::bridge;
-use crate::composer::save_images;
 use crate::root::Root;
 
 pub fn is_address(value: &str) -> bool {
@@ -118,26 +117,8 @@ impl NewChat {
         }
     }
 
-    /// Pasted, dropped or picked files and images.
-    pub fn stage(&mut self, media: &ComposerEvent, cx: &mut Context<Self>) {
-        if !self.busy {
-            self.draft.apply(media);
-        } else if let Some(store) = bridge::store(cx) {
-            store.report("Not attached: the message is already on its way".to_owned());
-        }
-        cx.notify();
-    }
-
     fn send(&mut self, cx: &mut Context<Self>) {
-        if self.busy || self.recipients.is_empty() {
-            return;
-        }
-        if self.draft.text.trim().is_empty() {
-            // The server starts a conversation with a text only.
-            if !self.draft.attachments.is_empty() {
-                self.error = Some("Write a message to start the conversation".to_owned());
-                cx.notify();
-            }
+        if self.busy || self.recipients.is_empty() || self.draft.text.trim().is_empty() {
             return;
         }
         let Some(store) = bridge::store(cx) else { return };
@@ -146,23 +127,10 @@ impl NewChat {
         self.busy = true;
         self.error = None;
         cx.notify();
-        let attachments = self.draft.attachments.clone();
         crate::rt::spawn_for(
             cx.weak_entity(),
-            async move {
-                let saved = save_images(messages_core::config::attachments_dir(), attachments).await;
-                let saved = saved.map_err(|error| {
-                    let why = format!("Not sent: the image could not be saved ({error})");
-                    store.report(why.clone());
-                    why
-                })?;
-                let chat = store.create_chat(&addresses, &text).await?;
-                for path in saved.into_iter().filter_map(|attachment| attachment.path) {
-                    store.send_attachment(&chat, &path, None);
-                }
-                Ok(())
-            },
-            |this, result: Result<(), String>, cx| {
+            async move { store.create_chat(&addresses, &text).await },
+            |this, result, cx| {
                 this.busy = false;
                 match result {
                     Ok(()) => {
@@ -332,12 +300,10 @@ impl Render for NewChat {
                         .disabled(self.busy)
                         .without_attach()
                         .on_event(cx.listener(move |this, e: &ComposerEvent, _, cx| {
-                            match e {
-                                ComposerEvent::Send => this.send(cx),
-                                ComposerEvent::Images(_) | ComposerEvent::Files(_) => this.stage(e, cx),
-                                _ => {
-                                    this.draft.apply(e);
-                                }
+                            if *e == ComposerEvent::Send {
+                                this.send(cx);
+                            } else {
+                                this.draft.apply(e);
                             }
                             cx.notify();
                         })),
@@ -350,101 +316,6 @@ impl Render for NewChat {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-    use std::time::{Duration, Instant};
-
-    use messages_core::config::Config;
-    use messages_core::demo::DemoTransport;
-    use messages_core::{MessagesStore, StoreOptions};
-    use nd::components::forms::PastedImage;
-    use nd::test::TestApp;
-    use nd::theme::{Preset, ThemeRegistry, ThemeState};
-
-    use crate::composer::tests::alone_in;
-
-    const GUID: &str = "iMessage;-;+15555550100";
-
-    /// The demo with a new message to someone unknown open.
-    fn open() -> (TestApp, MessagesStore, Entity<Root>, Entity<NewChat>) {
-        let mut app = TestApp::new();
-        app.set_global(ThemeState(ThemeRegistry::new(Preset::Adwaita)));
-        bridge::Bridge::install(&mut app);
-        let options = StoreOptions { reconcile_every_ms: Some(0), warm_chats: Some(0), ..StoreOptions::default() };
-        let store = MessagesStore::new(Arc::new(DemoTransport::new()), options, crate::rt::handle());
-        crate::rt::handle().block_on(store.start());
-        let shown = store.clone();
-        let window = app.open_window(nd::test::Size { width: 800., height: 600. }, |window, cx| {
-            cx.new(|cx| Root::with_store(Config { demo: true, ..Config::default() }, shown, window, cx))
-        });
-        bridge::set_store(&mut app, store.clone());
-        let root = window.root().clone();
-        root.update(&mut app, |root, cx| root.start_new_chat(cx));
-        let new_chat = root.read(&app).new_chat.clone().unwrap();
-        new_chat.update(&mut app, |this, cx| this.add("+15555550100".into(), None, cx));
-        (app, store, root, new_chat)
-    }
-
-    fn until(app: &mut TestApp, what: &str, done: impl Fn(&App) -> bool) {
-        let start = Instant::now();
-        while !done(app) {
-            assert!(start.elapsed() < Duration::from_secs(20), "still waiting for {what}");
-            std::thread::sleep(Duration::from_millis(5));
-            nd::system::run_pending(app);
-        }
-    }
-
-    fn pasted() -> ComposerEvent {
-        ComposerEvent::Images(vec![PastedImage { bytes: Arc::from(&b"pixels"[..]), mime: "image/png".into() }])
-    }
-
-    #[test]
-    fn what_is_attached_goes_after_the_first_message() {
-        let Some(dir) = alone_in("new_chat", "what_is_attached_goes_after_the_first_message") else { return };
-        let (mut app, store, root, new_chat) = open();
-        let file = dir.join("notes.txt");
-        std::fs::write(&file, b"notes").unwrap();
-        new_chat.update(&mut app, |this, cx| {
-            this.draft.text = "hello there".into();
-            this.draft.apply(&pasted());
-            this.draft.apply(&ComposerEvent::Files(vec![file]));
-            this.send(cx);
-        });
-        until(&mut app, "the conversation", |app| root.read(app).new_chat.is_none());
-        let state = store.state();
-        let mine: Vec<_> = state.messages[GUID].iter().filter(|row| row.from_me).collect();
-        assert_eq!(mine[0].text, "hello there");
-        let files: Vec<_> = mine.iter().flat_map(|row| &row.attachments).map(|file| file.name.clone()).collect();
-        assert!(files.len() == 2 && files[0].ends_with("Pasted image.png") && files[1] == "notes.txt", "{files:?}");
-    }
-
-    #[test]
-    fn what_cannot_go_stays_attached_and_says_why() {
-        let Some(dir) = alone_in("new_chat", "what_cannot_go_stays_attached_and_says_why") else { return };
-        let (mut app, store, root, new_chat) = open();
-        let file = dir.join("notes.txt");
-        std::fs::write(&file, b"notes").unwrap();
-        root.update(&mut app, |root, cx| root.attach_files(vec![file], cx));
-        new_chat.update(&mut app, |this, cx| {
-            this.draft.apply(&pasted());
-            this.send(cx);
-            assert_eq!(this.error.as_deref(), Some("Write a message to start the conversation"));
-        });
-
-        let images = messages_core::config::attachments_dir();
-        std::fs::create_dir_all(images.parent().unwrap()).unwrap();
-        std::fs::remove_dir_all(&images).ok();
-        std::fs::write(&images, b"").unwrap();
-        new_chat.update(&mut app, |this, cx| {
-            this.draft.text = "hello there".into();
-            this.send(cx);
-        });
-        until(&mut app, "the error", |app| !new_chat.read(app).busy);
-        let this = new_chat.read(&app);
-        let error = this.error.clone().unwrap_or_default();
-        assert!(error.starts_with("Not sent: the image could not be saved ("), "{error}");
-        assert_eq!((this.draft.text.as_ref(), this.draft.attachments.len()), ("hello there", 2));
-        assert!(store.state().chat(GUID).is_none());
-    }
 
     #[test]
     fn addresses_are_phone_numbers_or_emails() {
