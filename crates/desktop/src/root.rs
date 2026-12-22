@@ -164,7 +164,12 @@ impl Root {
     pub fn reload_config(&mut self, cx: &mut Context<Self>) {
         let settings = crate::settings::get(cx);
         crate::rt::spawn_for(cx.weak_entity(), messages_core::config::load_config(), move |this, config, cx| {
-            this.apply_config(settings.apply_to(config), cx);
+            let (config, problem) = settings.apply_to(config);
+            if crate::settings::agent_problem(cx) != problem {
+                cx.set_global(crate::settings::AgentProblem(problem));
+                cx.refresh_windows();
+            }
+            this.apply_config(config, cx);
         });
     }
 

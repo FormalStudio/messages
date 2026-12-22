@@ -221,6 +221,7 @@ pub struct SettingsWindow {
 impl Render for SettingsWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let adwaita = crate::ui::look(cx) == crate::ui::Look::Adwaita;
+        let problem = crate::settings::agent_problem(cx);
         let body = v_flex()
             .id("settings")
             .size_full()
@@ -228,6 +229,9 @@ impl Render for SettingsWindow {
             .gap_4()
             .p_4()
             .child(self.connect.clone())
+            .when_some(problem, |col, problem| {
+                col.child(label(problem).tone(LabelTone::Danger).wraps().id("agent-problem"))
+            })
             .child(settings_form::<MessagesSettings>());
         if adwaita {
             let frame = scaffold().toolbar(toolbar().title("Preferences")).content(body);

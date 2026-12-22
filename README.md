@@ -151,7 +151,8 @@ also holds per-chat pins and mutes):
 
 Environment overrides for the secrets: `MESSAGES_SERVER_PASSWORD`,
 `MESSAGES_AGENT_TOKEN`, `MESSAGES_KLIPY_KEY`, `MESSAGES_CANARYLLM_KEY`. The agent token can
-also come from a file, named by `agent_token_file` in `config.toml`.
+also come from a file, named by `agent_token_file` in `config.toml`. When that file is
+missing or empty the agent stays off and the settings window says why.
 
 The first launch after the GPUI build (app id `es.canarycoders.messages`) moves the server,
 agent and notification settings out of `config.json` into `config.toml`; caches stay where
