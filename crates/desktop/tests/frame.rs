@@ -256,8 +256,8 @@ fn sidebar_selection() {
     let pin = bounds(&host, window, &format!("pinned-{ALEX}")).unwrap();
     let end = shot(&mut cx, 5., "pinned");
     let y = (pin.origin.y + 12.) as u32 * scale;
-    assert_eq!(*end.get_pixel((pin.origin.x + 5.) as u32 * scale, y), ink);
-    assert_ne!(*end.get_pixel((pin.origin.x + pin.size.width + 2.) as u32 * scale, y), ink);
+    let tile = end.get_pixel((pin.origin.x + 5.) as u32 * scale, y);
+    assert_ne!(tile, end.get_pixel((pin.origin.x + pin.size.width + 2.) as u32 * scale, y));
 }
 
 fn main() {
@@ -317,6 +317,9 @@ fn main() {
             registry.set_os(os);
             // The app reads its own registry (`cx.theme()`), the backend draws from its copy.
             cx.update(|gcx| host.update(gcx, |app| nd::theme::update_registry(app, |r| *r = registry.clone())));
+            let theme = registry.window_theme(window.unwrap());
+            let tile = if preset == Preset::MacOs { theme.accent } else { theme.hover(theme.surface.sidebar) };
+            let accent = theme.accent;
             host.backend().set_theme(registry);
             cx.update(|gcx| host.update(gcx, |app| app.set_reduce_motion(true)));
             settle(&mut cx, &host);
@@ -351,7 +354,25 @@ fn main() {
                         })
                     });
                     settle(&mut cx, &host);
-                    assert!(centre(&host, window, &format!("pinned-{ALEX}")).is_some(), "Alex is pinned");
+                    let pin = bounds(&host, window, &format!("pinned-{ALEX}")).expect("Alex is pinned");
+                    let image = cx.capture_screenshot(host.window_handle(window).unwrap()).unwrap();
+                    let scale = image.width() as f32 / size.0;
+                    let check = |x: f32, y: f32, color: nd_gpui::gpui::Hsla| {
+                        let expected = color.to_rgb();
+                        let x = ((pin.origin.x + x) * scale) as u32;
+                        let y = ((pin.origin.y + y) * scale) as u32;
+                        let [r, g, b, _] = image.get_pixel(x, y).0;
+                        for (value, channel) in [(r, expected.r), (g, expected.g), (b, expected.b)] {
+                            assert!(
+                                (f32::from(value) - channel * 255.).abs() < 3.,
+                                "{preset:?} at {x},{y}: {r},{g},{b} vs {expected:?}"
+                            );
+                        }
+                    };
+                    check(1.5, pin.size.height / 2., tile);
+                    if preset == Preset::Fluent {
+                        check(pin.size.width / 2., pin.size.height - 3.5, accent);
+                    }
                 }
                 Scene::NewMessage => {
                     cx.update(|gcx| {

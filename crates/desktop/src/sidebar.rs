@@ -374,13 +374,13 @@ impl Sidebar {
         };
         let list_selection = theme.hover(theme.surface.sidebar);
         let native = cx.backend().retains_frames();
+        let fill = if look == ui::Look::Mac { theme.accent } else { list_selection };
+        let radius = if look == ui::Look::Mac { px(12.) } else { theme.radius.md };
         let cell = |chat: &Arc<Chat>| {
             let unread = store.as_ref().is_some_and(|s| conversation_unread(&s.state(), &chat.guid));
             let selected = self.selected.as_deref() == Some(chat.guid.as_str());
             let name = match chat.participants.first() {
-                Some(person) if !single && !chat.is_group && chat.display_name.is_none() => {
-                    given_name(person)
-                }
+                Some(person) if !single && !chat.is_group && chat.display_name.is_none() => given_name(person),
                 _ => chat_title(chat),
             };
             let guid = chat.guid.clone();
@@ -400,10 +400,17 @@ impl Sidebar {
                 .px_1()
                 .when(single, |cell| cell.flex_row().px_3().gap_3())
                 .relative()
-                .rounded(if look == ui::Look::Mac { px(12.) } else { theme.radius.md })
+                .rounded(radius)
                 .when(look == ui::Look::Adwaita && !selected, |cell| cell.hover(|style| style.bg(list_selection)))
                 .when(selected && native, |cell| cell.bg(theme.accent))
-                .when(selected && !native, |cell| cell.child(list_selection_target()))
+                .when(selected && !native, |cell| {
+                    cell.child(
+                        list_selection_target()
+                            .bg(fill)
+                            .rounded(radius)
+                            .when(look == ui::Look::Mac, |tile| tile.text_color(theme.accent_container.fg)),
+                    )
+                })
                 .on_tap(move |_, window, cx| Self::open(&guid, window, cx))
                 .context_menu(move |menu, _, _| chat_menu(menu, &menu_chat, true))
                 .child(div().relative().child(ui::chat_avatar(chat, picture)).when(unread, |cell| {
@@ -580,9 +587,7 @@ fn chat_row(guid: &str, selected: bool, cx: &mut App) -> AnyElement {
                 .gap_0p5()
                 .relative()
                 // The hairline under each row, from the text's edge, as Messages draws them.
-                .when(!selected, |col| {
-                    col.child(separator().absolute().bottom_0().left_0().right_0())
-                })
+                .when(!selected, |col| col.child(separator().absolute().bottom_0().left_0().right_0()))
                 .child(
                     h_flex()
                         .gap_1()
