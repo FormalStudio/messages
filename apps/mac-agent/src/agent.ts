@@ -5,7 +5,8 @@
  */
 
 import { randomBytes, timingSafeEqual } from 'node:crypto'
-import { mkdir, open, stat, writeFile } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { mkdir, open, rename, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { subscribeFindMy } from './findmy/feed'
@@ -32,13 +33,15 @@ interface AgentConfig {
 const configDir = path.join(homedir(), '.config', 'messages')
 const configPath = path.join(configDir, 'agent.json')
 
-async function readTokenFile(tokenFile: string): Promise<string> {
-  // Asked before it is opened, since opening a pipe waits for whoever writes to it.
-  if (!(await stat(tokenFile)).isFile()) throw new Error(`mac-agent: ${tokenFile} is not a regular file`)
-  const file = await open(tokenFile)
+/** `tokenFile` can be a link, as a secret manager leaves one. All that counts is what it opens. */
+export async function readTokenFile(tokenFile: string, me = process.getuid?.()): Promise<string> {
+  // Opening a pipe would wait for whoever writes to it.
+  const file = await open(tokenFile, constants.O_RDONLY | constants.O_NONBLOCK)
   try {
-    // Whoever can open a file that only its owner may is that owner.
-    if ((await file.stat()).mode & 0o077) throw new Error(`mac-agent: ${tokenFile} can be read by others, make it private (chmod 600)`)
+    const found = await file.stat()
+    if (!found.isFile()) throw new Error(`mac-agent: ${tokenFile} is not a regular file`)
+    if (found.uid !== me) throw new Error(`mac-agent: ${tokenFile} belongs to another user`)
+    if (found.mode & 0o077) throw new Error(`mac-agent: ${tokenFile} is open to others, make it private (chmod 600)`)
     const token = (await file.readFile('utf8')).trim()
     if (!token) throw new Error(`mac-agent: ${tokenFile} is empty`)
     return token
@@ -47,20 +50,36 @@ async function readTokenFile(tokenFile: string): Promise<string> {
   }
 }
 
+/** A file of its own takes the place of `file`, whose mode and readers would otherwise get to the new content. */
+async function replacePrivately(file: string, content: string): Promise<void> {
+  await mkdir(path.dirname(file), { recursive: true, mode: 0o700 })
+  const temp = `${file}.${randomBytes(6).toString('hex')}.tmp`
+  try {
+    const out = await open(temp, 'wx', 0o600)
+    try {
+      await out.writeFile(content)
+      await out.sync()
+    } finally {
+      await out.close()
+    }
+    await rename(temp, file)
+  } catch (error) {
+    await rm(temp, { force: true })
+    throw error
+  }
+}
+
 export async function loadOrCreateConfig(configPath: string): Promise<AgentConfig> {
   const file = Bun.file(configPath)
-  if (await file.exists()) {
-    const stored = (await file.json()) as Partial<AgentConfig>
-    // Thrown rather than replaced with a fresh token: no client would know that one, and launchd
-    // starts the agent again once the file is there.
-    const token = stored.tokenFile ? await readTokenFile(stored.tokenFile) : stored.token
-    if (token) return { token, port: stored.port ?? 1236, host: stored.host ?? '0.0.0.0', keepFindMyOpen: stored.keepFindMyOpen ?? true }
-  }
-  const config: AgentConfig = { token: randomBytes(32).toString('hex'), port: 1236, host: '0.0.0.0', keepFindMyOpen: true }
-  await mkdir(path.dirname(configPath), { recursive: true, mode: 0o700 })
-  // Bun.write takes a mode and does not apply it.
-  await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 })
-  console.log(`mac-agent: wrote a new config (with a fresh token) to ${configPath}`)
+  const stored = (await file.exists()) ? ((await file.json()) as Partial<AgentConfig>) : {}
+  const settings = { port: stored.port ?? 1236, host: stored.host ?? '0.0.0.0', keepFindMyOpen: stored.keepFindMyOpen ?? true }
+  // Thrown rather than replaced with a fresh token: no client would know that one, and launchd
+  // starts the agent again once the file is there.
+  const token = stored.tokenFile ? await readTokenFile(stored.tokenFile) : stored.token
+  if (token) return { token, ...settings }
+  const config: AgentConfig = { token: randomBytes(32).toString('hex'), ...settings }
+  await replacePrivately(configPath, `${JSON.stringify(config, null, 2)}\n`)
+  console.log(`mac-agent: wrote a config with a fresh token to ${configPath}`)
   return config
 }
 

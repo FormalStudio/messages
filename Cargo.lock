@@ -4278,6 +4278,7 @@ dependencies = [
  "nd-ui",
  "ndshell",
  "reqwest",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",

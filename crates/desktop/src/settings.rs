@@ -102,22 +102,37 @@ impl MessagesSettings {
     }
 }
 
+/// The file can be a link, as a secret manager leaves one. All that counts is what it opens.
 fn read_secret(file: &str) -> Result<String, String> {
     let unreadable = |error: std::io::Error| format!("cannot be read ({error})");
-    // Asked before it is opened, since opening a pipe waits for whoever writes to it.
-    if !std::fs::metadata(file).map_err(unreadable)?.is_file() {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // Opening a pipe would wait for whoever writes to it.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    let mut opened = options.open(file).map_err(unreadable)?;
+    let metadata = opened.metadata().map_err(unreadable)?;
+    if !metadata.is_file() {
         return Err("is not a regular file".to_owned());
     }
-    let mut opened = std::fs::File::open(file).map_err(unreadable)?;
-    // Whoever can open a file that only its owner may is that owner.
     #[cfg(unix)]
-    if std::os::unix::fs::PermissionsExt::mode(&opened.metadata().map_err(unreadable)?.permissions()) & 0o077 != 0 {
-        return Err("can be read by others, make it private (chmod 600)".to_owned());
-    }
+    only_mine(&metadata, rustix::process::geteuid().as_raw())?;
     let mut secret = String::new();
     std::io::Read::read_to_string(&mut opened, &mut secret).map_err(unreadable)?;
     let secret = secret.trim();
     if secret.is_empty() { Err("is empty".to_owned()) } else { Ok(secret.to_owned()) }
+}
+
+#[cfg(unix)]
+fn only_mine(file: &std::fs::Metadata, me: u32) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    if file.uid() != me {
+        return Err("belongs to another user".to_owned());
+    }
+    if file.mode() & 0o077 != 0 {
+        return Err("is open to others, make it private (chmod 600)".to_owned());
+    }
+    Ok(())
 }
 
 /// Why the Mac agent is off although it is set up, for the settings window.
@@ -274,19 +289,32 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_secret_is_a_file_only_its_owner_reads() {
-        let file = std::env::temp_dir().join(format!("messages-secret-{}", std::process::id()));
-        let read = || read_secret(&file.to_string_lossy());
+    fn a_secret_is_a_file_of_mine_that_nobody_else_reads() {
+        let dir = std::env::temp_dir().join(format!("messages-secret-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("make a directory");
+        let (file, link, pipe) = (dir.join("secret"), dir.join("link"), dir.join("pipe"));
+        let read = |file: &std::path::Path| read_secret(&file.to_string_lossy());
         write_secret(&file, "secret\n");
-        assert_eq!(read(), Ok("secret".to_owned()));
-        for mode in [0o644, 0o640, 0o660] {
-            set_mode(&file, mode);
-            assert!(read().is_err_and(|error| error.contains("read by others")), "{mode:o}");
+        std::os::unix::fs::symlink(&file, &link).expect("link to it");
+        for path in [&file, &link] {
+            assert_eq!(read(path), Ok("secret".to_owned()));
+            for mode in [0o644, 0o640, 0o660, 0o602] {
+                set_mode(&file, mode);
+                assert!(read(path).is_err_and(|error| error.contains("open to others")), "{mode:o}");
+            }
+            set_mode(&file, 0o400);
+            assert_eq!(read(path), Ok("secret".to_owned()));
         }
-        set_mode(&file, 0o400);
-        assert_eq!(read(), Ok("secret".to_owned()));
-        std::fs::remove_file(&file).ok();
+        let (metadata, me) = (std::fs::metadata(&file).expect("stat"), rustix::process::geteuid().as_raw());
+        assert_eq!(only_mine(&metadata, me), Ok(()));
+        assert!(only_mine(&metadata, me + 1).is_err_and(|error| error.contains("another user")));
+
         assert!(read_secret("/dev/null").is_err_and(|error| error.contains("regular file")));
+        assert!(read(&dir).is_err_and(|error| error.contains("regular file")));
+        let made = std::process::Command::new("mkfifo").arg("-m").arg("600").arg(&pipe).status().expect("run mkfifo");
+        assert!(made.success());
+        assert!(read(&pipe).is_err_and(|error| error.contains("regular file")));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The committed schema and the Nix options generated from it match this struct. Run with

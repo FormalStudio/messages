@@ -152,7 +152,8 @@ also holds per-chat pins and mutes):
 Environment overrides for the secrets: `MESSAGES_SERVER_PASSWORD`,
 `MESSAGES_AGENT_TOKEN`, `MESSAGES_KLIPY_KEY`, `MESSAGES_CANARYLLM_KEY`. The agent token can
 also come from a file, named by `agent_token_file` in `config.toml`. When that file is
-missing or empty the agent stays off and the settings window says why.
+missing, empty or not private (see below) the agent stays off and the settings window says
+why. A new token reaches the agent without a reconnect to the server.
 
 The first launch after the GPUI build (app id `es.canarycoders.messages`) moves the server,
 agent and notification settings out of `config.json` into `config.toml`; caches stay where
@@ -177,7 +178,9 @@ snapshots, and pins, mutes and GIF favorites synced across clients.
 To run it from a configuration manager, start `apps/mac-agent/src/agent.ts` with bun (it
 has no dependencies to install) and write `agent.json` yourself. `tokenFile` names a file
 that holds the token, so the same secret can go to `agent_token_file` on the clients. Both
-take it only from a regular file that nobody but its owner can read (mode 600 or 400). Over
+take it only from a regular file that belongs to the user they run as and gives nobody else
+any access (mode 600 or 400). The path can be a symlink, which is how some secret managers
+place a file: the link itself does not matter, the file it opens has to pass. Over
 Tailscale in userspace mode the agent only has to listen on loopback:
 
 ```json
