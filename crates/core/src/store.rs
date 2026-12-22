@@ -357,8 +357,8 @@ const TYPING_IDLE_MS: u64 = 3000;
 const TYPING_SHOWN_MAX_MS: u64 = 60_000;
 const CONNECT_RETRY_MS: u64 = 2000;
 const CONNECT_RETRY_MAX_MS: u64 = 30_000;
-/// How long the disk, or ffmpeg with a large GIF, gets to have an attachment ready.
-const PREPARE_LIMIT: Duration = Duration::from_secs(5 * 60);
+/// How long the disk, and ffmpeg with a large GIF, get to have an attachment ready. The rest of its chat waits as long.
+const PREPARE_LIMIT: Duration = Duration::from_secs(2 * 60);
 /// How often the deadline of a send whose fate is not known is looked at: a machine that slept has the wall clock move on alone.
 const SEND_POLL: Duration = Duration::from_secs(10);
 /// How long `stop` waits for the answer to a send that is on its way. Past it the
@@ -371,7 +371,7 @@ const DELETE_UNCONFIRMED: &str = "The Mac did not say whether it deleted this co
 const MAC_OTHER: &str = "another Mac or Apple Account is connected now";
 const MAC_SILENT: &str = "the Mac does not say which Apple Account it uses";
 const MAC_UNKNOWN: &str = "nothing says which Mac and Apple Account it was meant for";
-const SEND_UNPREPARED: &str = "Not sent: the file took too long to read. Try again, or delete it.";
+const FILE_SLOW: &str = "the file took too long to read";
 const SEND_UNCONFIRMED: &str = "The Mac did not confirm this message. Check the conversation before sending it again.";
 const DRAFT_SYNC_DEBOUNCE_MS: u64 = 2000;
 const EXPORT_MAX_MESSAGES: usize = 2000;
@@ -695,7 +695,7 @@ impl OutboxItem {
 
 /// What `flush_outbox` does next.
 enum Turn {
-    /// Has its file made ready, beside the queue.
+    /// Has its file read, beside the queue.
     Prepare(OutboxItem, PathBuf),
     Send(OutboxItem),
     /// Until something changes.
@@ -703,7 +703,7 @@ enum Turn {
     Rest,
 }
 
-/// The file of a queued attachment, None as long as it is not ready. Given up on when dropped.
+/// The file of a queued attachment, None as long as it is not read. Given up on when dropped.
 struct Preparation {
     task: AbortHandle,
     upload: Option<Upload>,
@@ -2633,33 +2633,24 @@ impl MessagesStore {
         }
     }
 
-    /// Has the file of `item` made ready on a task of its own: a disk that hangs keeps only
-    /// the chat it is for waiting, and not for ever.
+    /// Has the file of `item` read on a task of its own: a disk that hangs keeps only the
+    /// chat it is for waiting, and not for ever.
     fn prepare(&self, item: OutboxItem, path: PathBuf) {
         let store = self.clone();
         let mut private = self.inner.private.lock();
         let temp_guid = item.temp_guid.clone();
         let task = self.spawn_task(async move {
-            let ready = tokio::time::timeout(PREPARE_LIMIT, store.inner.transport.prepare_attachment(&path)).await;
-            let failed = match ready {
-                Ok(Ok(upload)) => {
+            let read = tokio::time::timeout(PREPARE_LIMIT, store.inner.transport.prepare_attachment(&path)).await;
+            match read.map_err(|_| FILE_SLOW.to_owned()).and_then(|read| read.map_err(|error| error.to_string())) {
+                Ok(upload) => {
                     if let Some(preparation) = store.inner.private.lock().preparations.get_mut(&item.temp_guid) {
                         preparation.upload = Some(upload);
                     }
-                    false
                 }
-                Ok(Err(error)) => {
-                    store.conclude(&item, SendState::never_left(error));
-                    true
+                Err(why) => {
+                    store.conclude(&item, SendState::never_left(why));
+                    store.inner.save_soon();
                 }
-                Err(_) => {
-                    store.conclude(&item, SendState::Failed { error: SEND_UNPREPARED.to_owned(), attempted: false });
-                    true
-                }
-            };
-            if failed {
-                store.inner.save_soon();
-                store.inner.private.lock().preparations.remove(&item.temp_guid);
             }
             store.inner.outbox_changed.notify_one();
         });
@@ -4582,7 +4573,7 @@ mod tests {
             if hangs {
                 std::future::pending::<()>().await;
             }
-            Upload::open(path).await.map_err(|error| TransportError::Unsent(error.to_string()))
+            Upload::read(path).await.map_err(|error| TransportError::Unsent(error.to_string()))
         }
 
         async fn send_attachment(&self, chat_guid: &str, upload: Upload, options: SendAttachmentOptions) -> TransportResult<Message> {
@@ -5312,7 +5303,7 @@ mod tests {
             until("the rest of the chat", || store.pending_sends() == 0).await;
             assert_eq!(transport.lock().send_calls, ["elsewhere", "after it"]);
             let failed = store.state().messages["a"].iter().find(|row| row.error.is_some()).cloned().unwrap();
-            assert_eq!(failed.error.as_deref(), Some(SEND_UNPREPARED));
+            assert_eq!(failed.error.as_deref(), Some(kept(FILE_SLOW).as_str()));
 
             transport.lock().hanging_files.clear();
             store.retry("a", &failed.guid);
@@ -6111,6 +6102,9 @@ mod tests {
             working: Option<String>,
             next: VecDeque<Fate>,
             sends: Vec<String>,
+            uploads: Vec<Vec<u8>>,
+            /// A file that is cut short once somebody asks who this is.
+            cuts: Option<PathBuf>,
             /// Who is signed in, `me` unless somebody else.
             account: Option<String>,
             /// The message at the row the app goes by, `first` unless it is another Mac.
@@ -6132,6 +6126,9 @@ mod tests {
                 let body = String::from_utf8_lossy(&request.body).into_owned();
                 let text = request.json()["message"].as_str().unwrap_or_default().to_owned();
                 self.sends.push(text.clone());
+                if request.path().ends_with("attachment") {
+                    self.uploads.push(request.body.clone());
+                }
                 if self.working.as_ref().is_some_and(|temp| body.contains(temp)) {
                     let message = "Message is already queued to be sent!";
                     return Response::json(400, json!({ "status": 400, "message": "Bad Request", "error": { "message": message } }));
@@ -6176,6 +6173,9 @@ mod tests {
                     "/api/v1/message/text" | "/api/v1/message/attachment" => shared.lock().send(request),
                     "/api/v1/server/info" => {
                         let account = shared.lock().account.clone().unwrap_or_else(|| "me".into());
+                        if let Some(file) = shared.lock().cuts.take() {
+                            std::fs::write(file, b"cut").unwrap();
+                        }
                         let host = shared.lock().host.clone().unwrap_or_else(|| "me@mac.home".into());
                         let account = (account != "nobody").then_some(account);
                         Response::json(200, json!({ "status": 200, "data": { "computer_id": host, "server_version": host, "detected_icloud": account } }))
@@ -6727,6 +6727,63 @@ mod tests {
             run_out(&store).await;
             assert_eq!((fixture.sends(), error(&store).as_deref()), (1, Some(SEND_UNCONFIRMED)));
             until("the disk", || std::fs::read_to_string(fixture.dir.join("cache/state.json")).unwrap().contains("unconfirmed")).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_file_is_all_read_before_the_send_begins() {
+            let fixture = Fixture::new([]).await;
+            let file = fixture.dir.join("clip.mov");
+            std::fs::write(&file, b"frames").unwrap();
+            let store = fixture.store().await;
+            fixture.mac.lock().cuts = Some(file.clone());
+            store.send_attachment("a", &file, None);
+            turn(&store).await;
+            let uploads = fixture.mac.lock().uploads.clone();
+            assert_eq!((uploads.len(), store.pending_sends(), error(&store)), (1, 0, None));
+            assert_eq!(std::fs::read(&file).unwrap(), b"cut");
+            assert!(uploads[0].windows(6).any(|part| part == b"frames"));
+            store.stop().await;
+        }
+
+        #[cfg(unix)]
+        #[tokio::test(start_paused = true)]
+        async fn a_file_that_hangs_halfway_holds_up_no_other_chat_and_fails() {
+            let fixture = Fixture::new([]).await;
+            let file = fixture.dir.join("clip.mov");
+            assert!(std::process::Command::new("mkfifo").arg(&file).status().unwrap().success());
+            let mut writer = std::fs::OpenOptions::new().read(true).write(true).open(&file).unwrap();
+            std::io::Write::write_all(&mut writer, b"fra").unwrap();
+            let store = fixture.store().await;
+            store.send_attachment("a", &file, None);
+            store.send("a", "after it", None);
+            store.send("b", "elsewhere", None);
+            until("the other chat", || store.pending_sends() == 2).await;
+            assert_eq!((fixture.mac.lock().sends.clone(), error(&store)), (vec!["elsewhere".to_owned()], None));
+            tokio::time::advance(PREPARE_LIMIT).await;
+            until("the rest of the chat", || store.pending_sends() == 0).await;
+            assert_eq!(fixture.mac.lock().sends, ["elsewhere", "after it"]);
+            assert_eq!(error(&store), Some(format!("Not sent: {FILE_SLOW}")));
+            // Lets the read end, which the runtime waits for.
+            drop(writer);
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_file_that_is_gone_or_too_large_fails_and_holds_up_nothing() {
+            for (name, why) in [("gone.mov", "No such file"), ("huge.mov", "larger than 250 MB")] {
+                let fixture = Fixture::new([]).await;
+                let file = fixture.dir.join(name);
+                if name == "huge.mov" {
+                    std::fs::File::create(&file).unwrap().set_len(crate::transport::UPLOAD_LIMIT + 1).unwrap();
+                }
+                let store = fixture.store().await;
+                store.send_attachment("a", &file, None);
+                store.send("a", "after it", None);
+                until("the rest of the chat", || store.pending_sends() == 0).await;
+                assert_eq!(fixture.mac.lock().sends, ["after it"]);
+                assert!(error(&store).is_some_and(|error| error.starts_with("Not sent") && error.contains(why)), "{:?}", error(&store));
+                store.stop().await;
+            }
         }
 
         #[tokio::test(start_paused = true)]

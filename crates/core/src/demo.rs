@@ -942,12 +942,12 @@ impl Transport for DemoTransport {
     }
 
     async fn prepare_attachment(&self, path: &Path) -> TransportResult<Upload> {
-        Upload::open(path).await.map_err(|error| TransportError::Unsent(error.to_string()))
+        Upload::read(path).await.map_err(|error| TransportError::Unsent(error.to_string()))
     }
 
     async fn send_attachment(&self, chat_guid: &str, upload: Upload, options: SendAttachmentOptions) -> TransportResult<Message> {
         let chat = self.inner.chat(chat_guid)?;
-        let Upload { path, length: bytes, .. } = upload;
+        let Upload { path, bytes } = upload;
         let name = options
             .name
             .clone()
@@ -966,7 +966,7 @@ impl Transport for DemoTransport {
                 guid: format!("demo-upload-{seq}"),
                 name,
                 mime: mime_for_path(&path),
-                bytes,
+                bytes: bytes.len() as u64,
                 width: None,
                 height: None,
                 measured: false,

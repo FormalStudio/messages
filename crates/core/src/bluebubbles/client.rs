@@ -1052,7 +1052,7 @@ fn service_name(service: Service) -> &'static str {
 }
 
 fn file_part(upload: Upload, name: String) -> reqwest::multipart::Part {
-    reqwest::multipart::Part::stream_with_length(upload.file, upload.length).file_name(name)
+    reqwest::multipart::Part::bytes(upload.bytes).file_name(name)
 }
 
 fn file_name(path: &Path) -> String {
@@ -1267,7 +1267,7 @@ impl Transport for BlueBubblesTransport {
 
     async fn prepare_attachment(&self, path: &Path) -> TransportResult<Upload> {
         let fitted = crate::image::fit_gif_for_send(path, &self.inner.attachments_dir).await;
-        Upload::open(&fitted).await.map_err(unreadable)
+        Upload::read(&fitted).await.map_err(unreadable)
     }
 
     async fn send_attachment(&self, chat_guid: &str, upload: Upload, options: SendAttachmentOptions) -> TransportResult<Message> {
@@ -1425,7 +1425,7 @@ impl Transport for BlueBubblesTransport {
     }
 
     async fn set_group_icon(&self, chat_guid: &str, path: &Path) -> TransportResult<()> {
-        let form = reqwest::multipart::Form::new().part("icon", file_part(Upload::open(path).await.map_err(unreadable)?, file_name(path)));
+        let form = reqwest::multipart::Form::new().part("icon", file_part(Upload::read(path).await.map_err(unreadable)?, file_name(path)));
         self.inner.request_within::<IgnoredAny>(reqwest::Method::POST, &format!("/chat/{}/icon", enc(chat_guid)), &[], Body::Form(form), TRANSFER_TIMEOUT).await?;
         self.inner.forget_chat_icon(chat_guid).await;
         Ok(())
