@@ -15,6 +15,8 @@ use crate::bridge::{Bridge, ConfigHandle, StoreHandle, Topic};
 use crate::ui::Look;
 use crate::{composer, connect, details, header, new_chat, sidebar, switcher, thread};
 
+const NO_CONVERSATION: &str = "Open a conversation first, then attach files";
+
 /// How long an error toast stays up.
 const TOAST_FOR: Duration = Duration::from_secs(6);
 /// Sidebar width at and above 900 pt of window; narrower windows get the compact one.
@@ -104,7 +106,7 @@ pub struct Root {
     sidebar: Entity<sidebar::Sidebar>,
     header: Entity<header::Header>,
     thread: Entity<thread::Thread>,
-    pub(crate) composer: Entity<composer::Composer>,
+    composer: Entity<composer::Composer>,
     details: Entity<details::Details>,
     connect: Entity<connect::Connect>,
     /// F12's frame overlay.
@@ -300,7 +302,15 @@ impl Root {
             new_chat.update(cx, |new_chat, cx| new_chat.refuse_attachments(cx));
             return;
         }
-        self.composer.update(cx, |composer, cx| composer.stage_files(paths, cx));
+        let Some(chat) = self.selected() else {
+            match self.store() {
+                Some(store) => store.report(NO_CONVERSATION.to_owned()),
+                None => self.show_toast(NO_CONVERSATION.to_owned(), cx),
+            }
+            cx.notify();
+            return;
+        };
+        self.composer.update(cx, |composer, cx| composer.stage_files_in(&chat, paths, cx));
     }
 
     fn open_chat(&mut self, guid: String, cx: &mut Context<Self>) {
@@ -356,13 +366,18 @@ impl Root {
     fn sync_toast(&mut self, cx: &mut Context<Self>) {
         let error = self.store().and_then(|store| store.state().error.clone());
         let Some(raw) = error else {
-            self.toast = None;
+            // Shown without a store too, so no store has it as its error.
+            self.toast.take_if(|(shown, _)| shown != NO_CONVERSATION);
             return;
         };
         if self.toast.as_ref().is_some_and(|(shown, _)| *shown == raw) {
             return;
         }
         tracing::warn!("transport: {raw}");
+        self.show_toast(raw, cx);
+    }
+
+    fn show_toast(&mut self, raw: String, cx: &mut Context<Self>) {
         self.toast = Some((raw.clone(), toast_text(&raw)));
         self.toast_epoch += 1;
         let epoch = self.toast_epoch;
@@ -1081,6 +1096,51 @@ mod tests {
         let root = window.root().read(&app);
         assert!(std::sync::Arc::ptr_eq(root.store().unwrap().transport(), running.transport()));
         assert_eq!(running.agent().unwrap().config().token, "new");
+    }
+
+    #[test]
+    fn a_file_needs_an_open_conversation() {
+        use nd::system::SystemEvent;
+        let mut app = nd::test::TestApp::new();
+        app.set_global(ThemeState(ThemeRegistry::new(Preset::Adwaita)));
+        Bridge::install(&mut app);
+        let window = app.open_window(nd::test::Size { width: 800., height: 600. }, |window, cx| {
+            cx.new(|cx| Root::with_config(Some(Config::default()), window, cx))
+        });
+        let root = window.root().clone();
+        let paths = vec![std::path::PathBuf::from("notes.txt")];
+        let opened = SystemEvent::OpenFiles(paths.clone());
+        let dropped = SystemEvent::FileDrop { window: window.id(), paths, position: None };
+        let staged = |app: &App| root.read(app).composer.read(app).draft.attachments.len();
+        let demo = Config { demo: true, ..Config::default() };
+        let store = build_store(&demo, crate::rt::handle(), None);
+        crate::rt::handle().block_on(store.start());
+        crate::rt::handle().block_on(store.select_chat(None));
+        let ready = StoreStatus::Ready { store: store.clone(), key: "demo".into() };
+        for status in [StoreStatus::Unconfigured, StoreStatus::Loading, ready] {
+            root.update(&mut app, |root, _| root.store = status);
+            for event in [&opened, &dropped] {
+                root.update(&mut app, |root, cx| root.clear_toast(cx));
+                crate::notify::event(event, &mut app);
+                root.update(&mut app, |_, cx| cx.notify());
+                app.run_until_idle();
+                let toast = root.read(&app).toast.as_ref().map(|(_, text)| text.to_string());
+                assert_eq!(toast.as_deref(), Some("Open a conversation first, then attach files"));
+                assert_eq!(staged(&app), 0);
+            }
+        }
+
+        root.update(&mut app, |root, cx| root.clear_toast(cx));
+        crate::bridge::set_store(&mut app, store.clone());
+        let chat = store.state().chats[0].guid.clone();
+        crate::rt::handle().block_on(store.select_chat(Some(&chat)));
+        for event in [&opened, &dropped] {
+            crate::notify::event(event, &mut app);
+        }
+        root.update(&mut app, |root, cx| root.composer.update(cx, |_, cx| cx.notify()));
+        app.run_until_idle();
+        assert_eq!(staged(&app), 2);
+        assert!(root.read(&app).toast.is_none());
     }
 
     #[test]

@@ -206,14 +206,14 @@ impl Composer {
         cx.notify();
     }
 
-    pub fn stage_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    fn stage_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         self.draft.apply(&ComposerEvent::Files(paths));
         cx.notify();
     }
 
     /// Stages `paths` in the draft of `chat`, where they were asked for, which need not be the
     /// open one any more.
-    fn stage_files_in(&mut self, chat: &str, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    pub fn stage_files_in(&mut self, chat: &str, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let Some(store) = bridge::store(cx) else { return };
         let conversation = |chat: &str| conversation_guid(&store.state().grouping, chat).to_owned();
         let chat = conversation(chat);

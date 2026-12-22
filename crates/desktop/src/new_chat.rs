@@ -359,10 +359,6 @@ mod tests {
             assert_eq!(this.error.as_deref(), Some("Send a message first, then attach files"));
             assert!(this.draft.attachments.is_empty());
         }
-
-        root.update(&mut app, |root, _| root.new_chat = None);
-        crate::notify::event(&opened, &mut app);
-        assert_eq!(root.read(&app).composer.read(&app).draft.attachments.len(), 1);
     }
 
     #[test]
