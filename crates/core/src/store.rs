@@ -366,6 +366,7 @@ const SEND_POLL: Duration = Duration::from_secs(10);
 /// How long `stop` waits for the answer to a send that is on its way. Past it the
 /// next store finds the send as one whose fate is not known.
 const STOP_GRACE: Duration = Duration::from_secs(5);
+const CACHE_UNREADABLE: &str = "What this computer had saved could not be read. Messages that were still waiting to be sent are lost.";
 const DELETED_ELSEWHERE: &str = "Not deleted: this conversation was deleted while another Mac or Apple Account was connected.";
 const DELETED_NOWHERE: &str = "Not deleted: the server does not say which Mac it is.";
 const DELETED_TOO_EARLY: &str = "Not deleted: there are new messages in this conversation.";
@@ -1094,7 +1095,11 @@ impl MessagesStore {
     /// Paints what the run before left on disk, and says whether there was a chat list in it.
     async fn restore(&self) -> bool {
         let cached = match &self.inner.options.cache {
-            Some(cache) => cache.load().await,
+            Some(cache) => cache.load().await.unwrap_or_else(|error| {
+                tracing::warn!("cache: {error}");
+                self.inner.set_error(CACHE_UNREADABLE.to_owned());
+                None
+            }),
             None => None,
         };
         let listed = cached.as_ref().is_some_and(|cached| !cached.chats.is_empty());
@@ -5750,7 +5755,7 @@ mod tests {
                     assert!(temps(&store).is_empty() && !store.state().messages.contains_key("a"));
                 }
                 store.stop().await;
-                let left = StateCache::new(&dir.join("cache")).load().await.unwrap();
+                let left = StateCache::new(&dir.join("cache")).load().await.unwrap().unwrap();
                 assert!(left.deleting.is_empty());
                 assert_eq!(left.outbox.len(), usize::from(refused));
             }
@@ -6430,6 +6435,46 @@ mod tests {
             store.send("a", "once", None);
             until("the verdict", || store.pending_sends() == 0).await;
             assert!(error(&store).unwrap().starts_with("Not sent"));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn what_waits_to_be_sent_or_deleted_outlives_the_rest_of_a_damaged_file() {
+            for damage in ["chats", "version"] {
+                let fixture = Fixture::new([Fate::AnswerLost]).await;
+                let store = fixture.store().await;
+                store.send("a", "left", None);
+                turn(&store).await;
+                store.handle(TransportEvent::Connection { status: ConnectionStatus::Offline, error: None });
+                store.send("a", "waiting", None);
+                store.handle(TransportEvent::Chat(chat("b", 1000)));
+                store.inner.stopped.store(true, Ordering::SeqCst);
+                store.delete_chat("b").await;
+                store.stop().await;
+                let file = fixture.dir.join("cache/state.json");
+                let mut state: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+                state[damage] = json!(9);
+                std::fs::write(&file, state.to_string()).unwrap();
+
+                let store = fixture.offline_store();
+                store.restore().await;
+                let states: Vec<bool> = store.inner.private.lock().outbox.iter().map(|item| matches!(item.state, SendState::Attempted { .. })).collect();
+                assert_eq!((states, store.pending_sends()), (vec![true, false], 2), "{damage}");
+                assert!(store.inner.private.lock().deleted("b") && store.state().error.is_none());
+                until("the disk", || fixture.on_disk() == ["left", "waiting"]).await;
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_file_nobody_can_read_is_not_passed_over_in_silence() {
+            let fixture = Fixture::new([]).await;
+            let store = fixture.store().await;
+            store.stop().await;
+            std::fs::write(fixture.dir.join("cache/state.json"), b"\0\0\0").unwrap();
+            let store = fixture.store().await;
+            assert_eq!(store.state().error.as_deref(), Some(CACHE_UNREADABLE));
+            store.send("a", "goes on", None);
+            turn(&store).await;
+            assert_eq!(fixture.mac.lock().sends, ["goes on"]);
         }
 
         #[tokio::test(start_paused = true)]
@@ -8527,7 +8572,7 @@ mod tests {
         store.stop().await;
 
         let cache = Arc::new(StateCache::new(&dir.join("cache")));
-        let known = guids_in(&cache.load().await.unwrap());
+        let known = guids_in(&cache.load().await.unwrap().unwrap());
         let options = StoreOptions { cache: Some(cache), warm_chats: Some(0), ..self::options() };
         let store = MessagesStore::new(transport.clone(), options, tokio::runtime::Handle::current());
         let mut events = store.events();

@@ -16,12 +16,15 @@ use crate::transport::RowCursor;
 
 const VERSION: u32 = 2;
 const MESSAGES_PER_CHAT: usize = 100;
+/// How often a disk that fails to read is asked, and how long apart.
+const READS: usize = 3;
+const READ_AGAIN: Duration = Duration::from_millis(200);
 const SAVE_DELAY: Duration = Duration::from_millis(2000);
 
 /// Same shape and file (`<cache_dir>/state.json`) already on disk from
 /// earlier installs. Rows are the store's own `Arc`s, so taking a snapshot
 /// copies pointers, not messages.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CachedState {
     /// `VERSION`, or 1 for one whose messages do not say which attachments are still to come.
@@ -55,6 +58,23 @@ pub struct CachedState {
     /// Messages announced last, which are not all among the rows.
     #[serde(default)]
     pub announced: Vec<String>,
+}
+
+/// What nobody but this machine has, whatever became of the rest of the file.
+#[derive(Deserialize)]
+struct Kept {
+    #[serde(default)]
+    outbox: Vec<crate::store::OutboxItem>,
+    #[serde(default)]
+    deleting: Vec<crate::store::PendingDeletion>,
+    #[serde(default)]
+    account: Option<ServerIdentity>,
+}
+
+impl From<Kept> for CachedState {
+    fn from(Kept { outbox, deleting, account }: Kept) -> Self {
+        Self { version: VERSION, synced_at: crate::store::now_ms(), outbox, deleting, account, ..Self::default() }
+    }
 }
 
 pub type Snapshot = Box<dyn FnOnce() -> CachedState + Send>;
@@ -103,27 +123,50 @@ impl StateCache {
         &self.shared.file
     }
 
-    /// None when missing, unparsable or the wrong version. A null attachment mime reads back as UNKNOWN_MIME.
-    pub async fn load(&self) -> Option<CachedState> {
-        let file = self.shared.file.clone();
-        let bytes = match tokio::fs::read(&file).await {
+    /// None when there is none. A null attachment mime reads back as UNKNOWN_MIME. One that
+    /// is damaged or from another version makes way for the next write and keeps only what
+    /// waits to be sent or deleted; the error is for when even that cannot be told.
+    pub async fn load(&self) -> std::io::Result<Option<CachedState>> {
+        let bytes = match self.read().await {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
-                tracing::warn!("cache: ignoring {}: {error}", file.display());
-                return None;
+                self.set_aside(&error).await;
+                return Err(error);
             }
         };
-        let parsed = tokio::task::spawn_blocking(move || serde_json::from_slice::<CachedState>(&bytes)).await.ok()?;
-        match parsed {
-            Ok(state) if state.version == VERSION => Some(state),
+        let parse = move || match serde_json::from_slice::<CachedState>(&bytes) {
+            Ok(state) if state.version == VERSION => Ok(state),
             // Without a cursor the threads are paged again, and what waits to be sent stays.
-            Ok(state) if state.version == 1 => Some(CachedState { cursor: None, ..state }),
-            Ok(_) => None,
-            Err(error) => {
-                tracing::warn!("cache: ignoring {}: {error}", file.display());
-                None
+            Ok(state) if state.version == 1 => Ok(CachedState { cursor: None, ..state }),
+            Ok(state) => Err((format!("version {}", state.version), serde_json::from_slice::<Kept>(&bytes))),
+            Err(error) => Err((error.to_string(), serde_json::from_slice::<Kept>(&bytes))),
+        };
+        match tokio::task::spawn_blocking(parse).await.map_err(std::io::Error::other)? {
+            Ok(state) => Ok(Some(state)),
+            Err((error, kept)) => {
+                self.set_aside(&error).await;
+                Ok(Some(kept?.into()))
             }
+        }
+    }
+
+    async fn read(&self) -> std::io::Result<Vec<u8>> {
+        let mut left = READS;
+        loop {
+            left -= 1;
+            match tokio::fs::read(&self.shared.file).await {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound && left > 0 => tokio::time::sleep(READ_AGAIN).await,
+                read => return read,
+            }
+        }
+    }
+
+    async fn set_aside(&self, error: &(dyn std::fmt::Display + Sync)) {
+        let file = &self.shared.file;
+        tracing::warn!("cache: setting {} aside: {error}", file.display());
+        if let Err(error) = tokio::fs::rename(file, file.with_extension("json.unreadable")).await {
+            tracing::warn!("cache: {error}");
         }
     }
 
@@ -290,20 +333,47 @@ mod tests {
                 "attachments": [{ "guid": "brand-logo", "name": "BrandLogoImage", "mime": null, "bytes": 40150, "isSticker": false, "hidden": false }] }] }
         });
         std::fs::write(dir.join("state.json"), serde_json::to_vec(&json).unwrap()).unwrap();
-        let loaded = StateCache::new(&dir).load().await.unwrap();
+        let loaded = StateCache::new(&dir).load().await.unwrap().unwrap();
         assert_eq!(loaded.messages["a"][0].attachments[0].mime, UNKNOWN_MIME);
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[tokio::test]
-    async fn ignores_a_missing_corrupt_or_foreign_file() {
+    #[tokio::test(start_paused = true)]
+    async fn a_file_it_cannot_use_makes_way_and_says_so_when_something_may_be_lost() {
         let dir = temp_dir("corrupt");
         let cache = StateCache::new(&dir);
-        assert!(cache.load().await.is_none());
+        let aside = dir.join("state.json.unreadable");
+        assert_eq!(cache.load().await.unwrap(), None);
+
         std::fs::write(cache.file(), b"{ not json").unwrap();
-        assert!(cache.load().await.is_none());
+        assert!(cache.load().await.is_err());
+        assert_eq!((std::fs::read(&aside).unwrap(), cache.file().exists()), (b"{ not json".to_vec(), false));
+
         std::fs::write(cache.file(), br#"{"version":3,"chats":[]}"#).unwrap();
-        assert!(cache.load().await.is_none());
+        let foreign = cache.load().await.unwrap().unwrap();
+        assert_eq!((foreign.version, foreign.chats.len(), foreign.outbox.len()), (VERSION, 0, 0));
+        assert!(foreign.synced_at > 0 && !cache.file().exists());
+
+        // A disk that fails: reading a directory does.
+        std::fs::create_dir(cache.file()).unwrap();
+        std::fs::remove_file(&aside).unwrap();
+        assert!(cache.load().await.is_err());
+        assert!(aside.is_dir() && !cache.file().exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_disk_that_fails_once_is_read_again() {
+        let dir = temp_dir("read-again");
+        let cache = StateCache::new(&dir);
+        std::fs::create_dir(cache.file()).unwrap();
+        let mend = async {
+            tokio::time::sleep(READ_AGAIN / 2).await;
+            std::fs::remove_dir(cache.file()).unwrap();
+            std::fs::write(cache.file(), br#"{"version":2,"syncedAt":7,"chats":[]}"#).unwrap();
+        };
+        let (read, ()) = tokio::join!(cache.load(), mend);
+        assert_eq!(read.unwrap().unwrap().synced_at, 7);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -320,10 +390,10 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(2100)).await;
         // The write itself runs on the blocking pool; flush waits it out.
         cache.flush().await;
-        assert_eq!(cache.load().await.unwrap().synced_at, 2);
+        assert_eq!(cache.load().await.unwrap().unwrap().synced_at, 2);
         cache.schedule(snapshot(3));
         cache.flush().await;
-        assert_eq!(cache.load().await.unwrap().synced_at, 3);
+        assert_eq!(cache.load().await.unwrap().unwrap().synced_at, 3);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

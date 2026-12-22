@@ -129,6 +129,7 @@ What happens in every state (`-` is nothing, "waits" is `Attempted` until its de
 | The disk refuses the write | Failed, never left | - | tried again later | tried again later | tried again later |
 | Crash or power cut | Queued | waits | waits | same | same |
 | Relaunch | Queued, in front of what was typed since | waits | waits, or confirmed when a cached row has its temp guid | same | same |
+| The state file cannot be read | kept when only the rest of the file is damaged or from another version, otherwise lost, and the user is told | same | same | same | same |
 | Quit, or another server or password | Queued | five seconds for the answer, then waits | waits | same | same |
 | Another agent url or token | - | - | - | - | - |
 | Try Again | not offered | not offered | not offered | a new send for the server there is now | same |
@@ -159,6 +160,8 @@ to another Mac nor another account on the same one drops the connection. The add
 says nothing, and of the name only what precedes the first dot counts, since the network
 the Mac is on decides the rest. A server that leaves out its Mac, or an account it named
 before, gets nothing (`Likeness::Silent`).
+A state file that cannot be used goes to `state.json.unreadable`, and of what was in it only
+the outbox, the deletions and the identity are taken over (`StateCache::load`).
 An entry without a state is from an older build and counts as attempted, one without an
 identity is left to the user. The rows of the table are tests in `store.rs`, `mod
 sending` (against a fake transport) and `mod outbox` (over HTTP, with a cache on disk).
