@@ -73,6 +73,7 @@ pub struct Sidebar {
     /// What the note row says when the list shows one.
     note: Option<(SharedString, Option<SharedString>)>,
     selected: Option<String>,
+    pending_selection: Option<(String, u64)>,
 }
 
 /// The sidebar's line for a chat's last message.
@@ -171,6 +172,7 @@ impl Sidebar {
             searching: false,
             note: None,
             selected: None,
+            pending_selection: None,
         }
     }
 
@@ -704,6 +706,13 @@ impl Render for Sidebar {
             }
             None => (Vec::new(), ConnectionStatus::Connecting, true, None, 0),
         };
+        let selected = match &self.pending_selection {
+            Some((guid, revision)) if *revision == Bridge::selection_revision(cx) => Some(guid.clone()),
+            _ => {
+                self.pending_selection = None;
+                selected
+            }
+        };
         if !people.is_empty() {
             crate::trace::once(&crate::trace::FIRST_ROWS, "conversation rows render");
         }
@@ -897,8 +906,12 @@ impl Render for Sidebar {
                     .selected_opt(active)
                     // Only the individual tiles can open a pinned chat.
                     .selectable(|item, _| !matches!(item, Item::Pinned | Item::ResultsHeader | Item::Note))
-                    .on_select(cx.listener(|_, e: &SelectEvent<Item>, window, cx| match &e.key {
-                        Item::Chat(guid) => Self::open(guid, window, cx),
+                    .on_select(cx.listener(|this, e: &SelectEvent<Item>, window, cx| match &e.key {
+                        Item::Chat(guid) => {
+                            this.pending_selection = Some((guid.clone(), Bridge::selection_revision(cx)));
+                            cx.notify();
+                            Self::open(guid, window, cx);
+                        }
                         Item::Pinned | Item::Result(_) | Item::ResultsHeader | Item::Note => {}
                     }))
                     .flex_1()
@@ -913,6 +926,45 @@ impl Render for Sidebar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidebar_keeps_the_clicked_row_until_the_store_selects_it() {
+        use nd::theme::{Preset, ThemeRegistry, ThemeState};
+        use nd::virtual_list::RowsSelected;
+
+        let mut app = nd::test::TestApp::new();
+        app.set_global(ThemeState(ThemeRegistry::new(Preset::MacOs)));
+        Bridge::install(&mut app);
+        let config = messages_core::config::Config { demo: true, ..Default::default() };
+        let runtime = crate::rt::handle();
+        let store = crate::root::build_store(&config, runtime.clone(), None);
+        let alex = "iMessage;-;+14155550134";
+        let family = "iMessage;+;chat240119384759";
+        runtime.block_on(async {
+            store.start().await;
+            store.select_chat(Some(alex)).await;
+        });
+        app.set_global(bridge::StoreHandle(Some(store.clone())));
+        let window = app.open_window(nd::test::Size { width: 320., height: 600. }, |window, cx| {
+            cx.new(|cx| Sidebar::new(window, cx))
+        });
+        let root = app.semantic_window(window.id()).unwrap().root;
+        let node = root.iter().find(|n| n.test_id.as_deref() == Some("chats")).unwrap().id;
+        let list = window.root().read(&app).list.clone();
+        let chat = |guid: &str| Item::Chat(guid.to_owned());
+        assert_eq!(list.selected(), [chat(alex)]);
+        app.emit(node, RowsSelected::new(vec![list.row_of(&chat(family)).unwrap()]));
+        assert_eq!(list.selected(), [chat(family)]);
+        Bridge::deliver(&mut app, Ok(messages_core::StoreEvent::ChatList));
+        app.run_until_idle();
+        assert_eq!(list.selected(), [chat(family)]);
+        for guid in [family, alex] {
+            runtime.block_on(store.select_chat(Some(guid)));
+            Bridge::deliver(&mut app, Ok(messages_core::StoreEvent::Selection));
+            app.run_until_idle();
+            assert_eq!(list.selected(), [chat(guid)]);
+        }
+    }
 
     #[test]
     fn a_multi_line_message_previews_as_one_line() {
