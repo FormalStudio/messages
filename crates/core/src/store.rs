@@ -597,6 +597,40 @@ impl OutboxItem {
     }
 }
 
+/// A page of `chat_guid` on its way.
+struct PageRequest<'a> {
+    store: &'a MessagesStore,
+    chat_guid: &'a str,
+}
+
+impl<'a> PageRequest<'a> {
+    fn new(store: &'a MessagesStore, chat_guid: &'a str) -> Self {
+        store.inner.private.lock().paging.entry(chat_guid.to_owned()).or_default().0 += 1;
+        Self { store, chat_guid }
+    }
+
+    fn epoch(&self) -> u64 {
+        self.store.inner.private.lock().paging_epoch
+    }
+}
+
+impl Drop for PageRequest<'_> {
+    fn drop(&mut self) {
+        let held = {
+            let mut private = self.store.inner.private.lock();
+            let Some((pages, _)) = private.paging.get_mut(self.chat_guid) else { return };
+            *pages -= 1;
+            if *pages > 0 {
+                return;
+            }
+            private.paging.remove(self.chat_guid).map(|(_, held)| held).unwrap_or_default()
+        };
+        if !held.is_empty() {
+            self.store.apply_swept(held);
+        }
+    }
+}
+
 /// What `apply_message` leaves to do once the write lock is released.
 #[derive(Default)]
 struct Followup {
@@ -646,6 +680,11 @@ struct Private {
     flushing: bool,
     /// Whether a pass has completed since the connection last came up.
     caught_up: bool,
+    /// Per chat with pages on their way: how many, and what the sweep found
+    /// meanwhile that only has a place once they are here.
+    paging: HashMap<String, (usize, Vec<Message>)>,
+    /// Moves on when every thread is to be paged again, which makes the pages asked for before it useless.
+    paging_epoch: u64,
     event_loop: Option<AbortHandle>,
     /// Asks the event loop to apply everything the transport has already queued.
     barrier: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
@@ -1375,10 +1414,16 @@ impl MessagesStore {
         Ok(0)
     }
 
-    /// Moves the cursor past rows nobody walked. The threads stay on screen and count as never paged.
+    /// Moves the cursor past rows nobody walked.
     fn follow_from(&self, latest: RowCursor) {
+        self.inner.state.write().cursor = Some(latest);
+        self.repage_all();
+    }
+
+    /// The threads stay on screen and count as never paged.
+    fn repage_all(&self) {
         self.inner.update(|state, events| {
-            state.cursor = Some(latest);
+            self.inner.private.lock().paging_epoch += 1;
             for (chat_guid, _) in state.has_older.drain() {
                 push_event(events, StoreEvent::Thread(chat_guid));
             }
@@ -1430,7 +1475,8 @@ impl MessagesStore {
     }
 
     /// Rows found out of thread order. One in front of what its thread holds, or
-    /// in a thread nobody paged, would leave a gap behind it; paging brings it.
+    /// in a thread nobody paged, would leave a gap behind it; paging brings it,
+    /// unless the page was asked for before the row was there: then it waits for that page.
     fn apply_swept(&self, messages: Vec<Message>) {
         self.inner.batch(|| {
             for message in messages {
@@ -1440,6 +1486,8 @@ impl MessagesStore {
                 };
                 if wanted {
                     self.apply_message(message, true, true);
+                } else if let Some((_, held)) = self.inner.private.lock().paging.get_mut(&message.chat_guid) {
+                    held.push(message);
                 }
             }
         });
@@ -1453,7 +1501,14 @@ impl MessagesStore {
             let state = self.inner.state.read();
             state.messages.get(chat_guid).into_iter().flatten().map(|row| row.guid.clone()).collect()
         };
-        let page = self.inner.transport.load_messages(chat_guid, LoadMessagesOptions { limit: self.page_size(), before: None }).await?;
+        let request = PageRequest::new(self, chat_guid);
+        let page = loop {
+            let epoch = request.epoch();
+            let page = self.inner.transport.load_messages(chat_guid, LoadMessagesOptions { limit: self.page_size(), before: None }).await?;
+            if request.epoch() == epoch {
+                break page;
+            }
+        };
         let floor = page.items.first().map(|message| message.date).filter(|_| page.has_more);
         let listed: HashSet<String> = page.items.iter().map(|message| message.guid.clone()).collect();
         self.inner.batch(|| {
@@ -1741,12 +1796,17 @@ impl MessagesStore {
     }
 
     async fn load_before(&self, chat_guid: &str, oldest: Millis) -> Result<(), TransportError> {
+        let request = PageRequest::new(self, chat_guid);
+        let epoch = request.epoch();
         let page = self.page_before(chat_guid, oldest).await?;
+        // The thread is paged from its newest row again, and may not reach back to here.
+        if request.epoch() != epoch {
+            return Ok(());
+        }
         self.inner.batch(|| {
             for message in page.items {
                 self.apply_message(message, true, true);
             }
-            // A pass that lost track of this thread meanwhile has it paged from its newest row again.
             self.inner.update(|state, events| {
                 if let Some(has_older) = state.has_older.get_mut(chat_guid) {
                     *has_older = page.has_more;
@@ -4556,6 +4616,33 @@ mod tests {
             assert_eq!(texts(&store, "b")[0], "row 10");
             store.load_older("b", true).await;
             assert_eq!(texts(&store, "b").len(), 61);
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_message_the_sweep_finds_during_the_first_page_is_kept() {
+            let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
+            let (store, page) = paging(&transport).await;
+            transport.lock().messages.extend([message("b", "just now", now_ms(), false), message("b", "ancient", 1, false)]);
+            store.reconcile().await;
+            assert_eq!(store.state().cursor.as_ref().unwrap().row, 62);
+            page.await.unwrap();
+            assert_eq!(texts(&store, "b").last().unwrap(), "just now");
+            assert_eq!(texts(&store, "b")[0], "row 10");
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_page_from_before_the_threads_were_reset_is_asked_for_again() {
+            let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
+            let (store, page) = paging(&transport).await;
+            for index in 0..REPAGE_ROWS as i64 + 1 {
+                transport.lock().messages.push(message("a", "flood", 5000 + index, false));
+            }
+            transport.lock().messages.push(message("b", "just now", now_ms(), false));
+            store.reconcile().await;
+            page.await.unwrap();
+            assert_eq!(texts(&store, "b").last().unwrap(), "just now");
             store.stop().await;
         }
 
