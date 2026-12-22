@@ -3402,36 +3402,37 @@ impl Inner {
                 message
             }
         };
-        if is_new {
-            self.private.lock().forced_unread.remove(&chat_guid);
-        }
+        let (read, marked_unread) = {
+            let mut private = self.private.lock();
+            // A page of old rows says nothing about a chat marked unread here.
+            if is_new && !silent {
+                private.forced_unread.remove(&chat_guid);
+            }
+            // One the socket brings now was not here to be read, however late it is.
+            let read_here = silent && private.read_locally.get(&chat_guid).is_some_and(|read_at| message.date <= *read_at);
+            (message.date_read.is_some() || read_here, private.forced_unread.contains(&chat_guid))
+        };
         let newest_is_this = state.messages.get(&chat_guid).and_then(|list| list.last()).is_some_and(|newest| newest.guid == message.guid)
             && state.chat(&chat_guid).and_then(|chat| chat.last_message.as_ref()).is_none_or(|last| last.date <= message.date);
-        // A pass can find a message in the second before the socket delivers it, and the socket's copy is then no longer new.
-        let news = !silent || (message.date_read.is_none() && now_ms() - message.date < NEWS_MS);
+        // A pass can find a message in the second before the socket delivers it, and the
+        // socket's copy is then no longer new. The chat list can also be ahead of a burst,
+        // so being the newest is not asked of a message this young.
+        let news = is_new && from_server && !message.from_me && !read && ((!silent && newest_is_this) || now_ms() - message.date < NEWS_MS);
         match state.chat(&chat_guid).cloned() {
-            Some(chat) if newest_is_this => {
+            Some(_) if newest_is_this => {
                 let primary = conversation_guid(&state.grouping, &chat_guid);
                 let selected_and_visible = state.selected_chat.as_deref() == Some(primary)
                     && self.private.lock().engaged.as_ref().is_some_and(|(engaged, at)| engaged == primary && at.elapsed() < ENGAGED_FOR);
-                // A read date on the newest incoming message means it was read on another device; the dot goes without waiting for the sweep.
-                let read_elsewhere = !message.from_me && message.date_read.is_some();
-                let unread = if is_new && !message.from_me && !selected_and_visible {
-                    true
-                } else if selected_and_visible || read_elsewhere {
-                    false
-                } else {
-                    chat.unread
-                };
                 self.patch_chat(state, events, &chat_guid, |row| {
                     row.last_message = Some((*message).clone());
                     row.last_activity = row.last_activity.max(message.date);
-                    row.unread = unread;
+                    if selected_and_visible {
+                        row.unread = false;
+                    } else if !message.from_me && (is_new || read) {
+                        // Read on another device, it takes the dot away without waiting for the sweep.
+                        row.unread = !read || marked_unread;
+                    }
                 });
-                if is_new && !message.from_me && from_server && news && !chat.muted {
-                    let chat = state.chat(&chat_guid).cloned().unwrap_or(chat);
-                    events.push(StoreEvent::Incoming(Incoming { chat, message: message.clone(), target: None }));
-                }
                 // The chat is already flagged read by now, so `mark_read` would skip it; tell the server directly.
                 if is_new && !message.from_me && selected_and_visible && from_server {
                     followup.read_receipt = Some(chat_guid.clone());
@@ -3439,6 +3440,9 @@ impl Inner {
             }
             None if from_server => followup.fetch_chat = Some(chat_guid.clone()),
             _ => {}
+        }
+        if let Some(chat) = state.chat(&chat_guid).filter(|chat| news && !chat.muted) {
+            events.push(StoreEvent::Incoming(Incoming { chat: chat.clone(), message: message.clone(), target: None }));
         }
         if is_new && !message.from_me {
             for member in conversation_members(&state.grouping, &chat_guid) {
@@ -4772,6 +4776,46 @@ mod tests {
             settle(&store).await;
             let announced = drain(&mut events).iter().filter(|event| matches!(event, StoreEvent::Incoming(_))).count();
             assert_eq!(announced, 1);
+            store.stop().await;
+        }
+
+        fn announced(events: &mut broadcast::Receiver<StoreEvent>) -> Vec<String> {
+            let incoming = drain(events).into_iter().filter_map(|event| if let StoreEvent::Incoming(incoming) = event { Some(incoming.message.text.clone()) } else { None });
+            incoming.collect()
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn announces_every_message_of_a_burst_the_chat_list_was_ahead_of() {
+            let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
+            let store = paged(&transport).await;
+            let mut events = store.events();
+            let now = now_ms();
+            let burst = [message("b", "one", now, false), message("b", "two", now + 1, false), message("b", "answered on the phone", now + 2, true)];
+            transport.lock().messages.extend(burst);
+            store.reconcile().await;
+            assert_eq!(announced(&mut events), ["one", "two"]);
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn paging_a_thread_leaves_what_was_read_or_marked_unread_as_it_was() {
+            let transport = FakeTransport::new(vec![chat("a", 3000), chat("b", 2000), chat("c", 1000)]);
+            let store = started(&transport, StoreOptions { warm_chats: Some(0), ..options() }).await;
+            let now = now_ms();
+            let on_phone = Message { date_read: Some(now), ..message("c", "read on the phone", now, false) };
+            transport.lock().messages.extend([message("b", "read here", now, false), on_phone]);
+            store.inner.private.lock().read_locally.insert("b".into(), now);
+            let mut events = store.events();
+            store.load_older("b", true).await;
+            store.load_older("c", true).await;
+            assert_eq!(announced(&mut events), [""; 0]);
+            assert!(!unread(&store, "b") && !unread(&store, "c"));
+
+            store.inner.update(|state, _| state.messages.clear());
+            store.repage_all();
+            store.mark_unread("c").await;
+            store.load_older("c", true).await;
+            assert!(unread(&store, "c"));
             store.stop().await;
         }
 
