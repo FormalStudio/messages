@@ -376,7 +376,7 @@ impl Sidebar {
         };
         let list_selection = theme.hover(theme.surface.sidebar);
         let native = cx.backend().retains_frames();
-        let fill = if look == ui::Look::Mac { theme.accent } else { list_selection };
+        let fill = if look == ui::Look::Mac { theme.accent_fill } else { list_selection };
         let radius = if look == ui::Look::Mac { px(12.) } else { theme.radius.md };
         let cell = |chat: &Arc<Chat>| {
             let unread = store.as_ref().is_some_and(|s| conversation_unread(&s.state(), &chat.guid));
@@ -388,7 +388,7 @@ impl Sidebar {
             let guid = chat.guid.clone();
             let menu_chat = chat.clone();
             let name_color = match look {
-                ui::Look::Mac if selected && native => theme.accent_container.fg,
+                ui::Look::Mac if selected && native => theme.text.on_accent,
                 ui::Look::Mac => theme.text.secondary,
                 _ => theme.text.primary,
             };
@@ -404,13 +404,14 @@ impl Sidebar {
                 .relative()
                 .rounded(radius)
                 .when(look == ui::Look::Adwaita && !selected, |cell| cell.hover(|style| style.bg(list_selection)))
-                .when(selected && native, |cell| cell.bg(theme.accent))
+                .when(selected && native, |cell| cell.bg(fill))
                 .when(selected && !native, |cell| {
                     cell.child(
                         list_selection_target()
                             .bg(fill)
                             .rounded(radius)
-                            .when(look == ui::Look::Mac, |tile| tile.text_color(theme.accent_container.fg)),
+                            .when(look == ui::Look::Mac, |tile| tile.text_color(theme.text.on_accent))
+                            .when(single, |tile| tile.text_color(theme.text.primary)),
                     )
                 })
                 .on_tap(move |_, window, cx| Self::open(&guid, window, cx))

@@ -3,5 +3,10 @@
 //! token and on text under WCAG contrast.
 
 fn main() {
-    nd::audit::Audit::new("messages", messages::app).window("main", |cx| messages::open_demo(cx).id()).run()
+    nd::audit::Audit::new("messages", messages::app)
+        .window("main", |cx| messages::open_demo(cx).id())
+        .window("selected-pin", |cx| {
+            messages::open_demo_with(cx, messages::DEFAULT_SIZE, Some("iMessage;+;chat550193847261")).id()
+        })
+        .run()
 }

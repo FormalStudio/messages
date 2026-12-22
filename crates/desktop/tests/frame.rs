@@ -318,7 +318,7 @@ fn main() {
             // The app reads its own registry (`cx.theme()`), the backend draws from its copy.
             cx.update(|gcx| host.update(gcx, |app| nd::theme::update_registry(app, |r| *r = registry.clone())));
             let theme = registry.window_theme(window.unwrap());
-            let tile = if preset == Preset::MacOs { theme.accent } else { theme.hover(theme.surface.sidebar) };
+            let tile = if preset == Preset::MacOs { theme.accent_fill } else { theme.hover(theme.surface.sidebar) };
             let accent = theme.accent;
             host.backend().set_theme(registry);
             cx.update(|gcx| host.update(gcx, |app| app.set_reduce_motion(true)));
