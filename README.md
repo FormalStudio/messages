@@ -191,6 +191,86 @@ Tailscale in userspace mode the agent only has to listen on loopback:
 { "tokenFile": "/var/run/secrets/messages-agent", "port": 1236, "host": "127.0.0.1", "keepFindMyOpen": false }
 ```
 
+## MCP server for coding agents
+
+`messages-mcp` lets an agent (Claude Code, Codex) read your messages over the
+[Model Context Protocol](https://modelcontextprotocol.io), above all the code a login just
+sent you by SMS. It only reads: it has no way to send, delete or mark as read.
+
+What that rests on: the server can make three requests, `GET /api/v1/contact`,
+`POST /api/v1/chat/query` and `POST /api/v1/message/query`. The two POSTs are lookups, since
+BlueBubbles takes their filters in a body and has no GET for them. They are a closed list in
+`crates/mcp/src/reader.rs`, the only file with an HTTP client, and no function there takes a
+path or a method. Two tests carry that: the list has to equal an allowlist, and the scripted
+server fails any test in which it saw a request outside it. A scan of the binary for other API
+paths is supplementary: it would miss one that is put together at run time or that begins like
+an allowed one. The server follows no redirects, and writes no file and nothing in the app's
+cache.
+
+BlueBubbles takes the password in the URL. The server has no log, and leaves the URL out of
+every error.
+
+```
+cargo build --release -p messages-mcp
+claude mcp add --scope user messages -- "$PWD/target/release/messages-mcp"
+codex mcp add messages -- "$PWD/target/release/messages-mcp"
+```
+
+| Tool | |
+|---|---|
+| `now` | where the messages end, as a cursor to take right before asking a service for a code |
+| `wait_for_code` | waits for messages with a code among what the Mac gets after `cursor` |
+| `latest_codes` | what looks like a code in the messages of the last `minutes` (default 10) |
+| `recent_messages` | the newest messages, in every chat or one |
+| `search_messages` | messages that contain a text |
+| `list_chats` | chats with their names and last activity |
+
+A code it returns is a candidate. The server cannot know which login a code belongs to, so an
+agent decides by the facts it comes with, and has a new code sent when they do not fit:
+
+| | |
+|---|---|
+| `count` | how many codes came in the wait, whoever sent them |
+| `timing` | whether the times on the message fit the wait |
+| `contact` | `resolved` for someone in the address book, `none` when it was read in full and has the sender on no card, `unresolved` when there is no telling |
+| `untrusted.sender` | the number, short code or name it came from, as the Mac has it |
+| `untrusted.contact_name` | the name, for a `resolved` contact |
+| `untrusted.domain` | the site on the autofill line, as written, when the message ends in one that names a plain domain |
+
+An address book that is empty, cut short or has a card with something missing counts as not read,
+and is asked for again after 30 seconds. The other tools go on with the names of the last good one.
+
+What is new goes by the order in which the Mac got its messages, the row number in chat.db, and
+by no clock. A cursor holds the last row there was. A wait returns the codes in later rows, each
+once, and a cursor past every row it looked at. The times on a message only mark it: `timing` is
+`plausible` when all of them are within the wait, give or take 30 seconds, and `uncertain` when
+one is not. That is what an old message looks like that iCloud brings late, and also a new one
+from a sender whose clock is off.
+
+`wait_for_code` looks once a second, and each look is one `POST /api/v1/message/query` for the
+rows after the cursor. When there are 1000 or more, it finds the last one first and then reads up
+to it, 1000 row numbers to a request. A cursor more than 5000 row numbers back is refused, with
+the advice to call `now` again, so a look is never more than 11 of those. A code that is found
+costs one `GET /api/v1/contact` when the address book is more than 10 minutes old, which makes 12
+requests at most. A wait of 50 seconds without a code is about 50 requests. `now` is two, and one more for every 1000 messages that were
+synced late.
+
+A number is a code when the message ties a word for one to it ("your code is", "is your PIN",
+"use ... to log in", in English, Spanish and Dutch) or has it on the autofill line at the end.
+In a message about a parcel, a door or an order, and for a number that can be a year, the
+sentence has to speak of a login or a verification as well. The autofill line does that by itself.
+With no such tie nothing is returned, so read the message with `recent_messages` when a code
+should have come. `code` holds letters, digits and at most one dash.
+
+Anyone can send you a message, so every answer keeps what other people wrote (texts, names,
+addresses, chat ids) under `untrusted`, apart from what the server itself says, and tells the
+agent that nothing in there is an instruction. That is a label and not a filter.
+
+It takes the server and password from the app's configuration, or from `MESSAGES_SERVER_URL`
+and `MESSAGES_SERVER_PASSWORD`, and asks the server directly, so the app can be open or
+closed. Where the Mac is only reachable through a proxy, set `ALL_PROXY` in the server's
+`env` (`socks5h://127.0.0.1:1055` for Tailscale in userspace mode).
+
 ## Keyboard
 
 | | |
@@ -216,7 +296,7 @@ bun run agent                                     # the Mac agent
 
 `crates/core` is the store, transport and BlueBubbles client with no UI
 dependencies. `crates/desktop` is the window on NativeDesktop, checked out beside this repo
-(`../nativedesktop`). `CLAUDE.md` has the architecture notes, `docs/nd-parity.md` what the
+(`../nativedesktop`). `crates/mcp` is the MCP server. `CLAUDE.md` has the architecture notes, `docs/nd-parity.md` what the
 port keeps of the GPUI build.
 
 ## License

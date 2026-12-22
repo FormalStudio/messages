@@ -65,6 +65,8 @@ pub struct Response {
     pub missing: usize,
     /// Keeps the connection open and says nothing.
     pub silent: bool,
+    /// The server's clock, as an HTTP date.
+    pub date: Option<String>,
 }
 
 impl Response {
@@ -73,7 +75,7 @@ impl Response {
     }
 
     pub fn bytes(status: u16, body: &[u8]) -> Self {
-        Response { status, content_type: "application/octet-stream", body: body.to_vec(), location: None, missing: 0, silent: false }
+        Response { status, content_type: "application/octet-stream", body: body.to_vec(), location: None, missing: 0, silent: false, date: None }
     }
 
     /// Hangs up without answering.
@@ -131,11 +133,12 @@ async fn listen(keep_alive: bool, answer: impl Fn(&Request) -> Response + Send +
                         return;
                     }
                     let head = format!(
-                        "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}{}\r\n",
+                        "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}{}{}\r\n",
                         response.status,
                         response.content_type,
                         response.body.len() + response.missing,
                         response.location.map(|to| format!("Location: {to}\r\n")).unwrap_or_default(),
+                        response.date.map(|date| format!("Date: {date}\r\n")).unwrap_or_default(),
                         if keep_alive { "" } else { "Connection: close\r\n" }
                     );
                     let _ = socket.write_all(head.as_bytes()).await;
