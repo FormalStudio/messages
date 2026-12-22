@@ -8161,6 +8161,33 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
+        async fn a_row_older_than_what_was_read_here_announces_nothing() {
+            let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
+            let store = started(&transport, StoreOptions { warm_chats: Some(0), ..options() }).await;
+            let mut events = store.events();
+            let now = now_ms();
+            transport.lock().messages.extend((0..i64::from(PAGE)).map(|n| message("b", "read here", now - 50_000 + n, false)));
+            store.open_chat("b").await;
+            settle(&store).await;
+            assert!(!unread(&store, "b"));
+            store.select_chat(Some("a")).await;
+            // The poll gets to one of them before the rows that were read, and to one after.
+            {
+                let messages = &mut transport.lock().messages;
+                messages.insert(messages.len() - PAGE as usize, message("b", "outside the page", now - 60_000, false));
+                messages.push(message("b", "outside the page", now - 60_000, false));
+            }
+            for _ in 0..2 {
+                store.look_for_rows().await;
+                store.reconcile().await;
+                settle(&store).await;
+            }
+            assert_eq!(announced(&mut events), [""; 0]);
+            assert!(!unread(&store, "b"));
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
         async fn what_waited_for_its_chat_too_long_is_no_news() {
             let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
             let store = started(&transport, StoreOptions { warm_chats: Some(0), ..options() }).await;
