@@ -974,8 +974,8 @@ impl Render for Root {
                 .toasts(toasts)
                 .on_dismiss(cx.listener(|this, _: &ToastDismissed, _, cx| this.clear_toast(cx))),
         );
-        let root = if adwaita { adwaita_window(root, overlay) } else { root.overlay(overlay) };
-        self.actions(root, cx)
+        let root = self.actions(root.overlay(overlay), cx);
+        if adwaita { adwaita_window(root) } else { root.into_any_element() }
     }
 }
 

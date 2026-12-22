@@ -135,9 +135,13 @@ pub enum ScheduleWhen {
     Pick,
 }
 
-pub fn adwaita_window(frame: Scaffold, overlay: Div) -> Scaffold {
-    frame
-        .overlay(overlay.child(window_controls()))
+pub fn adwaita_window(frame: Scaffold) -> AnyElement {
+    // A scaffold overlay starts below a single header bar. The controls belong to the window.
+    div()
+        .size_full()
+        .relative()
+        .child(frame)
+        .child(window_controls())
         .on_action(|_: &CloseWindow, window, _| {
             let id = window.id();
             // The close request needs the window back from action dispatch.
@@ -146,6 +150,7 @@ pub fn adwaita_window(frame: Scaffold, overlay: Div) -> Scaffold {
             });
         })
         .on_action(|_: &Quit, _, cx| cx.quit())
+        .into_any_element()
 }
 
 pub fn init(cx: &mut App) {
