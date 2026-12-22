@@ -5020,10 +5020,7 @@ mod tests {
             store.send("a", "ok", None);
             store.send("a", "ok", None);
             settle(&store).await;
-            for _ in 0..SEND_TEXT_TIMEOUT.as_secs() / 5 {
-                tokio::time::advance(Duration::from_secs(5)).await;
-                settle(&store).await;
-            }
+            run_out(&store).await;
             assert_eq!((transport.lock().send_calls.len(), store.pending_sends()), (2, 1));
             let temps = temps(&store);
             let sent = message("a", "ok", now_ms(), true);
