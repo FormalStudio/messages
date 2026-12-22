@@ -266,6 +266,8 @@ pub struct Message {
     pub service: Service,
     #[serde(default)]
     pub attachments: Vec<Attachment>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub attachment_pending: bool,
     #[serde(default)]
     pub tapbacks: Vec<Tapback>,
     /// Set only when the attributed body carries formatting, a mention, a link attribute or attachment placement.

@@ -103,7 +103,9 @@ impl Bridge {
             StoreEvent::ChatList => vec![Topic::ChatList],
             StoreEvent::Chat(guid) => vec![Topic::Chat(fold(guid))],
             StoreEvent::Thread(guid) => vec![Topic::Thread(fold(guid))],
-            StoreEvent::Message { message_guid, .. } => vec![Topic::Message(message_guid.clone())],
+            StoreEvent::Message { chat_guid, message_guid } => {
+                vec![Topic::Message(message_guid.clone()), Topic::Thread(fold(chat_guid))]
+            }
             StoreEvent::Typing(guid) => vec![Topic::Typing(fold(guid))],
             StoreEvent::Selection => vec![Topic::Selection],
             StoreEvent::Draft(guid) => vec![Topic::Draft(fold(guid))],

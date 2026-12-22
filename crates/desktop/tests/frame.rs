@@ -1,5 +1,5 @@
 //! The window's frame (sidebar, its search and pins, the conversation header, the details, the
-//! composer, the empty and new message states) under the Fluent and Adwaita presets, drawn by
+//! composer, the empty and new message states) under the desktop presets, drawn by
 //! GPUI headless on the demo data and written as PNGs to `$CARGO_TARGET_TMPDIR/frame/`. Runs on
 //! macOS (Metal) and Linux (wgpu), where GPUI renders headless. nd reads `ND_PRESET` once per
 //! process, so each look runs in a child process of its own.
@@ -8,11 +8,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use nd_backend_gpui::{GpuiBackend, GpuiChrome, GpuiHost};
-use nd_gpui::gpui::HeadlessAppContext;
+use nd_gpui::gpui::{HeadlessAppContext, px, size};
 use nd_theme::{OsTheme, Preset, Scheme, ThemeRegistry};
 use nd_ui::semantics::{MouseButton, PointerPhase, SyntheticInput};
-use nd_ui::{Point, WindowId};
+use nd_ui::{Point, Rect, WindowId};
 
+const FAMILY: &str = "iMessage;+;chat240119384759";
 const ALEX: &str = "iMessage;-;+14155550134";
 
 #[derive(Clone, Copy)]
@@ -20,6 +21,7 @@ enum Scene {
     /// Alex's conversation open.
     Chat,
     Family,
+    Pending,
     /// Nothing selected.
     Empty,
     /// The new message screen.
@@ -32,7 +34,8 @@ enum Scene {
     Pins,
 }
 
-const ADWAITA_SCENES: [(&str, Scene, (f32, f32)); 5] = [
+const ADWAITA_SCENES: [(&str, Scene, (f32, f32)); 6] = [
+    ("split-chat", Scene::Chat, (600., 760.)),
     ("family", Scene::Family, (1120., 1000.)),
     ("paged-family", Scene::Family, (360., 700.)),
     ("paged-new", Scene::NewMessage, (360., 480.)),
@@ -40,8 +43,9 @@ const ADWAITA_SCENES: [(&str, Scene, (f32, f32)); 5] = [
     ("narrow-details", Scene::Details, (760., 620.)),
 ];
 
-const SCENES: [(&str, Scene, (f32, f32)); 10] = [
+const SCENES: [(&str, Scene, (f32, f32)); 11] = [
     ("wide", Scene::Chat, messages::DEFAULT_SIZE),
+    ("pending", Scene::Pending, (960., 760.)),
     ("narrow", Scene::Chat, (760., 620.)),
     ("paged-list", Scene::Empty, (400., 700.)),
     ("paged-chat", Scene::Chat, (400., 700.)),
@@ -75,13 +79,17 @@ fn settle(cx: &mut HeadlessAppContext, host: &GpuiHost) {
     cx.run_until_parked();
 }
 
-fn centre(host: &GpuiHost, window: WindowId, id: &str) -> Option<Point> {
+fn bounds(host: &GpuiHost, window: WindowId, id: &str) -> Option<Rect> {
     host.read(|app| {
         let tree = app.semantic_window(window)?;
         let node = tree.root.iter().find(|n| n.test_id.as_deref() == Some(id))?;
-        let b = node.bounds?;
-        Some(Point { x: b.origin.x + b.size.width / 2., y: b.origin.y + b.size.height / 2. })
+        node.bounds
     })
+}
+
+fn centre(host: &GpuiHost, window: WindowId, id: &str) -> Option<Point> {
+    let b = bounds(host, window, id)?;
+    Some(Point { x: b.origin.x + b.size.width / 2., y: b.origin.y + b.size.height / 2. })
 }
 
 fn click(cx: &mut HeadlessAppContext, host: &GpuiHost, window: WindowId, at: Point) {
@@ -92,6 +100,56 @@ fn click(cx: &mut HeadlessAppContext, host: &GpuiHost, window: WindowId, at: Poi
                 app.synthesize(window, &input).expect("posted");
             }
         })
+    });
+    settle(cx, host);
+}
+
+fn resize(cx: &mut HeadlessAppContext, host: &GpuiHost, window: WindowId, width: f32) {
+    cx.update(|gcx| {
+        host.window_handle(window)
+            .unwrap()
+            .update(gcx, |_, window, cx| {
+                window.resize(size(px(width), window.viewport_size().height));
+                window.bounds_changed(cx);
+            })
+            .unwrap();
+    });
+    settle(cx, host);
+}
+
+fn resize_family(cx: &mut HeadlessAppContext, host: &GpuiHost, window: WindowId) {
+    let photo_width = || bounds(host, window, "img-demo-att-1").unwrap().size.width;
+    resize(cx, host, window, 599.);
+    assert!(centre(host, window, "back").is_some());
+    assert_eq!(photo_width(), 320.);
+    resize(cx, host, window, 600.);
+    assert!(centre(host, window, "back").is_none());
+    assert!(centre(host, window, "chat-chat240119384759").is_some());
+    assert!(photo_width() <= 226., "the sidebar leaves room for the photo and sender");
+    resize(cx, host, window, 700.);
+    assert_eq!(photo_width(), 320.);
+    click(cx, host, window, centre(host, window, "thread-identity").unwrap());
+    assert!(photo_width() <= 294., "the photo fits beside details");
+    assert!(centre(host, window, "details-close").is_some());
+    resize(cx, host, window, 699.);
+    assert!(centre(host, window, "thread-identity").is_none());
+    assert!(centre(host, window, "details-close").is_none());
+    assert!(centre(host, window, "back").is_some());
+    resize(cx, host, window, 700.);
+    assert!(centre(host, window, "thread-identity").is_some());
+    assert!(centre(host, window, "details-close").is_some());
+}
+
+fn sync_photo(cx: &mut HeadlessAppContext, host: &GpuiHost, message: messages_core::Message) {
+    cx.update(|gcx| {
+        host.update(gcx, |app| {
+            let store = messages::bridge::store(app).unwrap();
+            let mut events = store.events();
+            store.apply_message(message, true, true);
+            let event = events.try_recv().unwrap();
+            assert!(matches!(event, messages_core::StoreEvent::Message { .. }));
+            messages::bridge::Bridge::deliver(app, Ok(event));
+        });
     });
     settle(cx, host);
 }
@@ -131,7 +189,7 @@ fn main() {
             );
             let chat = match scene {
                 Scene::Empty => None,
-                Scene::Family => Some("iMessage;+;chat240119384759"),
+                Scene::Family | Scene::Pending => Some(FAMILY),
                 _ => Some(ALEX),
             };
             let mut window = None;
@@ -154,7 +212,22 @@ fn main() {
             cx.update(|gcx| host.update(gcx, |app| app.set_reduce_motion(true)));
             settle(&mut cx, &host);
             let window = window.expect("the window opened");
+            let mut resolved = None;
             match scene {
+                Scene::Pending => {
+                    let mut photo = host.read(|app| {
+                        let store = messages::bridge::store(app).unwrap();
+                        let state = store.state();
+                        let row = state.messages[FAMILY].iter().find(|m| !m.attachments.is_empty()).unwrap();
+                        (**row).clone()
+                    });
+                    photo.text.clear();
+                    let mut pending = photo.clone();
+                    pending.attachments.clear();
+                    pending.attachment_pending = true;
+                    sync_photo(&mut cx, &host, pending);
+                    resolved = Some(photo);
+                }
                 Scene::Chat | Scene::Family | Scene::Empty => {}
                 Scene::Pins => {
                     cx.update(|gcx| {
@@ -183,7 +256,8 @@ fn main() {
                     assert!(host.backend().menu_open(window), "the plus opened its menu");
                 }
                 Scene::Details => {
-                    let at = centre(&host, window, "thread-identity").expect("the title is laid out");
+                    let title = if preset == Preset::MacOs { "chat-title" } else { "thread-identity" };
+                    let at = centre(&host, window, title).expect("the title is laid out");
                     click(&mut cx, &host, window, at);
                     assert!(centre(&host, window, "details-panel").is_some(), "the title opened the details");
                 }
@@ -198,10 +272,29 @@ fn main() {
                 draw(&mut cx, &host);
             }
             let capture = host.job(|app| app.capture(window)).expect("capture");
-            let name = format!("{}-{}-{label}.png", format!("{preset:?}").to_lowercase(), scheme_name(scheme));
+            let prefix = format!("{}-{}", format!("{preset:?}").to_lowercase(), scheme_name(scheme));
+            let name = format!("{prefix}-{label}.png");
             let out = dir.join(name);
             std::fs::write(&out, &capture.png).unwrap();
             println!("screenshot {}", out.display());
+            if let Some(photo) = resolved {
+                let pending = format!("pending-{}", photo.guid);
+                let before = bounds(&host, window, &pending).expect("pending attachment");
+                sync_photo(&mut cx, &host, photo);
+                assert!(centre(&host, window, &pending).is_none());
+                let after = bounds(&host, window, "att-demo-att-1").expect("resolved photo");
+                assert_eq!(before, after, "sync keeps the attachment in place");
+                assert!(centre(&host, window, "img-demo-att-1").is_some());
+                let capture = host.job(|app| app.capture(window)).expect("resolved photo");
+                std::fs::write(dir.join(format!("{prefix}-resolved.png")), &capture.png).unwrap();
+            }
+            if label == "split-chat" {
+                let video = bounds(&host, window, "att-demo-video-1").unwrap();
+                assert!((260.0..=262.0).contains(&video.size.width), "initial video width: {video:?}");
+            }
+            if label == "family" {
+                resize_family(&mut cx, &host, window);
+            }
             if label == "paged-details" {
                 let back = centre(&host, window, "back").expect("details has a back button");
                 click(&mut cx, &host, window, back);

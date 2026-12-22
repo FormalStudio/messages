@@ -691,12 +691,16 @@ fn merge_runs(runs: Vec<RichRun>) -> Vec<RichRun> {
     out
 }
 
+fn first_body(attributed_body: &Value) -> Option<&Value> {
+    match attributed_body {
+        Value::Array(items) => items.first(),
+        other => Some(other),
+    }
+}
+
 /// None for a body that says nothing `text` does not already say. Ranges are UTF-16 code units.
 pub fn to_parts(attributed_body: &Value, attachments: &[RawAttachment]) -> Option<Vec<MessagePart>> {
-    let body = match attributed_body {
-        Value::Array(items) => items.first()?,
-        other => other,
-    };
+    let body = first_body(attributed_body)?;
     let source: Vec<u16> = body.get("string")?.as_str()?.encode_utf16().collect();
     let runs = body.get("runs")?.as_array().filter(|runs| !runs.is_empty())?;
 
@@ -841,6 +845,21 @@ pub fn to_message(raw: &RawMessage, chat_guid: Option<&str>, options: &MapOption
     let (reaction, sticker_for) = parse_associated_message(raw);
     let subject = raw.subject.as_deref().map(clean_text).filter(|subject| !subject.is_empty());
     let attachments = raw.attachments.as_deref().unwrap_or_default();
+    let text = clean_text(raw.text.as_deref().unwrap_or(""));
+    // iCloud can deliver the object replacement character before its attachment row.
+    let attachment_pending = attachments.is_empty()
+        && text.is_empty()
+        && subject.is_none()
+        && raw.date_retracted.is_none()
+        && raw.item_type == 0
+        && raw.balloon_bundle_id.as_deref().is_none_or(str::is_empty)
+        && [
+            raw.text.as_deref(),
+            raw.attributed_body.as_ref().and_then(first_body).and_then(|body| body.get("string")?.as_str()),
+        ]
+            .into_iter()
+            .flatten()
+            .any(|value| value.contains('\u{fffc}') && clean_text(value).is_empty());
     let url_preview = (raw.balloon_bundle_id.as_deref() == Some("com.apple.messages.URLBalloonProvider"))
         .then(|| raw.payload_data.as_ref().and_then(|payload| to_url_preview(payload, attachments)))
         .flatten();
@@ -849,7 +868,8 @@ pub fn to_message(raw: &RawMessage, chat_guid: Option<&str>, options: &MapOption
         guid: raw.guid.clone(),
         temp_guid: raw.temp_guid.clone(),
         chat_guid: resolved_chat_guid,
-        text: clean_text(raw.text.as_deref().unwrap_or("")),
+        text,
+        attachment_pending,
         subject,
         from_me: raw.is_from_me,
         date: raw.date_created,
@@ -1557,7 +1577,21 @@ mod tests {
             "text": "\u{FFFC}",
             "attachments": [{ "originalROWID": 8, "guid": "img-att-2", "uti": "public.jpeg", "mimeType": "image/jpeg", "totalBytes": 500, "transferName": "b.jpg" }],
         }));
-        assert_eq!(message(&raw, Some(DM_GUID)).text, "");
+        let mapped = message(&raw, Some(DM_GUID));
+        assert_eq!(mapped.text, "");
+        assert!(!mapped.attachment_pending);
+    }
+
+    #[test]
+    fn an_attachment_can_arrive_after_its_placeholder() {
+        let map = |fields| message(&raw_message(fields), Some(DM_GUID));
+        let pending = map(json!({"text": null, "attributedBody": body("\u{fffc}", json!([])), "attachments": []}));
+        assert!(pending.attachment_pending);
+        assert!(pending.text.is_empty() && pending.attachments.is_empty());
+        assert!(map(json!({"text": "\u{fffc}"})).attachment_pending);
+        assert!(!map(json!({"text": null})).attachment_pending);
+        assert!(!map(json!({"text": "caption\u{fffc}"})).attachment_pending);
+        assert!(!map(json!({"text": "\u{fffc}", "balloonBundleId": "com.apple.messages.URLBalloonProvider"})).attachment_pending);
     }
 
     #[test]

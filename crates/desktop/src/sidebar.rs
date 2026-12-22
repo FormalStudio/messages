@@ -116,6 +116,9 @@ pub fn preview_text(message: Option<&Message>, chat: &Chat) -> String {
             first.name.clone()
         };
     }
+    if message.attachment_pending {
+        body = "Attachment".to_owned();
+    }
     if chat.is_group && !message.from_me && !who.is_empty() {
         return format!("{who}: {body}");
     }

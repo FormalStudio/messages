@@ -525,7 +525,7 @@ impl Root {
         }
     }
 
-    fn actions<E: InteractiveElement>(&self, root: E, cx: &mut Context<Self>) -> E {
+    fn actions<E: InteractiveElement>(&self, root: E, pairing: bool, cx: &mut Context<Self>) -> E {
         let root = self.message_actions(root.key_context(CONTEXT), cx);
         root.on_action(cx.listener(|this, _: &Dismiss, _, cx| {
             if this.switcher.open {
@@ -545,7 +545,10 @@ impl Root {
             this.switcher.open();
             cx.notify();
         }))
-        .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+        .on_action(cx.listener(move |this, _: &FocusSearch, window, cx| {
+            if pairing {
+                return;
+            }
             if crate::ui::look(cx) != Look::Adwaita {
                 this.sidebar.update(cx, |sidebar, cx| sidebar.focus_search(window, cx));
                 return;
@@ -946,7 +949,8 @@ impl Render for Root {
                         } else {
                             SIDEBAR_WIDTH_COMPACT
                         }))
-                        .min_w(px(SIDEBAR_WIDTH_COMPACT))
+                        // GPUI folds the sidebar below its minimum plus 360 pt, even when expanded.
+                        .min_w(px(if adwaita { COMPACT_WIDTH - 360. } else { SIDEBAR_WIDTH_COMPACT }))
                         // The list scrolls under the toolbar and the search field (52 pt of toolbar,
                         // then the band down to sidebar::SIDEBAR_BAND).
                         .when(look == Look::Mac, |pane| {
@@ -976,9 +980,15 @@ impl Render for Root {
         let root = root.overlay(overlay);
         // Dispatch starts at the outermost element when a page change removes the focused field.
         if adwaita {
-            self.actions(adwaita_window(root), cx).into_any_element()
+            let root_id = cx.entity_id();
+            let details = self.details.entity_id();
+            let frame = adwaita_window(root).on_resize(move |_, _, cx| {
+                cx.notify(root_id);
+                cx.notify(details);
+            });
+            self.actions(frame, pairing, cx).into_any_element()
         } else {
-            self.actions(root, cx).into_any_element()
+            self.actions(root, pairing, cx).into_any_element()
         }
     }
 }
@@ -1014,4 +1024,29 @@ fn page_transition(page: Div, chat: &str, cx: &App) -> AnyElement {
         .animate(nd::prelude::Animation::timed(theme.motion.normal, curve))
         .enter_from(|pose| nd::prelude::Pose { opacity: Some(0.), offset: Some((0., 12.)), ..pose })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nd::theme::{Preset, ThemeRegistry, ThemeState};
+
+    #[test]
+    fn search_does_not_wait_for_a_server_connection() {
+        let mut app = nd::test::TestApp::new();
+        app.set_global(ThemeState(ThemeRegistry::new(Preset::Adwaita)));
+        Bridge::install(&mut app);
+        let window = app.open_window(nd::test::Size { width: 800., height: 600. }, |window, cx| {
+            cx.new(|cx| Root::with_config(Some(Config::default()), window, cx))
+        });
+        for status in [StoreStatus::Unconfigured, StoreStatus::Loading] {
+            window.root().update(&mut app, |root, cx| {
+                root.store = status;
+                cx.notify();
+            });
+            app.run_until_idle();
+            assert!(app.dispatch_action(window.id(), &FocusSearch));
+            assert!(!window.root().read(&app).focus_search);
+        }
+    }
 }

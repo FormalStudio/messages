@@ -62,6 +62,7 @@ pub struct RowProps {
     /// The conversation's primary guid: replies and drafts key on it.
     pub primary: String,
     pub is_group: bool,
+    pub max_width: u32,
     pub capabilities: Capabilities,
     pub assistant: bool,
     pub quote: Option<Quote>,
@@ -78,6 +79,8 @@ pub struct RowProps {
 /// Downloads the thread started for its attachments, and what came of them.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Media {
+    /// Keep a mounted placeholder's footprint when sync reveals the file and its dimensions.
+    pub compact_attachments: HashSet<String>,
     pub fetching: HashSet<String>,
     pub failed: HashSet<String>,
     /// Why the last download, open or save of an attachment failed, by guid.
@@ -92,6 +95,7 @@ pub struct Media {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Block {
+    PendingAttachment,
     Photos(Vec<Attachment>),
     Attachment(Attachment),
     Link { href: String, host: String, matches: bool },
@@ -154,6 +158,12 @@ pub fn same_url(a: &str, b: &str) -> bool {
 pub fn format_duration(ms: f64) -> String {
     let total = (ms / 1000.).round().max(0.) as u64;
     format!("{}:{:02}", total / 60, total % 60)
+}
+
+pub fn media_width(thread_width: Option<f32>, show_avatar: bool) -> u32 {
+    let Some(width) = thread_width else { return MEDIA_MAX_WIDTH };
+    let avatar = if show_avatar { AVATAR_COLUMN + 8. } else { 0. };
+    (width - 2. * THREAD_INSET - TIME_COLUMN - 8. - avatar).clamp(4., MEDIA_MAX_WIDTH as f32) as u32
 }
 
 /// An inline photo's box: fits inside the cap without cropping, 4:3 when the size is unknown.
@@ -335,6 +345,9 @@ pub fn blocks_of(message: &Message) -> Vec<Block> {
     if preview.is_some() && !preview_rendered {
         blocks.push(Block::Preview);
     }
+    if blocks.is_empty() && message.attachment_pending {
+        blocks.push(Block::PendingAttachment);
+    }
     blocks
 }
 
@@ -407,7 +420,7 @@ pub fn message_menu(menu: ContextMenu, data: &MessageRowData, props: &RowProps) 
     if message.from_me && !failed && message.service == Service::IMessage && (caps.edit || caps.unsend) {
         menu = menu.separator();
         if caps.edit {
-            let editable = age <= EDIT_WINDOW_MS && message.attachments.is_empty();
+            let editable = age <= EDIT_WINDOW_MS && message.attachments.is_empty() && !message.attachment_pending;
             menu = menu.entry(MenuItem::action("Edit", Edit(at(data))).enabled(editable));
         }
         if caps.unsend {
@@ -461,6 +474,54 @@ fn with_tail(block: AnyElement, side: BubbleSide, fill: Hsla) -> AnyElement {
     div().relative().pb(px(drop)).child(lobe).child(block).into_any_element()
 }
 
+fn attachment_tile(attachment: Option<&Attachment>, media: &Media, max_width: u32, theme: &Theme) -> Div {
+    use nd::theme::Preset;
+    let (symbol, size, radius, weight) = match theme.preset {
+        Preset::MacOs => (Icon::Download, 24., px(16.), FontWeight::SEMIBOLD),
+        Preset::Fluent => (Icon::File, 20., theme.radius.md, FontWeight::SEMIBOLD),
+        _ => (Icon::Paperclip, 18., theme.radius.lg, FontWeight::BOLD),
+    };
+    let (name, status, color) = match attachment {
+        None => ("Attachment", "Not downloaded yet".to_owned(), theme.text.secondary),
+        Some(file) => {
+            let (line, color) = if media.fetching.contains(&file.guid) {
+                ("Downloading\u{2026}".to_owned(), theme.text.secondary)
+            } else if media.failed.contains(&file.guid) {
+                ("Could not download".to_owned(), theme.text.danger)
+            } else if let Some(error) = media.errors.get(&file.guid) {
+                (error.clone(), theme.text.danger)
+            } else {
+                (format_bytes(file.bytes), theme.text.secondary)
+            };
+            (file.name.as_str(), line, color)
+        }
+    };
+    let thumbnail = attachment.filter(|file| file.mime.starts_with("image/")).and_then(|file| {
+        let source = ui::image_source(&file.local_path.as_ref()?.to_string_lossy())?;
+        Some(image(source).id(format!("img-{}", file.guid)).size(px(32.)).rounded_md().into_any_element())
+    });
+    let leading = thumbnail.unwrap_or_else(|| {
+        let symbol = if attachment.is_some() { Icon::File } else { symbol };
+        icon(symbol, size).text_color(theme.text.secondary).into_any_element()
+    });
+    h_flex()
+        .w(px(max_width.min(208) as f32))
+        .px_3()
+        .py_2()
+        .gap_2()
+        .items_center()
+        .rounded(radius)
+        .bg(theme.surface.raised_hover)
+        .child(div().size(px(32.)).flex_none().flex().items_center().justify_center().child(leading))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(text(name.to_owned()).font_weight(weight).truncate())
+                .child(text(status).text_size(theme.type_scale.caption).text_color(color).truncate()),
+        )
+}
+
 /// One block that is not text. `tail` is set when it ends a run.
 fn attachment_block(
     data: &MessageRowData,
@@ -483,9 +544,22 @@ fn attachment_block(
     };
     let failed = media.failed.contains(&attachment.guid);
     let fetching = media.fetching.contains(&attachment.guid);
-    match kind_of(message, attachment) {
+    let kind = kind_of(message, attachment);
+    if media.compact_attachments.contains(&data.key) && matches!(kind, Kind::Image | Kind::File) {
+        let open = ShowAttachment(reference);
+        let tile = attachment_tile(Some(attachment), media, max_width, theme)
+            .id(id)
+            .on_tap(move |_, window, cx| crate::ui::dispatch(window, cx, open.clone()))
+            .context_menu(menu)
+            .into_any_element();
+        return match tail {
+            Some(side) => with_tail(tile, side, theme.surface.raised_hover),
+            None => tile,
+        };
+    }
+    match kind {
         Kind::Image | Kind::Sticker => {
-            let sticker = kind_of(message, attachment) == Kind::Sticker;
+            let sticker = kind == Kind::Sticker;
             let (w, h) = if sticker {
                 let (w, h) = media_dims(attachment, max_width);
                 (STICKER_WIDTH, (STICKER_WIDTH * h / w.max(1.)).round())
@@ -805,7 +879,7 @@ fn link_card(
 
 /// The whole row: the sender's name and avatar in a group, the quoted message, the blocks with
 /// the tail on the last one at a run's end, reactions, translation, replies and the receipt.
-pub fn render(data: &MessageRowData, props: &RowProps, media: &Media, theme: &Theme, width: f32) -> AnyElement {
+pub fn render(data: &MessageRowData, props: &RowProps, media: &Media, theme: &Theme) -> AnyElement {
     let message = &data.message;
     let from_me = message.from_me;
     let side = if from_me { BubbleSide::Sent } else { BubbleSide::Received };
@@ -816,12 +890,7 @@ pub fn render(data: &MessageRowData, props: &RowProps, media: &Media, theme: &Th
     let show_avatar = props.is_group && !from_me;
     // My messages that went out as SMS or RCS fill green, as in Messages.
     let sms = from_me && message.service != Service::IMessage;
-    let max_width = if theme.preset == nd::theme::Preset::Adwaita {
-        let avatar = if show_avatar { AVATAR_COLUMN + 8. } else { 0. };
-        (width - 2. * THREAD_INSET - TIME_COLUMN - 8. - avatar).clamp(4., MEDIA_MAX_WIDTH as f32) as u32
-    } else {
-        MEDIA_MAX_WIDTH
-    };
+    let max_width = props.max_width;
     let last_block = blocks.len().saturating_sub(1);
     let tail_here = |index: usize| index == last_block && data.position.ends_run();
 
@@ -928,6 +997,12 @@ pub fn render(data: &MessageRowData, props: &RowProps, media: &Media, theme: &Th
                 }
                 // Every other block that ends a run carries the tail too, in its own fill or cut
                 // from its picture.
+                Block::PendingAttachment => {
+                    let tile = attachment_tile(None, media, max_width, theme)
+                        .id(format!("pending-{}", data.key))
+                        .into_any_element();
+                    if tail_here(index) { with_tail(tile, side, theme.surface.raised_hover) } else { tile }
+                }
                 // The grid's corner is a picture, not a fill, so a coloured lobe would not continue
                 // it; it stays without a tail.
                 Block::Photos(photos) => photo_grid(data, photos, media, theme, max_width),

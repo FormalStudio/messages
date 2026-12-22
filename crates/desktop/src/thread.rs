@@ -70,6 +70,7 @@ struct ThreadHost(WeakEntity<Thread>);
 
 pub struct Thread {
     list: ListState<String>,
+    adwaita_width: Option<f32>,
     slots: Rc<std::cell::RefCell<HashMap<String, Slot>>>,
     watched: HashSet<Topic>,
     primary: Option<String>,
@@ -112,6 +113,7 @@ impl Thread {
         cx.set_global(ThreadHost(weak));
         Self {
             list: ListState::new(cx).alignment(Alignment::Bottom).follow(Follow::Tail).estimated_row_height(px(44.)),
+            adwaita_width: None,
             slots: Rc::default(),
             watched: HashSet::new(),
             primary: None,
@@ -237,6 +239,7 @@ impl Thread {
             self.requested_older = false;
             self.opened_at = ui::now_ms();
             self.known.clear();
+            self.media.compact_attachments.clear();
             self.entering.clear();
             self.hovered = None;
         }
@@ -329,7 +332,9 @@ impl Thread {
                         };
                         let body = match original {
                             Some(original) if !original.text.is_empty() => original.text.clone(),
-                            Some(original) if !original.attachments.is_empty() => "Attachment".to_owned(),
+                            Some(original) if original.attachment_pending || !original.attachments.is_empty() => {
+                                "Attachment".to_owned()
+                            }
                             Some(_) => String::new(),
                             None => "Click to load it".to_owned(),
                         };
@@ -339,6 +344,7 @@ impl Thread {
                     let props = RowProps {
                         primary: input.primary.clone(),
                         is_group: input.is_group,
+                        max_width: message::media_width(self.adwaita_width, input.is_group && !message.from_me),
                         capabilities: input.capabilities,
                         assistant: input.assistant,
                         quote,
@@ -819,6 +825,9 @@ impl Thread {
             Some(Slot::Caption { text, strong }) => message::caption_row(&key, &text, strong, &theme),
             Some(Slot::Typing) => message::typing_row(self.lit, self.typing_who.as_ref(), self.is_group, &theme),
             Some(Slot::Message { data, props }) => {
+                if data.message.attachment_pending {
+                    self.media.compact_attachments.insert(key.clone());
+                }
                 let entering = match self.entering.get_mut(&key) {
                     Some(first) => {
                         let now = window.now();
@@ -831,20 +840,12 @@ impl Thread {
                     }
                     None => false,
                 };
-                let width = self
-                    .list
-                    .handle()
-                    .0
-                    .borrow()
-                    .width()
-                    .filter(|w| *w > 0.)
-                    .map_or(window.viewport_size().width, |w| w as f32);
                 let hover_key = key.clone();
                 div()
                     .w_full()
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.hover_row(&hover_key, *hovered, cx)))
                     .when(entering, |row| row.animate(Animation::ease_out(ENTER)).enter_from(|pose| pose.opacity(0.)))
-                    .child(message::render(&data, &props, &self.media, &theme, width))
+                    .child(message::render(&data, &props, &self.media, &theme))
                     .into_any_element()
             }
         }
@@ -961,7 +962,7 @@ fn version(slot: &Slot, media: &Media) -> u64 {
             data.receipt.as_ref().map(|r| (&r.text, r.failed)).hash(&mut h);
             (&props.quote, &props.replies, props.highlighted, &props.translation, props.assistant, props.picker)
                 .hash(&mut h);
-            props.hovered.hash(&mut h);
+            (props.hovered, props.max_width).hash(&mut h);
             format!("{:?}", props.capabilities).hash(&mut h);
             for attachment in &data.message.attachments {
                 let guid = &attachment.guid;
@@ -1044,6 +1045,17 @@ impl Render for Thread {
         let lightbox = self.lightbox.as_ref().map(|lightbox| lightbox.element(cx));
         v_flex()
             .id("thread-view")
+            .when(ui::look(cx) == ui::Look::Adwaita, |view| {
+                let thread = cx.weak_entity();
+                view.on_resize(move |size, _, cx| {
+                    thread.update(cx, |this, cx| {
+                        if size.width > 0. && this.adwaita_width != Some(size.width) {
+                            this.adwaita_width = Some(size.width);
+                            cx.notify();
+                        }
+                    });
+                })
+            })
             .size_full()
             .children(header)
             .child(div().flex_1().min_h_0().child(body))
