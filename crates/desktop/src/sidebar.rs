@@ -33,6 +33,8 @@ pub const SIDEBAR_BAND: f32 = 106.;
 /// Messages' pinned grid: three a row, 10 pt in from the list's sides, 10 pt apart.
 const PINNED_COLUMNS: usize = 3;
 const PINNED_INSET: f32 = 10.;
+/// What `narrow_inset` pads a row with on each side outside a sidebar pane, on libadwaita.
+const PAGE_PADDING: f32 = 12.;
 const PINNED_GAP: f32 = 10.;
 /// The pinned strip on WinUI and GNOME: four a row at the list's own avatar step, as Phone Link
 /// heads its conversations with the pinned people.
@@ -64,6 +66,7 @@ pub enum Item {
 
 pub struct Sidebar {
     list: ListState<Item>,
+    page: bool,
     pinned: Vec<Arc<Chat>>,
     query: SharedString,
     results: Vec<Message>,
@@ -164,6 +167,7 @@ impl Sidebar {
         }
         Self {
             list: ListState::new(cx).estimated_row_height(px(64.)),
+            page: false,
             pinned: Vec::new(),
             query: SharedString::default(),
             results: Vec::new(),
@@ -247,6 +251,19 @@ impl Sidebar {
         );
     }
 
+    /// Whether the list is the whole page of a narrow window rather than the sidebar's.
+    pub fn set_page(&mut self, page: bool, cx: &mut Context<Self>) {
+        if self.page != page {
+            self.page = page;
+            cx.notify();
+        }
+    }
+
+    /// A row's own side padding for its content to stand `from_edge` from the pane's edge.
+    fn side(&self, from_edge: f32) -> Pixels {
+        px(if self.page { (from_edge - PAGE_PADDING).max(0.) } else { from_edge })
+    }
+
     /// The search field, for the window's title bar (WinUI's AutoSuggestBox) or header bar
     /// (libadwaita's search toggle and bar); on macOS the sidebar floats its own.
     pub fn search_field(this: &Entity<Self>, cx: &App) -> TextField {
@@ -287,12 +304,15 @@ impl Sidebar {
                 let selected = self.selected.as_deref() == Some(guid.as_str());
                 match ui::look(cx) {
                     ui::Look::Mac => chat_row(&guid, selected, cx),
-                    ui::Look::Fluent | ui::Look::Adwaita => list_row(&guid, selected, cx),
+                    ui::Look::Fluent | ui::Look::Adwaita => list_row(&guid, selected, self.side(12.), cx),
                 }
             }
-            Item::ResultsHeader => {
-                label("Messages").text_style(TextStyle::Caption1).secondary().ml_3().mt_3().into_any_element()
-            }
+            Item::ResultsHeader => label("Messages")
+                .text_style(TextStyle::Caption1)
+                .secondary()
+                .ml(self.side(12.))
+                .mt_3()
+                .into_any_element(),
             Item::Result(message) => self.result_row(&message, cx),
             Item::Note => {
                 let (title, body) = self.note.clone().unwrap_or_default();
@@ -300,7 +320,7 @@ impl Sidebar {
                     .items_center()
                     .gap_1()
                     .pt_8()
-                    .px_4()
+                    .px(self.side(16.))
                     .child(label(title).text_style(TextStyle::Headline))
                     .children(body.map(|body| label(body).secondary().wraps()))
                     .into_any_element()
@@ -324,7 +344,7 @@ impl Sidebar {
         v_flex()
             .id(format!("result-{message_guid}"))
             .gap_0p5()
-            .px_3()
+            .px(self.side(12.))
             .py_2()
             .on_tap(move |_, window, cx| {
                 Self::open(&chat_guid, window, cx);
@@ -400,7 +420,7 @@ impl Sidebar {
                 .gap_1()
                 .py_2()
                 .px_1()
-                .when(single, |cell| cell.flex_row().px_3().gap_3())
+                .when(single, |cell| cell.flex_row().px(self.side(6. + 12.) - self.side(6.)).gap_3())
                 .relative()
                 .rounded(radius)
                 .when(look == ui::Look::Adwaita && !selected, |cell| cell.hover(|style| style.bg(list_selection)))
@@ -454,7 +474,7 @@ impl Sidebar {
         });
         v_flex()
             .id("pinned")
-            .px(px(inset))
+            .px(self.side(inset))
             .pb_2()
             .when(look != ui::Look::Mac, |strip| strip.pt_1())
             .gap(px(gap))
@@ -615,7 +635,7 @@ fn chat_row(guid: &str, selected: bool, cx: &mut App) -> AnyElement {
 
 /// One conversation as WinUI's list view and libadwaita's navigation sidebar show it: the picture,
 /// the name (bold while unread) with the date, one line of preview and the unread dot after it.
-fn list_row(guid: &str, selected: bool, cx: &mut App) -> AnyElement {
+fn list_row(guid: &str, selected: bool, padding: Pixels, cx: &mut App) -> AnyElement {
     let Some(store) = bridge::store(cx) else { return div().into_any_element() };
     let (chat, unread, typing, silenced) = {
         let state = store.state();
@@ -641,7 +661,7 @@ fn list_row(guid: &str, selected: bool, cx: &mut App) -> AnyElement {
         .id(format!("chat-{}", chat.identifier))
         .h(px(LIST_ROW))
         // Clear of the list's selection inset (4 on WinUI, 6 on libadwaita) by the row's padding.
-        .px(px(12.))
+        .px(padding)
         .gap(px(12.))
         .context_menu(move |menu, _, _| chat_menu(menu, &menu_chat, false))
         .child(ui::chat_avatar(&chat, AVATAR_ROW))
@@ -820,6 +840,9 @@ impl Render for Sidebar {
             title.hash(&mut hasher);
             rows.push((Item::Note, hasher.finish()));
         }
+        for (_, version) in &mut rows {
+            *version ^= u64::from(self.page);
+        }
         self.list.set_items_versioned(rows, cx);
         self.selected = selected;
         let active = self.selected.as_ref().map(|guid| {
@@ -902,7 +925,7 @@ impl Render for Sidebar {
             .children(tips_head)
             .child(
                 list("chats", &self.list, cx.processor(Self::row))
-                    .inset()
+                    .map(|list| if self.page { list.narrow_inset() } else { list.inset() })
                     .estimated_row_height(px(if look == ui::Look::Mac { ROW_HEIGHT } else { LIST_ROW }))
                     .selected_opt(active)
                     // Only the individual tiles can open a pinned chat.

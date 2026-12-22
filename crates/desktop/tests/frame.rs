@@ -419,6 +419,8 @@ fn main() {
             }
             if preset == Preset::Adwaita && label == "paged-list" {
                 assert!(centre(&host, window, "chat-+14155550134").is_some(), "the list fills the window");
+                let row = bounds(&host, window, "chat-+14155550134").expect("the row is laid out");
+                assert_eq!(row.origin.x, 12., "nd's list pads the row, and it adds nothing to that");
             }
             // Reduced motion still fades a page in: wait it out so the capture shows where it lands.
             // The video poster comes from ffmpeg on tokio, then decodes on the image workers.

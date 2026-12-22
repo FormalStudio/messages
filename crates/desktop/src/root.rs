@@ -834,6 +834,7 @@ impl Render for Root {
             look != Look::Mac && info && width > 0. && width < INSPECTOR_MIN_WIDTH + SIDEBAR_WIDTH_COMPACT;
         let paged = compact && (selected.is_some() || self.new_chat.is_some());
         let list_page = adwaita && compact && !paged && !pairing;
+        self.sidebar.update(cx, |sidebar, cx| sidebar.set_page(list_page, cx));
         if self.focus_search && !paged && !fold_for_info && !pairing {
             window.focus("sidebar-search");
             self.focus_search = false;
