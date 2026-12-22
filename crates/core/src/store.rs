@@ -1953,11 +1953,25 @@ impl MessagesStore {
             if message.reaction.is_some() || !unknown(&message.chat_guid) || !asked.insert(message.chat_guid.clone()) {
                 continue;
             }
-            match self.inner.transport.get_chat(&message.chat_guid).await {
-                // What the socket brought in the meantime knows more.
-                Ok(chat) if unknown(&message.chat_guid) => self.upsert_chat(chat),
-                Ok(_) => {}
-                Err(error) => tracing::debug!("{}: {error}", message.chat_guid),
+            let chat = match self.inner.transport.get_chat(&message.chat_guid).await {
+                Ok(chat) => chat,
+                Err(error) => {
+                    tracing::debug!("{}: {error}", message.chat_guid);
+                    continue;
+                }
+            };
+            // Placing the chat announces what waited for it, and that can have been read since.
+            let queued = self.inner.waiting_for(&message.chat_guid);
+            for guids in queued.chunks(PENDING_BATCH) {
+                match self.inner.transport.messages_by_guid(guids).await {
+                    Ok(found) => self.inner.drop_read(found.iter()),
+                    Err(error) => tracing::debug!("{}: {error}", message.chat_guid),
+                }
+            }
+            self.inner.drop_read(page.iter().map(|stored| &stored.message));
+            // What the socket brought in the meantime knows more.
+            if unknown(&message.chat_guid) {
+                self.upsert_chat(chat);
             }
         }
     }
@@ -4084,6 +4098,18 @@ impl Inner {
                 }
             }
         }
+    }
+
+    fn waiting_for(&self, chat_guid: &str) -> Vec<String> {
+        self.private.lock().unplaced.iter().filter(|waiting| waiting.message.chat_guid == chat_guid).map(|waiting| waiting.message.guid.clone()).collect()
+    }
+
+    /// Lets go of waiting news that `rows` show was read: itself, or by a later one that was read or that I wrote.
+    fn drop_read<'a>(&self, rows: impl Iterator<Item = &'a Message> + Clone) {
+        let read = |waiting: &Message| {
+            rows.clone().any(|row| row.chat_guid == waiting.chat_guid && row.date >= waiting.date && (row.from_me || row.date_read.is_some()))
+        };
+        self.private.lock().unplaced.retain(|waiting| !read(&waiting.message));
     }
 
     /// Announces what came in for a chat before the chat itself did, unless it is
@@ -8054,6 +8080,29 @@ mod tests {
             assert_eq!(transport.lock().change_calls, passes + 1);
             tokio::time::sleep(Duration::from_secs(30)).await;
             assert_eq!(transport.lock().change_calls, passes + 2);
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn what_was_read_while_it_waited_for_its_chat_is_no_news() {
+            let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
+            let store = started(&transport, StoreOptions { warm_chats: Some(0), ..options() }).await;
+            let mut events = store.events();
+            let late = now_ms() - 60_000;
+            let waiting = [message("new", "read on the phone", late, false), message("new", "unread", late + 1, false), message("other", "answered on the phone", late, false)];
+            transport.lock().messages.extend(waiting);
+            store.catch_up().await;
+            assert_eq!(announced(&mut events), [""; 0]);
+
+            {
+                let mut fake = transport.lock();
+                fake.chats.extend([chat("new", 0), chat("other", 0)]);
+                fake.messages.iter_mut().find(|item| item.text == "read on the phone").unwrap().date_read = Some(late + 5_000);
+                fake.messages.extend([message("new", "next", late + 10_000, false), message("other", "the answer", late + 10_000, true)]);
+            }
+            store.catch_up().await;
+            settle(&store).await;
+            assert_eq!(announced(&mut events), ["unread", "next"]);
             store.stop().await;
         }
 
