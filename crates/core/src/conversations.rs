@@ -5,8 +5,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::contacts::{AddressMap, ContactIndex};
 use crate::findmy::normalize_address;
-use crate::model::{Chat, Contact, FocusStatus, Handle, Message};
+use crate::model::{Chat, FocusStatus, Handle, Message};
 use crate::store::AppState;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -17,36 +18,23 @@ pub struct Grouping {
     pub merged: HashMap<String, Vec<String>>,
 }
 
-/// Normalized address to the id of the contact that owns it.
-pub(crate) fn contact_owners(contacts: &[Contact]) -> HashMap<String, String> {
-    let mut owner = HashMap::new();
-    for contact in contacts {
-        for address in &contact.addresses {
-            owner.insert(normalize_address(address), contact.id.clone());
-        }
-    }
-    owner
-}
-
-/// Groups one-to-one chats by contact id, else by normalized address. Alphanumeric sender ids stay apart.
-pub fn group_chats(chats: &[Arc<Chat>], contacts: &[Contact]) -> Grouping {
-    group_chats_with(chats, &contact_owners(contacts))
-}
-
-pub(crate) fn group_chats_with(chats: &[Arc<Chat>], owner: &HashMap<String, String>) -> Grouping {
+/// Groups one-to-one chats by the contact that owns their address, else by the address itself.
+pub fn group_chats(chats: &[Arc<Chat>], contacts: &ContactIndex) -> Grouping {
     let mut by_key: HashMap<String, Vec<&Chat>> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
+    let mut unknown: AddressMap<String> = AddressMap::default();
     for chat in chats {
         if chat.is_group || chat.participants.len() != 1 {
             continue;
         }
-        let raw = &chat.participants[0].address;
-        let address = normalize_address(raw);
-        // Alphanumeric sender ids ("Wise") normalise to nothing; they stay apart.
-        let key = if address.is_empty() {
-            format!("id:{}", raw.to_lowercase())
-        } else {
-            owner.get(&address).cloned().unwrap_or_else(|| format!("address:{address}"))
+        let address = &chat.participants[0].address;
+        let key = match contacts.owner(address) {
+            Some(contact) => contact.to_owned(),
+            None => unknown.get(address).cloned().unwrap_or_else(|| {
+                let key = format!("address:{address}");
+                unknown.insert(address, key.clone());
+                key
+            }),
         };
         match by_key.get_mut(&key) {
             Some(list) => list.push(chat),
@@ -143,8 +131,7 @@ pub fn conversation_handles(state: &AppState, guid: &str) -> Vec<Handle> {
 
 /// The key a Focus answer is kept under: one person, however many numbers they have.
 pub fn focus_key(address: &str) -> String {
-    let normalized = normalize_address(address);
-    if normalized.is_empty() { address.to_lowercase() } else { normalized }
+    normalize_address(address)
 }
 
 /// The Focus of the person on the other end. A group, or anyone not asked about, is Unknown.
@@ -165,7 +152,7 @@ pub fn conversation_focus(state: &AppState, guid: &str) -> FocusStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Service;
+    use crate::model::{Contact, Service};
 
     fn chat(guid: &str, address: &str, last_activity: i64) -> Arc<Chat> {
         Arc::new(Chat {
@@ -181,7 +168,7 @@ mod tests {
     fn folds_chats_that_share_a_contact_and_keeps_the_newest_primary() {
         let chats = vec![chat("phone", "+32470000001", 5000), chat("mail", "papa@example.com", 1000), chat("other", "+15550000", 10)];
         let contacts = vec![Contact { id: "papa".into(), name: "Papa".into(), addresses: vec!["+32 470 00 00 01".into(), "papa@example.com".into()], avatar: None }];
-        let grouping = group_chats(&chats, &contacts);
+        let grouping = group_chats(&chats, &ContactIndex::new(&contacts));
         assert_eq!(grouping.merged.get("phone"), Some(&vec!["phone".to_owned(), "mail".to_owned()]));
         assert_eq!(conversation_guid(&grouping, "mail"), "phone");
         assert_eq!(conversation_guid(&grouping, "other"), "other");
@@ -191,15 +178,28 @@ mod tests {
 
     #[test]
     fn folds_the_same_address_without_a_contact_and_keeps_sender_ids_apart() {
-        let chats = vec![chat("sms", "+15550101", 10), chat("imsg", "+1 555 0101", 20), chat("wise", "Wise", 5), chat("wise2", "Wise", 4)];
-        let grouping = group_chats(&chats, &[]);
+        let chats = vec![
+            chat("sms", "+15550101", 10),
+            chat("imsg", "+1 555 0101", 20),
+            chat("wise", "Wise", 5),
+            chat("wise2", "Wise", 4),
+            chat("info", "Info2", 3),
+            chat("promo", "Promo2", 2),
+        ];
+        let grouping = group_chats(&chats, &ContactIndex::default());
         assert_eq!(conversation_guid(&grouping, "sms"), "imsg");
-        // Alphanumeric sender ids normalise to nothing and match only on their raw id.
         assert_eq!(conversation_guid(&grouping, "wise2"), "wise");
+        assert_eq!(conversation_guid(&grouping, "promo"), "promo");
     }
 
     #[test]
-    fn focus_key_falls_back_to_the_lowercased_address() {
+    fn keeps_two_strangers_apart_whose_numbers_only_end_the_same() {
+        let chats = vec![chat("ny", "+12125550100", 10), chat("chicago", "+13125550100", 20)];
+        assert!(group_chats(&chats, &ContactIndex::default()).merged.is_empty());
+    }
+
+    #[test]
+    fn focus_key_is_one_per_person_or_sender() {
         assert_eq!(focus_key("Wise"), "wise");
         assert_eq!(focus_key("+34 600 111 222"), "600111222");
     }

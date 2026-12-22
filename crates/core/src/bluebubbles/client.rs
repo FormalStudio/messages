@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -18,10 +19,11 @@ use tokio::sync::{Semaphore, mpsc};
 use url::Url;
 
 use super::map::{
-    ContactIndex, DownloadPlan, MapOptions, RawChat, RawContact, RawHandle, RawMessage, RawServerInfo, download_plan, repair_lone_surrogates,
+    DownloadPlan, MapOptions, RawChat, RawContact, RawHandle, RawMessage, RawServerInfo, download_plan, repair_lone_surrogates,
     to_chat, to_contact, to_handle, to_message, to_server_info,
 };
 use super::socket::{SocketEvent, SocketIo};
+use crate::contacts::ContactIndex;
 use crate::dedupe::{cached_file, cached_file_blocking, sha1_hex, share_by_content};
 use crate::image::{heif_to_png, is_heif, square_thumbnail};
 use crate::model::{Chat, Contact, FocusStatus, Message, Millis, ScheduledMessage, ServerInfo, Service, TapbackKind};
@@ -79,6 +81,16 @@ fn network(err: reqwest::Error) -> TransportError {
 
 fn io_error(err: std::io::Error) -> TransportError {
     TransportError::Network(err.to_string())
+}
+
+/// Everything a contact shows but the photo, whatever order the server lists them in.
+fn contacts_fingerprint(contacts: &[RawContact]) -> u64 {
+    contacts.iter().fold(contacts.len() as u64, |sum, contact| {
+        let mut hasher = DefaultHasher::new();
+        let addresses: Vec<&Option<String>> = contact.phone_numbers.iter().chain(&contact.emails).map(|entry| &entry.address).collect();
+        (contact.id_string(), &contact.display_name, &contact.first_name, &contact.last_name, &contact.nickname, addresses).hash(&mut hasher);
+        sum.wrapping_add(hasher.finish())
+    })
 }
 
 fn path_string(path: &Path) -> String {
@@ -202,6 +214,8 @@ struct Inner {
     connection: Mutex<Option<Connection>>,
     contacts: RwLock<Arc<ContactIndex>>,
     contacts_seeded: AtomicBool,
+    /// Fingerprint of the address book last read, None until one was. Held while one is being read.
+    contacts_read: tokio::sync::Mutex<Option<u64>>,
     server_info: RwLock<Option<ServerInfo>>,
     listeners: Mutex<Vec<mpsc::UnboundedSender<TransportEvent>>>,
     downloads: Mutex<HashMap<String, Download>>,
@@ -234,6 +248,7 @@ impl BlueBubblesTransport {
                 connection: Mutex::new(None),
                 contacts: RwLock::new(Arc::new(ContactIndex::default())),
                 contacts_seeded: AtomicBool::new(false),
+                contacts_read: tokio::sync::Mutex::new(None),
                 server_info: RwLock::new(None),
                 listeners: Mutex::new(Vec::new()),
                 downloads: Mutex::new(HashMap::new()),
@@ -467,16 +482,43 @@ impl Inner {
         }
     }
 
-    async fn list_contacts(&self) -> TransportResult<Vec<Contact>> {
-        let (raw, with_avatars) = self.fetch_raw_contacts().await?;
-        Ok(futures_util::stream::iter(raw)
+    async fn map_contacts(&self, raw: Vec<RawContact>, with_avatars: bool) -> Vec<Contact> {
+        futures_util::stream::iter(raw)
             .map(|item| async move {
                 let avatar = self.save_contact_avatar(&item, with_avatars).await;
                 to_contact(&item, avatar)
             })
             .buffered(CONTACT_AVATARS)
             .collect()
-            .await)
+            .await
+    }
+
+    /// Reads the address book with its photos and hands it on. An empty one is a
+    /// Mac still loading its contacts, or one that withdrew the permission, and
+    /// takes no names away.
+    async fn read_contacts(&self, read: &mut Option<u64>) -> TransportResult<()> {
+        let (raw, with_avatars) = self.fetch_raw_contacts().await?;
+        *read = Some(contacts_fingerprint(&raw));
+        if raw.is_empty() && !self.contacts().is_empty() {
+            tracing::warn!("BlueBubbles: the Mac has no contacts, keeping the last ones");
+            return Ok(());
+        }
+        let contacts = self.map_contacts(raw, with_avatars).await;
+        *self.contacts.write() = Arc::new(ContactIndex::new(&contacts));
+        self.emit(TransportEvent::Contacts(contacts));
+        Ok(())
+    }
+
+    /// The list without photos is a hundredth of the one with, so that is what gets compared.
+    async fn refresh_contacts(&self) -> TransportResult<()> {
+        let Ok(mut read) = self.contacts_read.try_lock() else { return Ok(()) };
+        if read.is_some() {
+            let raw: Vec<RawContact> = self.data(reqwest::Method::GET, "/contact", &[], Body::None).await?;
+            if *read == Some(contacts_fingerprint(&raw)) {
+                return Ok(());
+            }
+        }
+        self.read_contacts(&mut read).await
     }
 
     async fn exists(path: &Path) -> bool {
@@ -713,7 +755,12 @@ async fn pump(inner: Weak<Inner>, mut events: mpsc::UnboundedReceiver<SocketEven
             return;
         };
         match event {
-            SocketEvent::Connected => inner.online(),
+            SocketEvent::Connected => {
+                // Photos are not part of what `refresh_contacts` compares, so a reconnect reads them again.
+                let reader = inner.clone();
+                tokio::spawn(async move { *reader.contacts_read.lock().await = None });
+                inner.online();
+            }
             SocketEvent::ConnectError(error) | SocketEvent::Disconnected(error) => inner.offline(error),
             SocketEvent::Event { name, args } => inner.handle_event(&name, args).await,
         }
@@ -809,12 +856,9 @@ impl Transport for BlueBubblesTransport {
             // request. With a seeded index the socket opens first; only a cold start waits for names.
             let loader = inner.clone();
             let contacts = tokio::spawn(async move {
-                match loader.list_contacts().await {
-                    Ok(list) => {
-                        *loader.contacts.write() = Arc::new(ContactIndex::new(&list));
-                        loader.emit(TransportEvent::Contacts(list));
-                    }
-                    Err(err) => tracing::error!("BlueBubbles: failed to load contacts: {err}"),
+                let mut read = loader.contacts_read.lock().await;
+                if let Err(err) = loader.read_contacts(&mut read).await {
+                    tracing::error!("BlueBubbles: failed to load contacts: {err}");
                 }
             });
             if !inner.contacts_seeded.load(Ordering::Acquire) {
@@ -909,7 +953,12 @@ impl Transport for BlueBubblesTransport {
     }
 
     async fn list_contacts(&self) -> TransportResult<Vec<Contact>> {
-        self.inner.list_contacts().await
+        let (raw, with_avatars) = self.inner.fetch_raw_contacts().await?;
+        Ok(self.inner.map_contacts(raw, with_avatars).await)
+    }
+
+    async fn refresh_contacts(&self) -> TransportResult<()> {
+        self.inner.refresh_contacts().await
     }
 
     async fn send_text(&self, chat_guid: &str, text: &str, options: SendTextOptions) -> TransportResult<Message> {
@@ -1273,6 +1322,18 @@ mod tests {
         let bare: RawContact = serde_json::from_value(json!({ "id": "1", "displayName": "Riley" })).unwrap();
         assert_eq!(transport.inner.save_contact_avatar(&bare, false).await, Some(saved));
         assert_eq!(transport.inner.save_contact_avatar(&bare, true).await, None);
+    }
+
+    #[test]
+    fn a_contact_fingerprint_moves_with_a_name_or_a_number_and_not_with_the_order() {
+        let read = |value: Value| contacts_fingerprint(&serde_json::from_value::<Vec<RawContact>>(value).unwrap());
+        let casey = json!({ "id": "1", "displayName": "Casey", "phoneNumbers": [{ "address": "+15555550100" }] });
+        let drew = json!({ "id": "2", "displayName": "Drew", "emails": [{ "address": "drew@example.com" }] });
+        let before = read(json!([casey, drew]));
+        assert_eq!(before, read(json!([drew, casey])));
+        assert_ne!(before, read(json!([casey])));
+        assert_ne!(before, read(json!([casey, { "id": "2", "displayName": "Drew B", "emails": [{ "address": "drew@example.com" }] }])));
+        assert_ne!(before, read(json!([casey, { "id": "2", "displayName": "Drew", "emails": [{ "address": "drew@example.org" }] }])));
     }
 
     /// Read-only calls against the server in `~/.config/messages/config.json`:

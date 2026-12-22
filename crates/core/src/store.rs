@@ -28,9 +28,10 @@ use tokio::task::AbortHandle;
 
 use crate::agent::{AgentConfig, AgentError, ChatPrefs, MacAgentClient, SharedPrefs, is_pinned};
 use crate::cache::{StateCache, snapshot_for_cache};
+use crate::contacts::ContactIndex;
 use crate::conversations::{
-    Grouping, contact_owners, conversation_chats, conversation_guid, conversation_handles, conversation_has_older, conversation_members, conversation_messages,
-    focus_key, group_chats_with,
+    Grouping, conversation_chats, conversation_guid, conversation_handles, conversation_has_older, conversation_members, conversation_messages, focus_key,
+    group_chats,
 };
 use crate::findmy::{FriendLocation, normalize_address};
 use crate::gifs::{Gif, GifFavorite, merge_gif_favorites};
@@ -255,12 +256,12 @@ struct Inner {
     /// typing timers, forced-unread set, draft sync timers, outbox, focus
     /// check times, Find My stream handle, batch depth. Never held across an await.
     ///
-    /// Lock order: `state` may be held while taking `private` or `owners`,
+    /// Lock order: `state` may be held while taking `private` or `directory`,
     /// never the other way round.
     private: Mutex<Private>,
-    /// Normalized address to contact id, rebuilt only when the contacts change,
-    /// so regrouping after a message does not walk the whole address book.
-    owners: RwLock<Arc<HashMap<String, String>>>,
+    /// `contacts` by address, rebuilt only when they change, so regrouping
+    /// after a message does not walk the whole address book.
+    directory: RwLock<Arc<ContactIndex>>,
     stopped: AtomicBool,
     /// Cuts every `pause` short: `stop` and a reconnect.
     wake: Notify,
@@ -582,7 +583,7 @@ impl MessagesStore {
             options,
             agent,
             private: Mutex::new(private),
-            owners: RwLock::new(Arc::new(HashMap::new())),
+            directory: RwLock::new(Arc::new(ContactIndex::default())),
             stopped: AtomicBool::new(false),
             wake: Notify::new(),
             me: me.clone(),
@@ -751,7 +752,7 @@ impl MessagesStore {
         let contacts = cached.contacts.clone();
         let outbox = std::mem::take(&mut cached.outbox);
         self.inner.private.lock().read_locally = std::mem::take(&mut cached.read_at);
-        *self.inner.owners.write() = Arc::new(contact_owners(&contacts));
+        *self.inner.directory.write() = Arc::new(ContactIndex::new(&contacts));
         self.inner.update(|state, events| {
             let chats: Vec<Arc<Chat>> = cached.chats.iter().map(|chat| self.inner.with_prefs_arc(chat)).collect();
             let selected = cached
@@ -1148,12 +1149,24 @@ impl MessagesStore {
     }
 
     fn set_contacts(&self, contacts: Vec<Contact>) {
-        let owners = Arc::new(contact_owners(&contacts));
+        let directory = Arc::new(ContactIndex::new(&contacts));
         self.inner.update(|state, events| {
-            *self.inner.owners.write() = owners;
-            state.contacts = Arc::new(contacts);
-            push_event(events, StoreEvent::Contacts);
-            self.inner.regroup(state, events);
+            *self.inner.directory.write() = directory.clone();
+            if *state.contacts != contacts {
+                state.contacts = Arc::new(contacts);
+                push_event(events, StoreEvent::Contacts);
+            }
+            // Names are part of every row, so the ones already here take the new ones.
+            let chats = state.chats.iter().map(|chat| directory.relabel_chat(chat).map_or_else(|| chat.clone(), Arc::new)).collect();
+            self.inner.set_chats(state, events, chats);
+            for (chat_guid, list) in state.messages.iter_mut() {
+                for row in list.iter_mut() {
+                    if let Some(next) = directory.relabel_message(row) {
+                        push_event(events, StoreEvent::Thread(chat_guid.clone()));
+                        *row = Arc::new(next);
+                    }
+                }
+            }
         });
     }
 
@@ -1215,6 +1228,9 @@ impl MessagesStore {
     }
 
     async fn reconcile_pass(&self, started_at: Millis) -> Result<(), TransportError> {
+        if let Err(error) = self.inner.transport.refresh_contacts().await {
+            tracing::warn!("contacts: {error}");
+        }
         self.refresh_chats().await?;
         // The open thread comes before the sweep: after a long absence the sweep
         // has many pages to walk and what is on screen must not wait for them.
@@ -1358,7 +1374,7 @@ impl MessagesStore {
         let mut complete = false;
         while offset < CHAT_LIMIT {
             let page = self.inner.transport.list_chats(ListChatsOptions { limit: Some(CHAT_PAGE), offset: Some(offset) }).await?;
-            chats.extend(page.items);
+            chats.extend(page.items.into_iter().map(|chat| self.inner.named_chat(chat)));
             complete = !page.has_more;
             // On first load the first page is enough to paint. A refresh keeps the
             // full list on screen until the new one is complete.
@@ -2349,6 +2365,7 @@ impl MessagesStore {
     }
 
     fn upsert_chat(&self, chat: Chat) {
+        let chat = self.inner.named_chat(chat);
         self.inner.update(|state, events| {
             let mut fresh = self.inner.with_prefs(&chat);
             match state.chat(&chat.guid).cloned() {
@@ -2646,6 +2663,18 @@ impl Inner {
         });
     }
 
+    /// A page asked for before the address book changed lands after it with the
+    /// old names, so every row is named again on its way in.
+    fn named_message(&self, message: Message) -> Message {
+        let directory = self.directory.read();
+        if directory.is_empty() { message } else { directory.relabel_message(&message).unwrap_or(message) }
+    }
+
+    fn named_chat(&self, chat: Chat) -> Chat {
+        let directory = self.directory.read();
+        if directory.is_empty() { chat } else { directory.relabel_chat(&chat).unwrap_or(chat) }
+    }
+
     fn with_prefs(&self, chat: &Chat) -> Chat {
         let private = self.private.lock();
         let prefs = private.prefs.get(&chat.guid);
@@ -2722,8 +2751,8 @@ impl Inner {
     }
 
     fn regroup(&self, state: &mut AppState, events: &mut Vec<StoreEvent>) {
-        let owners = self.owners.read().clone();
-        let grouping = group_chats_with(&state.chats, &owners);
+        let directory = self.directory.read().clone();
+        let grouping = group_chats(&state.chats, &directory);
         if grouping == state.grouping {
             return;
         }
@@ -2834,6 +2863,7 @@ impl Inner {
 
     fn apply_message(&self, state: &mut AppState, events: &mut Vec<StoreEvent>, incoming: Message, from_server: bool, silent: bool) -> Followup {
         let mut followup = Followup::default();
+        let incoming = self.named_message(incoming);
         if incoming.reaction.is_some() {
             self.stash_reaction(state, events, &incoming, from_server, silent);
             return followup;
@@ -3036,6 +3066,8 @@ mod tests {
         scheduled: Vec<ScheduledMessage>,
         scheduled_seq: u32,
         server_info: ServerInfo,
+        /// What the address book reads as from the next refresh on.
+        next_contacts: Option<Vec<Contact>>,
     }
 
     /// Every failure the network can produce and every answer the server can give, on demand.
@@ -3069,6 +3101,7 @@ mod tests {
                 scheduled: Vec::new(),
                 scheduled_seq: 0,
                 server_info: info(),
+                next_contacts: None,
             })))
         }
 
@@ -3125,6 +3158,14 @@ mod tests {
         }
 
         fn seed_contacts(&self, _contacts: &[Contact]) {}
+
+        async fn refresh_contacts(&self) -> TransportResult<()> {
+            let next = self.lock().next_contacts.take();
+            if let Some(contacts) = next {
+                self.emit(TransportEvent::Contacts(contacts));
+            }
+            Ok(())
+        }
 
         /// Like the real server, every row carries its newest message.
         async fn list_chats(&self, _options: ListChatsOptions) -> TransportResult<Page<Chat>> {
@@ -3741,6 +3782,42 @@ mod tests {
             transport.emit(TransportEvent::Message(reaction));
             settle(&store).await;
             assert_eq!(drain(&mut events), [StoreEvent::Message { chat_guid: "a".into(), message_guid: target.guid.clone() }]);
+            store.stop().await;
+        }
+    }
+
+    mod names {
+        use super::*;
+
+        fn casey(name: &str) -> Vec<Contact> {
+            vec![Contact { id: "1".into(), name: name.into(), addresses: vec!["+1 (555) 555-0100".into()], avatar: None }]
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_changed_address_book_renames_the_rows_already_here() {
+            let group = Chat { is_group: true, participants: vec![handle("+15555550100"), handle("+15555550199")], ..chat("g", 1000) };
+            let transport = FakeTransport::new(vec![group]);
+            let said = Message { sender: Some(handle("+15555550100")), ..message("g", "hi", 10, false) };
+            let liked = Message { tapbacks: vec![Tapback { guid: "t".into(), kind: TapbackKind::Love, emoji: None, from_me: false, sender: Some(handle("+15555550100")) }], ..message("g", "ok", 20, true) };
+            transport.lock().messages.extend([said, liked]);
+            let store = started(&transport, StoreOptions { warm_chats: Some(0), ..options() }).await;
+            settle(&store).await;
+            assert_eq!(store.state().messages["g"][0].sender.as_ref().unwrap().name, None);
+
+            for name in ["Casey", "Casey Jones"] {
+                transport.lock().next_contacts = Some(casey(name));
+                let mut events = store.events();
+                store.reconcile().await;
+                settle(&store).await;
+                let events = drain(&mut events);
+                let state = store.state();
+                assert_eq!(state.contacts[0].name, name);
+                assert_eq!(state.chats[0].participants[0].name.as_deref(), Some(name));
+                assert_eq!(state.chats[0].participants[1].name, None);
+                assert_eq!(state.messages["g"][0].sender.as_ref().unwrap().name.as_deref(), Some(name));
+                assert_eq!(state.messages["g"][1].tapbacks[0].sender.as_ref().unwrap().name.as_deref(), Some(name));
+                assert!(events.contains(&StoreEvent::Contacts) && events.contains(&StoreEvent::Thread("g".into())));
+            }
             store.stop().await;
         }
     }

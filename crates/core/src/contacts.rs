@@ -1,0 +1,261 @@
+//! The address book as a lookup: which contact owns a phone number or an email,
+//! however either side wrote it down.
+
+use std::collections::HashMap;
+
+use crate::model::{Chat, Contact, GroupEvent, Handle, Message};
+
+/// Shorter numbers (a local number, a short code) only match digit for digit.
+const NATIONAL_DIGITS: usize = 8;
+
+/// An address reduced to what identifies it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Address {
+    /// An email, or an alphanumeric sender id like "Wise".
+    Name(String),
+    Phone { digits: String, international: bool },
+}
+
+impl Address {
+    fn parse(raw: &str) -> Option<Self> {
+        let raw = raw.trim();
+        if raw.contains('@') || raw.chars().any(char::is_alphabetic) {
+            return Some(Address::Name(raw.to_lowercase()));
+        }
+        // "+44 (0)20 ...": the bracketed zero is only dialled inside the country.
+        let written = raw.replace("(0)", "");
+        let digits: String = written.chars().filter(char::is_ascii_digit).collect();
+        let plus = written.trim_start_matches(|c: char| !c.is_ascii_digit() && c != '+').starts_with('+');
+        let (digits, international) = match digits.strip_prefix("00") {
+            Some(rest) if !plus => (rest, true),
+            _ if plus => (digits.as_str(), true),
+            // The trunk zero goes when the country code comes in.
+            _ => (digits.strip_prefix('0').filter(|rest| rest.len() >= NATIONAL_DIGITS).unwrap_or(&digits), false),
+        };
+        (!digits.is_empty()).then(|| Address::Phone { digits: digits.to_owned(), international })
+    }
+}
+
+/// Values by address. An exact number wins; a number stored without its country
+/// code matches the international one that ends in it. Two international numbers
+/// only match when they are equal, so +1 212 555 0100 never answers for +1 312 555 0100.
+#[derive(Clone, Debug)]
+pub struct AddressMap<T> {
+    exact: HashMap<String, T>,
+    /// Phone numbers by their last eight digits.
+    tails: HashMap<String, Vec<(String, bool, T)>>,
+}
+
+impl<T> Default for AddressMap<T> {
+    fn default() -> Self {
+        Self { exact: HashMap::new(), tails: HashMap::new() }
+    }
+}
+
+fn tail(digits: &str) -> Option<&str> {
+    digits.len().checked_sub(NATIONAL_DIGITS).map(|start| &digits[start..])
+}
+
+impl<T: Clone> AddressMap<T> {
+    pub fn insert(&mut self, address: &str, value: T) {
+        match Address::parse(address) {
+            None => {}
+            Some(Address::Name(name)) => {
+                self.exact.insert(name, value);
+            }
+            Some(Address::Phone { digits, international }) => {
+                if let Some(tail) = tail(&digits) {
+                    self.tails.entry(tail.to_owned()).or_default().push((digits.clone(), international, value.clone()));
+                }
+                self.exact.insert(digits, value);
+            }
+        }
+    }
+
+    pub fn get(&self, address: &str) -> Option<&T> {
+        match Address::parse(address)? {
+            Address::Name(name) => self.exact.get(&name),
+            Address::Phone { digits, international } => self.exact.get(&digits).or_else(|| {
+                let candidates = self.tails.get(tail(&digits)?)?;
+                candidates
+                    .iter()
+                    .rev()
+                    .find(|(other, other_international, _)| {
+                        !(international && *other_international) && (digits.ends_with(other.as_str()) || other.ends_with(digits.as_str()))
+                    })
+                    .map(|(_, _, value)| value)
+            }),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.exact.is_empty()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Entry {
+    id: String,
+    name: String,
+    avatar: Option<String>,
+}
+
+/// Name, photo and contact id by address.
+#[derive(Clone, Debug, Default)]
+pub struct ContactIndex {
+    entries: Vec<Entry>,
+    by_address: AddressMap<usize>,
+}
+
+impl ContactIndex {
+    pub fn new(contacts: &[Contact]) -> Self {
+        let mut index = ContactIndex::default();
+        // A card with no name says nothing about who a number belongs to.
+        for contact in contacts.iter().filter(|contact| !contact.name.trim().is_empty()) {
+            let entry = index.entries.len();
+            index.entries.push(Entry { id: contact.id.clone(), name: contact.name.clone(), avatar: contact.avatar.clone() });
+            for address in &contact.addresses {
+                index.by_address.insert(address, entry);
+            }
+        }
+        index
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn lookup(&self, address: &str) -> Option<&Entry> {
+        self.by_address.get(address).map(|&entry| &self.entries[entry])
+    }
+
+    /// The id of the contact that owns `address`.
+    pub fn owner(&self, address: &str) -> Option<&str> {
+        self.lookup(address).map(|entry| entry.id.as_str())
+    }
+
+    pub fn resolve(&self, address: &str) -> Option<&str> {
+        self.lookup(address).map(|entry| entry.name.as_str())
+    }
+
+    pub fn avatar(&self, address: &str) -> Option<&str> {
+        self.lookup(address).and_then(|entry| entry.avatar.as_deref())
+    }
+
+    fn matches(&self, handle: &Handle) -> bool {
+        let entry = self.lookup(&handle.address);
+        handle.name.as_deref() == entry.map(|entry| entry.name.as_str()) && handle.avatar.as_deref() == entry.and_then(|entry| entry.avatar.as_deref())
+    }
+
+    fn label(&self, handle: &mut Handle) {
+        let entry = self.lookup(&handle.address);
+        handle.name = entry.map(|entry| entry.name.clone());
+        handle.avatar = entry.and_then(|entry| entry.avatar.clone());
+    }
+
+    /// `message` under the names in this index, or None when it already carries them.
+    pub fn relabel_message(&self, message: &Message) -> Option<Message> {
+        if handles(message).all(|handle| self.matches(handle)) {
+            return None;
+        }
+        let mut next = message.clone();
+        for handle in next.sender.iter_mut().chain(next.tapbacks.iter_mut().filter_map(|tapback| tapback.sender.as_mut())) {
+            self.label(handle);
+        }
+        if let Some(GroupEvent::Join { who: Some(who) } | GroupEvent::Leave { who: Some(who) }) = &mut next.group_event {
+            self.label(who);
+        }
+        Some(next)
+    }
+
+    /// `chat` under the names in this index, or None when it already carries them.
+    pub fn relabel_chat(&self, chat: &Chat) -> Option<Chat> {
+        let last_message = chat.last_message.as_ref().and_then(|message| self.relabel_message(message));
+        if last_message.is_none() && chat.participants.iter().all(|handle| self.matches(handle)) {
+            return None;
+        }
+        let mut next = chat.clone();
+        next.participants.iter_mut().for_each(|handle| self.label(handle));
+        if last_message.is_some() {
+            next.last_message = last_message;
+        }
+        Some(next)
+    }
+}
+
+fn handles(message: &Message) -> impl Iterator<Item = &Handle> {
+    let who = match &message.group_event {
+        Some(GroupEvent::Join { who } | GroupEvent::Leave { who }) => who.as_ref(),
+        _ => None,
+    };
+    message.sender.iter().chain(message.tapbacks.iter().filter_map(|tapback| tapback.sender.as_ref())).chain(who)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn contact(id: &str, name: &str, addresses: &[&str], avatar: Option<&str>) -> Contact {
+        Contact { id: id.into(), name: name.into(), addresses: addresses.iter().map(|&address| address.into()).collect(), avatar: avatar.map(str::to_owned) }
+    }
+
+    #[test]
+    fn matches_a_number_however_either_side_wrote_it() {
+        let contacts = ContactIndex::new(&[contact("1", "Casey", &["+1 (555) 555-0100"], None), contact("2", "Marta", &["612 34 56 78"], None)]);
+        for written in ["5555550100", "15555550100", "+15555550100", "001 555 555 0100"] {
+            assert_eq!(contacts.resolve(written), Some("Casey"), "{written}");
+        }
+        for written in ["+34612345678", "0034612345678", "612345678"] {
+            assert_eq!(contacts.resolve(written), Some("Marta"), "{written}");
+        }
+        assert_eq!(contacts.resolve("+34600000000"), None);
+    }
+
+    #[test]
+    fn drops_the_trunk_zero_written_in_front_of_or_inside_a_number() {
+        let contacts = ContactIndex::new(&[contact("1", "Ine", &["0470 00 00 01"], None), contact("2", "Joe", &["+44 (0)20 7946 0000"], None)]);
+        assert_eq!(contacts.resolve("+32470000001"), Some("Ine"));
+        assert_eq!(contacts.resolve("+442079460000"), Some("Joe"));
+    }
+
+    #[test]
+    fn keeps_two_international_numbers_apart_when_only_their_ends_agree() {
+        let contacts = ContactIndex::new(&[contact("1", "New York", &["+1 212 555 0100"], None)]);
+        assert_eq!(contacts.resolve("+13125550100"), None);
+        assert_eq!(contacts.resolve("+12125550100"), Some("New York"));
+    }
+
+    #[test]
+    fn matches_eight_digit_countries_and_leaves_short_codes_exact() {
+        let contacts = ContactIndex::new(&[contact("1", "Mads", &["20 12 34 56"], None), contact("2", "Carrier", &["222"], None)]);
+        assert_eq!(contacts.resolve("+4520123456"), Some("Mads"));
+        assert_eq!(contacts.resolve("222"), Some("Carrier"));
+        assert_eq!(contacts.resolve("+34600111222"), None);
+    }
+
+    #[test]
+    fn compares_emails_and_sender_ids_without_case_and_never_by_their_digits() {
+        let contacts = ContactIndex::new(&[contact("1", "Drew", &["Drew@Example.com"], None), contact("2", "Shop", &["Info2"], None)]);
+        assert_eq!(contacts.resolve("drew@example.com"), Some("Drew"));
+        assert_eq!(contacts.resolve("INFO2"), Some("Shop"));
+        assert_eq!(contacts.resolve("Promo2"), None);
+    }
+
+    #[test]
+    fn a_card_without_a_name_never_hides_one_that_has_it() {
+        let contacts = ContactIndex::new(&[contact("1", "Casey", &["+15555550100"], None), contact("2", "", &["+15555550100"], None)]);
+        assert_eq!(contacts.resolve("+15555550100"), Some("Casey"));
+        assert_eq!(contacts.owner("+15555550100"), Some("1"));
+    }
+
+    #[test]
+    fn resolves_an_avatar_with_the_same_address_normalisation_as_the_name() {
+        let contacts = ContactIndex::new(&[
+            contact("1", "Casey", &["+1 (555) 555-0100"], Some("/cache/avatars/contact-1.jpg")),
+            contact("2", "Drew", &["drew@example.com"], None),
+        ]);
+        assert_eq!(contacts.avatar("5555550100"), Some("/cache/avatars/contact-1.jpg"));
+        assert_eq!(contacts.avatar("drew@example.com"), None);
+        assert_eq!(contacts.avatar("+15555559999"), None);
+    }
+}

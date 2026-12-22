@@ -54,9 +54,9 @@ fn sharing() -> bool {
     true
 }
 
-/// Emails compare case-insensitively; phone numbers on their last 9 digits.
+/// Emails and alphanumeric sender ids compare case-insensitively; phone numbers on their last 9 digits.
 pub fn normalize_address(address: &str) -> String {
-    if address.contains('@') {
+    if address.contains('@') || address.chars().any(char::is_alphabetic) {
         return address.to_lowercase();
     }
     let digits: String = address.chars().filter(char::is_ascii_digit).collect();
@@ -136,6 +136,7 @@ mod tests {
     #[test]
     fn emails_compare_case_insensitively() {
         assert_eq!(normalize_address("Alex@Example.com"), "alex@example.com");
+        assert_eq!(normalize_address("Info2"), "info2");
     }
 
     #[test]

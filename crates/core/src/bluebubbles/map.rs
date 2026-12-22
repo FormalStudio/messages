@@ -10,6 +10,7 @@ use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use crate::contacts::ContactIndex;
 use crate::model::{
     Attachment, Chat, Contact, GroupEvent, Handle, Message, MessagePart, Reaction, RichRun, ServerInfo, Service, TapbackKind, TextEffect,
     UrlPreview, UNKNOWN_MIME,
@@ -941,81 +942,10 @@ pub fn to_contact(raw: &RawContact, avatar_path: Option<String>) -> Contact {
     });
     Contact {
         id: raw.id_string(),
-        name: name.or_else(|| addresses.first().cloned()).unwrap_or_default(),
+        name: name.unwrap_or_default(),
         // The server gives no mime hint; Apple Contacts thumbnails are JPEG in practice.
         avatar: avatar_path.or_else(|| present(&raw.avatar).map(|avatar| format!("data:image/jpeg;base64,{avatar}"))),
         addresses,
-    }
-}
-
-fn normalize_digits(address: &str) -> String {
-    address.chars().filter(char::is_ascii_digit).collect()
-}
-
-#[derive(Clone, Debug)]
-struct ContactEntry {
-    name: String,
-    avatar: Option<String>,
-}
-
-/// Name and avatar by address: exact digits, then the last nine digits, emails case-insensitive.
-#[derive(Clone, Debug, Default)]
-pub struct ContactIndex {
-    entries: Vec<ContactEntry>,
-    by_digits: HashMap<String, usize>,
-    by_last9: HashMap<String, usize>,
-    by_email: HashMap<String, usize>,
-}
-
-fn last9(digits: &str) -> &str {
-    &digits[digits.len() - 9..]
-}
-
-impl ContactIndex {
-    pub fn new(contacts: &[Contact]) -> Self {
-        let mut index = ContactIndex::default();
-        for contact in contacts {
-            let entry = index.entries.len();
-            index.entries.push(ContactEntry { name: contact.name.clone(), avatar: contact.avatar.clone() });
-            for address in &contact.addresses {
-                if address.contains('@') {
-                    index.by_email.insert(address.to_lowercase(), entry);
-                    continue;
-                }
-                let digits = normalize_digits(address);
-                if digits.is_empty() {
-                    continue;
-                }
-                // Contacts often store a number without its country code while
-                // chat.db has it; the last nine digits survive that and a trunk zero.
-                if digits.len() >= 9 {
-                    index.by_last9.insert(last9(&digits).to_owned(), entry);
-                }
-                index.by_digits.insert(digits, entry);
-            }
-        }
-        index
-    }
-
-    fn lookup(&self, address: &str) -> Option<&ContactEntry> {
-        let entry = if address.contains('@') {
-            self.by_email.get(&address.to_lowercase())
-        } else {
-            let digits = normalize_digits(address);
-            if digits.is_empty() {
-                return None;
-            }
-            self.by_digits.get(&digits).or_else(|| if digits.len() >= 9 { self.by_last9.get(last9(&digits)) } else { None })
-        };
-        entry.map(|&index| &self.entries[index])
-    }
-
-    pub fn resolve(&self, address: &str) -> Option<&str> {
-        self.lookup(address).map(|entry| entry.name.as_str())
-    }
-
-    pub fn avatar(&self, address: &str) -> Option<&str> {
-        self.lookup(address).and_then(|entry| entry.avatar.as_deref())
     }
 }
 
@@ -1326,6 +1256,12 @@ mod tests {
     }
 
     #[test]
+    fn a_contact_without_a_name_stays_nameless_instead_of_taking_its_number() {
+        let raw = raw_contact(json!({ "id": "1", "phoneNumbers": [{ "address": "+15555550100" }], "emails": [] }));
+        assert_eq!(to_contact(&raw, None).name, "");
+    }
+
+    #[test]
     fn builds_a_data_url_from_a_base64_avatar() {
         let raw = raw_contact(json!({ "id": "1", "displayName": "Riley", "phoneNumbers": [], "emails": [], "avatar": "aGVsbG8=" }));
         assert_eq!(to_contact(&raw, None).avatar.as_deref(), Some("data:image/jpeg;base64,aGVsbG8="));
@@ -1335,47 +1271,6 @@ mod tests {
     fn prefers_a_given_avatar_path_over_the_base64_payload() {
         let raw = raw_contact(json!({ "id": "1", "displayName": "Riley", "phoneNumbers": [], "emails": [], "avatar": "aGVsbG8=" }));
         assert_eq!(to_contact(&raw, Some("/cache/avatars/contact-1.jpg".into())).avatar.as_deref(), Some("/cache/avatars/contact-1.jpg"));
-    }
-
-    // ContactIndex
-
-    #[test]
-    fn normalizes_phone_numbers_across_formatting_differences() {
-        let contacts = ContactIndex::new(&[contact("1", "Casey", &["+1 (555) 555-0100"], None)]);
-        assert_eq!(contacts.resolve("5555550100"), Some("Casey"));
-        assert_eq!(contacts.resolve("15555550100"), Some("Casey"));
-        assert_eq!(contacts.resolve("+15555550100"), Some("Casey"));
-    }
-
-    #[test]
-    fn lowercases_emails() {
-        let contacts = ContactIndex::new(&[contact("1", "Drew", &["Drew@Example.com"], None)]);
-        assert_eq!(contacts.resolve("drew@example.com"), Some("Drew"));
-    }
-
-    #[test]
-    fn returns_none_for_an_unknown_address() {
-        let contacts = ContactIndex::new(&[contact("1", "Casey", &["+15555550100"], None)]);
-        assert_eq!(contacts.resolve("+15555559999"), None);
-    }
-
-    #[test]
-    fn resolves_an_avatar_with_the_same_address_normalisation_as_the_name() {
-        let contacts = ContactIndex::new(&[
-            contact("1", "Casey", &["+1 (555) 555-0100"], Some("/cache/avatars/contact-1.jpg")),
-            contact("2", "Drew", &["drew@example.com"], None),
-        ]);
-        assert_eq!(contacts.avatar("5555550100"), Some("/cache/avatars/contact-1.jpg"));
-        assert_eq!(contacts.avatar("drew@example.com"), None);
-        assert_eq!(contacts.avatar("+15555559999"), None);
-    }
-
-    #[test]
-    fn resolves_a_plus34_handle_against_a_contact_stored_with_nine_local_digits() {
-        let index = ContactIndex::new(&[contact("1", "Marta", &["612 34 56 78"], None)]);
-        assert_eq!(index.resolve("+34612345678"), Some("Marta"));
-        assert_eq!(index.resolve("0034612345678"), Some("Marta"));
-        assert_eq!(index.resolve("+34600000000"), None);
     }
 
     // chat and message service resolution

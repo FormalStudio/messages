@@ -8,6 +8,7 @@ pub mod bluebubbles;
 pub mod cache;
 pub mod clipboard;
 pub mod config;
+pub mod contacts;
 pub mod conversations;
 pub mod dedupe;
 pub mod demo;

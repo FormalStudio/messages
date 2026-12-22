@@ -889,6 +889,10 @@ impl Transport for DemoTransport {
         Ok(out)
     }
 
+    async fn refresh_contacts(&self) -> TransportResult<()> {
+        Ok(())
+    }
+
     async fn list_contacts(&self) -> TransportResult<Vec<Contact>> {
         Ok(self
             .inner

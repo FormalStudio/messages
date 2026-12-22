@@ -46,7 +46,7 @@ pub enum TransportEvent {
     Message(Message),
     Chat(Chat),
     ChatRemoved { chat_guid: String },
-    /// The address book, once the transport has fetched it.
+    /// The address book, each time the transport has read a new one.
     Contacts(Vec<Contact>),
     Typing { chat_guid: String, typing: bool },
     Read { chat_guid: String, read: bool },
@@ -155,6 +155,8 @@ pub trait Transport: Send + Sync + 'static {
     /// Empty `query` with `after` lists everything created since then, oldest first; the store reconciles with it.
     async fn search_messages(&self, query: &str, filters: &SearchFilters) -> TransportResult<Vec<Message>>;
     async fn list_contacts(&self) -> TransportResult<Vec<Contact>>;
+    /// Asks whether the address book changed since it was last read, and emits `Contacts` when it did.
+    async fn refresh_contacts(&self) -> TransportResult<()>;
 
     async fn send_text(&self, chat_guid: &str, text: &str, options: SendTextOptions) -> TransportResult<Message>;
     async fn send_attachment(&self, chat_guid: &str, path: &Path, options: SendAttachmentOptions) -> TransportResult<Message>;

@@ -87,7 +87,7 @@ impl NewChat {
                 if !chosen.contains(address.as_str())
                     && (contact.name.to_lowercase().contains(&needle) || address.to_lowercase().contains(&needle))
                 {
-                    out.push(Recipient { address: address.clone(), name: Some(contact.name.clone()) });
+                    out.push(Recipient { address: address.clone(), name: Some(contact.name.clone()).filter(|name| !name.is_empty()) });
                 }
             }
         }
