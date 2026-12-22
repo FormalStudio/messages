@@ -811,7 +811,7 @@ impl Transport for DemoTransport {
             private_api: true,
             helper_connected: true,
             icloud_account: Some("you@icloud.com".into()),
-            computer: Some("you@demo".into()),
+            imessage_account: None,
         })
     }
 
@@ -855,7 +855,11 @@ impl Transport for DemoTransport {
 
     // The fixtures reach the store as events, so the table behind them never moves.
     async fn latest_row(&self) -> TransportResult<RowCursor> {
-        Ok(RowCursor::default())
+        Ok(RowCursor { row: 0, guid: self.guid_at(0).await? })
+    }
+
+    async fn guid_at(&self, _row: i64) -> TransportResult<Option<String>> {
+        Ok(Some("demo".into()))
     }
 
     async fn rows_since(&self, _cursor: &RowCursor) -> TransportResult<Option<u64>> {
@@ -934,17 +938,17 @@ impl Transport for DemoTransport {
             .collect())
     }
 
-    async fn send_text(&self, chat_guid: &str, text: &str, options: SendTextOptions) -> TransportResult<Message> {
+    async fn send_text(&self, _: Cleared, chat_guid: &str, text: &str, options: SendTextOptions) -> TransportResult<Message> {
         self.inner.send_text(chat_guid, text, options).await
     }
 
     async fn prepare_attachment(&self, path: &Path) -> TransportResult<Upload> {
-        Upload::open(path).await.map_err(|error| TransportError::Unsent(error.to_string()))
+        Upload::read(path).await.map_err(|error| TransportError::Unsent(error.to_string()))
     }
 
-    async fn send_attachment(&self, chat_guid: &str, upload: Upload, options: SendAttachmentOptions) -> TransportResult<Message> {
+    async fn send_attachment(&self, _: Cleared, chat_guid: &str, upload: Upload, options: SendAttachmentOptions) -> TransportResult<Message> {
         let chat = self.inner.chat(chat_guid)?;
-        let Upload { path, length: bytes, .. } = upload;
+        let Upload { path, bytes } = upload;
         let name = options
             .name
             .clone()
@@ -963,7 +967,7 @@ impl Transport for DemoTransport {
                 guid: format!("demo-upload-{seq}"),
                 name,
                 mime: mime_for_path(&path),
-                bytes,
+                bytes: bytes.len() as u64,
                 width: None,
                 height: None,
                 measured: false,
@@ -991,7 +995,7 @@ impl Transport for DemoTransport {
             .ok_or_else(|| TransportError::Network(format!("Attachment {attachment_guid} is not in the demo set")))
     }
 
-    async fn create_chat(&self, addresses: &[String], first_message: &str, service: Option<Service>) -> TransportResult<Chat> {
+    async fn create_chat(&self, _: Cleared, addresses: &[String], first_message: &str, service: Option<Service>) -> TransportResult<Chat> {
         let service = service.unwrap_or_default();
         let first = addresses.first().cloned().unwrap_or_else(|| "unknown".into());
         let prefix = match service {
@@ -1034,12 +1038,12 @@ impl Transport for DemoTransport {
         Ok(self.inner.chat(&chat_guid).unwrap_or(chat))
     }
 
-    async fn mark_read(&self, chat_guid: &str) -> TransportResult<()> {
+    async fn mark_read(&self, _: Cleared, chat_guid: &str) -> TransportResult<()> {
         self.inner.emit(TransportEvent::Read { chat_guid: chat_guid.into(), read: true });
         Ok(())
     }
 
-    async fn delete_chat(&self, chat_guid: &str) -> TransportResult<()> {
+    async fn delete_chat(&self, _: Cleared, chat_guid: &str) -> TransportResult<()> {
         {
             let mut state = self.inner.state.lock();
             state.chats.remove(chat_guid);
@@ -1049,7 +1053,7 @@ impl Transport for DemoTransport {
         Ok(())
     }
 
-    async fn schedule_text(&self, chat_guid: &str, text: &str, send_at: Millis) -> TransportResult<ScheduledMessage> {
+    async fn schedule_text(&self, _: Cleared, chat_guid: &str, text: &str, send_at: Millis) -> TransportResult<ScheduledMessage> {
         let id = {
             let mut state = self.inner.state.lock();
             state.scheduled_seq += 1;
@@ -1081,7 +1085,7 @@ impl Transport for DemoTransport {
         Ok(list)
     }
 
-    async fn cancel_scheduled(&self, id: &str) -> TransportResult<()> {
+    async fn cancel_scheduled(&self, _: Cleared, id: &str) -> TransportResult<()> {
         let mut state = self.inner.state.lock();
         if let Some(timer) = state.scheduled_timers.remove(id) {
             timer.abort();
@@ -1090,7 +1094,7 @@ impl Transport for DemoTransport {
         Ok(())
     }
 
-    async fn react(&self, chat_guid: &str, message_guid: &str, kind: TapbackKind, options: ReactOptions) -> TransportResult<()> {
+    async fn react(&self, _: Cleared, chat_guid: &str, message_guid: &str, kind: TapbackKind, options: ReactOptions) -> TransportResult<()> {
         let chat = self.inner.chat(chat_guid)?;
         let reaction = Message {
             guid: self.inner.next_guid(),
@@ -1109,25 +1113,25 @@ impl Transport for DemoTransport {
         Ok(())
     }
 
-    async fn mark_unread(&self, chat_guid: &str) -> TransportResult<()> {
+    async fn mark_unread(&self, _: Cleared, chat_guid: &str) -> TransportResult<()> {
         self.inner.emit(TransportEvent::Read { chat_guid: chat_guid.into(), read: false });
         Ok(())
     }
 
-    async fn edit_message(&self, chat_guid: &str, message_guid: &str, text: &str, _options: EditOptions) -> TransportResult<Message> {
+    async fn edit_message(&self, _: Cleared, chat_guid: &str, message_guid: &str, text: &str, _options: EditOptions) -> TransportResult<Message> {
         let target = self.find(chat_guid, message_guid)?;
         let updated = Message { text: text.into(), date_edited: Some(now_ms()), ..target };
         self.inner.push(updated.clone(), false);
         Ok(updated)
     }
 
-    async fn unsend_message(&self, chat_guid: &str, message_guid: &str, _part_index: Option<u32>) -> TransportResult<()> {
+    async fn unsend_message(&self, _: Cleared, chat_guid: &str, message_guid: &str, _part_index: Option<u32>) -> TransportResult<()> {
         let target = self.find(chat_guid, message_guid)?;
         self.inner.push(Message { date_retracted: Some(now_ms()), ..target }, false);
         Ok(())
     }
 
-    async fn rename_group(&self, chat_guid: &str, name: &str) -> TransportResult<()> {
+    async fn rename_group(&self, _: Cleared, chat_guid: &str, name: &str) -> TransportResult<()> {
         let chat = self.inner.chat(chat_guid)?;
         let next = Chat { display_name: Some(name.into()), ..chat.clone() };
         self.inner.state.lock().chats.insert(chat_guid.into(), next.clone());
@@ -1136,7 +1140,7 @@ impl Transport for DemoTransport {
         Ok(())
     }
 
-    async fn add_participant(&self, chat_guid: &str, address: &str) -> TransportResult<()> {
+    async fn add_participant(&self, _: Cleared, chat_guid: &str, address: &str) -> TransportResult<()> {
         let chat = self.inner.chat(chat_guid)?;
         let who = Handle { address: address.into(), service: chat.service, name: None, avatar: None };
         let mut next = chat.clone();
@@ -1147,7 +1151,7 @@ impl Transport for DemoTransport {
         Ok(())
     }
 
-    async fn remove_participant(&self, chat_guid: &str, address: &str) -> TransportResult<()> {
+    async fn remove_participant(&self, _: Cleared, chat_guid: &str, address: &str) -> TransportResult<()> {
         let chat = self.inner.chat(chat_guid)?;
         let who = chat.participants.iter().find(|item| item.address == address).cloned();
         let mut next = chat.clone();
@@ -1158,13 +1162,13 @@ impl Transport for DemoTransport {
         Ok(())
     }
 
-    async fn leave_group(&self, chat_guid: &str) -> TransportResult<()> {
+    async fn leave_group(&self, _: Cleared, chat_guid: &str) -> TransportResult<()> {
         let chat = self.inner.chat(chat_guid)?;
         self.inner.push(self.inner.group_event(&chat, GroupEvent::Leave), true);
         Ok(())
     }
 
-    async fn set_group_icon(&self, _chat_guid: &str, _path: &Path) -> TransportResult<()> {
+    async fn set_group_icon(&self, _: Cleared, _chat_guid: &str, _path: &Path) -> TransportResult<()> {
         Ok(())
     }
 
@@ -1172,20 +1176,20 @@ impl Transport for DemoTransport {
         Ok(if address == self.inner.people.ben.address { FocusStatus::Silenced } else { FocusStatus::None })
     }
 
-    async fn notify_silenced(&self, _chat_guid: &str, _message_guid: &str) -> TransportResult<()> {
+    async fn notify_silenced(&self, _: Cleared, _chat_guid: &str, _message_guid: &str) -> TransportResult<()> {
         Ok(())
     }
 
-    async fn create_facetime_link(&self) -> TransportResult<String> {
+    async fn create_facetime_link(&self, _: Cleared) -> TransportResult<String> {
         Ok("https://facetime.apple.com/join#v=1&p=demo".into())
     }
 
-    async fn answer_facetime(&self, _call_uuid: &str) -> TransportResult<String> {
+    async fn answer_facetime(&self, _: Cleared, _call_uuid: &str) -> TransportResult<String> {
         tokio::time::sleep(Duration::from_millis(1200)).await;
         Ok("https://facetime.apple.com/join#v=1&p=demo-call".into())
     }
 
-    async fn leave_facetime(&self, _call_uuid: &str) -> TransportResult<()> {
+    async fn leave_facetime(&self, _: Cleared, _call_uuid: &str) -> TransportResult<()> {
         Ok(())
     }
 }
@@ -1229,7 +1233,7 @@ mod tests {
         let demo = DemoTransport::new();
         let mut events = demo.subscribe();
         let sent = demo
-            .send_text("SMS;-;+14155550188", "hi", SendTextOptions { temp_guid: Some("temp-1".into()), ..SendTextOptions::default() })
+            .send_text(Cleared::unchecked(), "SMS;-;+14155550188", "hi", SendTextOptions { temp_guid: Some("temp-1".into()), ..SendTextOptions::default() })
             .await
             .unwrap();
         assert_eq!(sent.temp_guid.as_deref(), Some("temp-1"));

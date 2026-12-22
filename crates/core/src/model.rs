@@ -288,6 +288,9 @@ pub struct Message {
     pub effect: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The `error` is that nobody knows: it may have arrived.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unconfirmed: bool,
     #[serde(default)]
     pub is_audio: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -361,62 +364,28 @@ pub struct ServerInfo {
     pub helper_connected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icloud_account: Option<String>,
-    /// User and host name of the Mac.
+    /// The login of the newest iMessage chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub computer: Option<String>,
+    pub imessage_account: Option<String>,
 }
 
 impl ServerInfo {
-    pub fn identity(&self) -> ServerIdentity {
-        ServerIdentity { account: self.icloud_account.clone(), computer: self.computer.clone() }
+    /// Some Macs name no iCloud account. The iMessage one says less: another that signs in
+    /// shows only once it has a chat of its own.
+    pub fn account(&self) -> Option<&String> {
+        self.icloud_account.as_ref().or(self.imessage_account.as_ref())
     }
 }
 
-/// Whose messages a server sends: an account on a Mac. Its address is no part of that,
-/// since a tunnel can lead to another Mac tomorrow.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Whose messages a server sends: an Apple Account on a Mac. Its address is no part of
+/// that, since a tunnel can lead to another Mac tomorrow, and neither is the host name it
+/// reports, which follows the network. It names nothing else that stays, so the Mac is told
+/// by a message at a row of its table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerIdentity {
-    #[serde(default)]
-    pub account: Option<String>,
-    #[serde(default)]
-    pub computer: Option<String>,
-}
-
-/// How the server there is now compares to the one something was meant for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Likeness {
-    Same,
-    Other,
-    /// Nobody wrote down enough about the one it was meant for.
-    Untold,
-    /// The one there is now does not say enough.
-    Silent,
-}
-
-impl ServerIdentity {
-    /// `here` against this one, for which both have to name the Mac.
-    pub fn compare(&self, here: &Self) -> Likeness {
-        let mac = |identity: &Self| identity.computer.as_deref().map(mac_name);
-        match (mac(self), mac(here)) {
-            (None, _) => Likeness::Untold,
-            (_, None) => Likeness::Silent,
-            (Some(then), Some(now)) if then != now => Likeness::Other,
-            _ => match (&self.account, &here.account) {
-                (then, now) if then == now => Likeness::Same,
-                (None, _) => Likeness::Untold,
-                (_, None) => Likeness::Silent,
-                _ => Likeness::Other,
-            },
-        }
-    }
-}
-
-/// The server puts `user@host` together from what macOS says at that moment, and there the
-/// network the Mac is on decides what follows the first dot.
-fn mac_name(computer: &str) -> String {
-    let (user, host) = computer.rsplit_once('@').unwrap_or(("", computer));
-    let name = if host.parse::<std::net::IpAddr>().is_ok() { host } else { host.split('.').next().unwrap_or(host) };
-    format!("{user}@{}", name.to_lowercase())
+    pub account: String,
+    pub row: i64,
+    pub guid: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -541,32 +510,6 @@ pub fn tapback_glyph(kind: TapbackKind, emoji: Option<&str>) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_server_is_the_same_by_account_and_mac_and_never_by_address() {
-        let server = |account: &str, computer: &str| {
-            let known = |value: &str| (!value.is_empty()).then(|| value.to_owned());
-            ServerIdentity { account: known(account), computer: known(computer) }
-        };
-        let mine = server("me", "me@mac.local");
-        for (here, expected) in [
-            (server("me", "me@mac.local"), Likeness::Same),
-            (server("me", "me@Mac.office.lan"), Likeness::Same),
-            (server("me", "me@studio.local"), Likeness::Other),
-            (server("me", "you@mac.local"), Likeness::Other),
-            (server("you", "me@mac.local"), Likeness::Other),
-            (server("", "me@studio.local"), Likeness::Other),
-            (server("", "me@mac.local"), Likeness::Silent),
-            (server("me", ""), Likeness::Silent),
-            (server("", ""), Likeness::Silent),
-        ] {
-            assert_eq!(mine.compare(&here), expected, "{here:?}");
-        }
-        assert_eq!(server("", "me@mac").compare(&server("", "me@mac")), Likeness::Same);
-        assert_eq!(server("", "me@mac").compare(&mine), Likeness::Untold);
-        assert_eq!(server("me", "").compare(&mine), Likeness::Untold);
-        assert_eq!(server("me", "me@10.0.0.1").compare(&server("me", "me@10.0.0.2")), Likeness::Other);
-    }
 
     fn info(macos: &str, private_api: bool, helper_connected: bool) -> ServerInfo {
         ServerInfo { version: "1.9.9".into(), macos_version: Some(macos.into()), private_api, helper_connected, ..ServerInfo::default() }

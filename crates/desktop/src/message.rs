@@ -381,6 +381,11 @@ pub(crate) fn failed(message: &Message) -> bool {
     delivery_state(message) == DeliveryState::Failed
 }
 
+/// What the action on a send that ended is called: one that may have arrived goes out a second time.
+pub(crate) fn retry_label(message: &Message) -> &'static str {
+    if message.unconfirmed { "Send Again" } else { "Try Again" }
+}
+
 /// The message's context menu: tapbacks, retry, reply, copy, translate, links, the first
 /// attachment, edit and undo send, each where the server and the message allow it.
 pub fn message_menu(menu: ContextMenu, data: &MessageRowData, props: &RowProps) -> ContextMenu {
@@ -412,7 +417,7 @@ pub fn message_menu(menu: ContextMenu, data: &MessageRowData, props: &RowProps) 
         menu = menu.separator();
     }
     if failed {
-        menu = menu.item("Try Again", Retry(at(data)));
+        menu = menu.item(retry_label(message), Retry(at(data)));
     }
     if caps.replies && !failed {
         menu = menu.item("Reply", Reply(at(data)));
@@ -1087,6 +1092,7 @@ pub fn render(data: &MessageRowData, props: &RowProps, media: &Media, theme: &Th
         column.push(
             h_flex()
                 .id(format!("footer-{}", data.key))
+                .flex_wrap()
                 .gap_1()
                 .px_1()
                 .when(from_me, |row| row.justify_end())
@@ -1101,7 +1107,7 @@ pub fn render(data: &MessageRowData, props: &RowProps, media: &Media, theme: &Th
                 })
                 .when(failed, |row| {
                     row.child(
-                        link(format!("retry-{}", data.key), "Try Again")
+                        link(format!("retry-{}", data.key), retry_label(message))
                             .on_click(move |_, window, cx| crate::ui::dispatch(window, cx, retry.clone())),
                     )
                 })

@@ -246,7 +246,7 @@ pub struct RawServerInfo {
     #[serde(default, deserialize_with = "opt_string")]
     pub detected_icloud: Option<String>,
     #[serde(default, deserialize_with = "opt_string")]
-    pub computer_id: Option<String>,
+    pub detected_imessage: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -898,6 +898,7 @@ pub fn to_message(raw: &RawMessage, chat_guid: Option<&str>, options: &MapOption
         sticker_for,
         effect: raw.expressive_send_style_id.clone(),
         error: (raw.error != 0).then(|| format!("Not delivered (error {})", raw.error)),
+        unconfirmed: false,
         is_audio: raw.is_audio_message.unwrap_or(false),
         group_event: if raw.item_type != 0 { parse_group_event(raw, options) } else { None },
         sender,
@@ -951,7 +952,7 @@ pub fn to_server_info(raw: &RawServerInfo) -> ServerInfo {
         private_api: raw.private_api,
         helper_connected: raw.helper_connected,
         icloud_account: raw.detected_icloud.clone().filter(|account| !account.is_empty()),
-        computer: raw.computer_id.clone().filter(|computer| !computer.is_empty()),
+        imessage_account: raw.detected_imessage.clone().filter(|account| !account.is_empty()),
     }
 }
 
@@ -1241,7 +1242,7 @@ mod tests {
                 private_api: true,
                 helper_connected: true,
                 icloud_account: Some("user@icloud.com".into()),
-                computer: Some("user@mac.local".into()),
+                imessage_account: None,
             }
         );
     }

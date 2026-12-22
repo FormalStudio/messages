@@ -49,7 +49,8 @@ pub struct NewChat {
     draft: Draft,
     recipients: Vec<Recipient>,
     busy: bool,
-    error: bool,
+    /// Why the last try did not start one, as far as the store knows.
+    error: Option<String>,
 }
 
 impl NewChat {
@@ -61,7 +62,7 @@ impl NewChat {
             draft: Draft::default(),
             recipients: Vec::new(),
             busy: false,
-            error: false,
+            error: None,
         }
     }
 
@@ -124,7 +125,7 @@ impl NewChat {
         let addresses: Vec<String> = self.recipients.iter().map(|r| r.address.clone()).collect();
         let text = self.draft.text.trim().to_owned();
         self.busy = true;
-        self.error = false;
+        self.error = None;
         cx.notify();
         crate::rt::spawn_for(
             cx.weak_entity(),
@@ -139,7 +140,7 @@ impl NewChat {
                     }
                     Err(error) => {
                         tracing::warn!("new chat: {error}");
-                        this.error = true;
+                        this.error = Some(error);
                     }
                 }
                 cx.notify();
@@ -290,9 +291,7 @@ impl Render for NewChat {
                                 .child(label("Type a name, phone number or email above.").secondary()),
                         )
                     })
-                    .when(self.error, |col| {
-                        col.child(label("Could not start the conversation.").tone(LabelTone::Danger).mx_4())
-                    }),
+                    .children(self.error.clone().map(|error| label(error).tone(LabelTone::Danger).mx_4())),
             )
             .child(
                 div().px_4().py_2().child(
