@@ -17,8 +17,6 @@ use crate::actions::*;
 use crate::bridge::{self, Bridge, Topic};
 use crate::ui;
 
-/// My own messages stay editable this long.
-const EDIT_WINDOW_MS: i64 = 15 * 60_000;
 const GIF_CELL: f32 = 84.;
 const GIF_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(300);
 
@@ -235,13 +233,7 @@ impl Composer {
             conversation_messages(&state, &chat)
                 .into_iter()
                 .rev()
-                .find(|m| {
-                    m.from_me
-                        && m.error.is_none()
-                        && m.date_retracted.is_none()
-                        && m.attachments.is_empty()
-                        && now - m.date < EDIT_WINDOW_MS
-                })
+                .find(|m| crate::rows::can_edit(m, now))
                 .map(|m| m.guid.clone())
         };
         let Some(target) = target else { return false };

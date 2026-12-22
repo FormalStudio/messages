@@ -19,7 +19,7 @@ use nd::prelude::*;
 use nd::theme::FillRole;
 
 use crate::actions::*;
-use crate::rows::{EDIT_WINDOW_MS, MessageRowData, TapbackGroup, UNSEND_WINDOW_MS, effect_name, tapback_groups};
+use crate::rows::{MessageRowData, TapbackGroup, UNSEND_WINDOW_MS, can_edit, effect_name, tapback_groups};
 use crate::ui;
 
 /// Images up to this size download on their own; bigger ones wait for a click.
@@ -420,8 +420,7 @@ pub fn message_menu(menu: ContextMenu, data: &MessageRowData, props: &RowProps) 
     if message.from_me && !failed && message.service == Service::IMessage && (caps.edit || caps.unsend) {
         menu = menu.separator();
         if caps.edit {
-            let editable = age <= EDIT_WINDOW_MS && message.attachments.is_empty() && !message.attachment_pending;
-            menu = menu.entry(MenuItem::action("Edit", Edit(at(data))).enabled(editable));
+            menu = menu.entry(MenuItem::action("Edit", Edit(at(data))).enabled(can_edit(message, ui::now_ms())));
         }
         if caps.unsend {
             menu = menu

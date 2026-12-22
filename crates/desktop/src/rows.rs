@@ -8,12 +8,23 @@ use messages_core::format::{format_separator, format_time, needs_separator};
 use messages_core::{DeliveryState, GroupEvent, Message, Service, Tapback, delivery_state, handle_name, tapback_glyph};
 use nd::components::RunPosition as Position;
 
-/// Same author within this long joins the previous bubble's run.
 pub const EDIT_WINDOW_MS: i64 = 15 * 60_000;
 pub const UNSEND_WINDOW_MS: i64 = 2 * 60_000;
 
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+/// Whether the Mac takes an edit of `message`: my own words, sent as an iMessage a short while ago.
+pub fn can_edit(message: &Message, now: i64) -> bool {
+    message.from_me
+        && message.service == Service::IMessage
+        && message.error.is_none()
+        && message.date_retracted.is_none()
+        && message.group_event.is_none()
+        && message.attachments.is_empty()
+        && !message.attachment_pending
+        && now - message.date <= EDIT_WINDOW_MS
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -274,6 +285,22 @@ mod tests {
         };
         edit(&mut message);
         Arc::new(message)
+    }
+
+    #[test]
+    fn only_my_own_recent_words_can_be_edited() {
+        let mine = |edit: fn(&mut Message)| {
+            message("hi", 0, |m| {
+                m.from_me = true;
+                edit(m);
+            })
+        };
+        assert!(can_edit(&mine(|_| ()), EDIT_WINDOW_MS));
+        assert!(!can_edit(&mine(|_| ()), EDIT_WINDOW_MS + 1));
+        assert!(!can_edit(&mine(|m| m.attachment_pending = true), 0));
+        assert!(!can_edit(&mine(|m| m.service = Service::Sms), 0));
+        assert!(!can_edit(&mine(|m| m.date_retracted = Some(1)), 0));
+        assert!(!can_edit(&message("hi", 0, |_| ()), 0));
     }
 
     fn options(silenced_by: Option<&str>) -> BuildOptions<'_> {
