@@ -70,8 +70,9 @@ that is not in the list yet waits in `Private.unplaced` until it is. Names are n
 row either: `ContactIndex` (`contacts.rs`) labels rows as they enter the store
 and labels them all again when the address book changed. A card's number without a
 country code that two people in the chats could have names neither of them
-(`ContactIndex::contested`). An address on the cards of several people reads
-"Ana or Ben" and is owned by neither, so there is no photo and no merged conversation.
+(`ContactIndex::contested`). An address on several cards reads "Ana or Ben" and is
+owned by neither, so there is no photo and no merged conversation. Two cards of the same
+name are still two cards: the name shows once, and nothing is merged.
 Grouping goes by the same lookup.
 
 chat.db keeps one chat per address, so one person can be two rows. The store

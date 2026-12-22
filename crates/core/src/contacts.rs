@@ -86,6 +86,15 @@ fn same_name(a: &str, b: &str) -> bool {
     a.split_whitespace().map(str::to_lowercase).eq(b.split_whitespace().map(str::to_lowercase))
 }
 
+/// What an address on all of `cards` shows, in whatever order they came.
+fn either_of(mut cards: Vec<&Entry>) -> Entry {
+    cards.sort_by(|a, b| (a.name.trim(), &a.id).cmp(&(b.name.trim(), &b.id)));
+    let avatar = cards.iter().find_map(|card| card.avatar.clone());
+    cards.dedup_by(|a, b| same_name(&a.name, &b.name));
+    let name = cards.iter().map(|card| card.name.trim()).collect::<Vec<_>>().join(EITHER);
+    Entry { id: None, name, avatar: avatar.filter(|_| cards.len() == 1) }
+}
+
 fn tail(digits: &str) -> Option<&str> {
     digits.len().checked_sub(NATIONAL_DIGITS).map(|start| &digits[start..])
 }
@@ -140,7 +149,7 @@ impl<T: PartialEq> AddressMap<T> {
 
 #[derive(Clone, Debug)]
 struct Entry {
-    /// None for an address on the cards of several people.
+    /// None for an address on several cards.
     id: Option<String>,
     name: String,
     avatar: Option<String>,
@@ -157,9 +166,10 @@ pub struct ContactIndex {
 }
 
 impl ContactIndex {
-    /// An address on cards with different names could be any of those people, a
-    /// landline at home say. It gets all their names and is owned by none of them,
-    /// so no photo is a guess and no two conversations are taken for one person's.
+    /// An address on several cards could be any of those people, a landline at home
+    /// say. It gets all their names and is owned by none of them, so no two
+    /// conversations are taken for one person's. The same name does not make two
+    /// cards one person, a father and a son say; it only makes their photo no worse a guess.
     pub fn new(contacts: &[Contact]) -> Self {
         let mut index = ContactIndex::default();
         let mut cards_of: HashMap<String, Vec<usize>> = HashMap::new();
@@ -171,19 +181,14 @@ impl ContactIndex {
             for address in &contact.addresses {
                 let Some(key) = canonical(address) else { continue };
                 let cards = cards_of.entry(key).or_default();
-                // Two cards of one person: the one with a photo says more.
-                match cards.iter_mut().find(|other| same_name(&index.entries[**other].name, &contact.name)) {
-                    Some(other) if index.entries[*other].avatar.is_none() => *other = card,
-                    Some(_) => {}
-                    None => cards.push(card),
+                // One card can have a number twice, and be listed twice.
+                if !cards.iter().any(|other| index.entries[*other].id == index.entries[card].id) {
+                    cards.push(card);
                 }
                 let entry = match cards.as_slice() {
                     [one] => *one,
                     several => *shared.entry(several.to_vec()).or_insert_with(|| {
-                        let mut names: Vec<&str> = several.iter().map(|card| index.entries[*card].name.trim()).collect();
-                        names.sort_unstable();
-                        let name = names.join(EITHER);
-                        index.entries.push(Entry { id: None, name, avatar: None });
+                        index.entries.push(either_of(several.iter().map(|card| &index.entries[*card]).collect()));
                         index.entries.len() - 1
                     }),
                 };
@@ -376,10 +381,13 @@ mod tests {
             }
             assert_eq!((contacts.resolve("+34600000001"), contacts.owner("+34600000001")), (Some("Ana Ruiz"), Some("1")));
         }
-        // A second card of the same person is no doubt.
+        // The same name twice reads as one, and is still two cards.
         let again = contact("3", " ana  ruiz", &["+34922123456"], None);
-        let contacts = ContactIndex::new(&[again, ana]);
-        assert_eq!((contacts.owner("+34922123456"), contacts.avatar("+34922123456")), (Some("1"), Some("/ana.jpg")));
+        for cards in [[again.clone(), ana.clone()], [ana, again]] {
+            let contacts = ContactIndex::new(&cards);
+            assert_eq!((contacts.owner("+34922123456"), contacts.resolve("+34922123456")), (None, Some("Ana Ruiz")));
+            assert_eq!(contacts.avatar("+34922123456"), Some("/ana.jpg"));
+        }
     }
 
     #[test]

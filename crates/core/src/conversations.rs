@@ -184,6 +184,23 @@ mod tests {
     }
 
     #[test]
+    fn an_address_on_two_cards_of_one_name_joins_neither_whatever_their_order() {
+        let chats = vec![chat("home", "+34922000001", 30), chat("father", "+34600000001", 20), chat("son", "+34600000002", 10)];
+        let card = |id: &str, own: &str| Contact {
+            id: id.into(),
+            name: "Juan Perez".into(),
+            addresses: vec![own.into(), "+34922000001".into()],
+            avatar: None,
+        };
+        let cards = [card("1", "+34600000001"), card("2", "+34600000002")];
+        for order in [cards.clone(), [cards[1].clone(), cards[0].clone()]] {
+            let contacts = ContactIndex::new(&order);
+            assert!(group_chats(&chats, &contacts).merged.is_empty());
+            assert_eq!(contacts.resolve("+34922000001"), Some("Juan Perez"));
+        }
+    }
+
+    #[test]
     fn folds_the_same_address_without_a_contact_and_keeps_sender_ids_apart() {
         let chats = vec![
             chat("sms", "+15550101", 10),
