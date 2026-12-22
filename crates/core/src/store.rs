@@ -316,8 +316,13 @@ const FOCUS_CHATS: usize = 15;
 /// Each background Focus check is a round trip through the helper.
 const FOCUS_GAP_MS: u64 = 150;
 const PAGE: u32 = 50;
-/// Messages read again by guid in one request.
-const PENDING_BATCH: usize = 100;
+/// Messages read again by guid in one request, and in one pass.
+const PENDING_BATCH: usize = 25;
+const PENDING_BUDGET: usize = 100;
+/// How long a message that came back without its attachment is left alone: this at
+/// first, and twice as long every time after that.
+const PENDING_WAIT: Duration = Duration::from_secs(60);
+const PENDING_WAIT_MAX: Duration = Duration::from_secs(6 * 3600);
 /// Rows kept for a conversation once it is not the open one, the same depth the cache keeps on disk.
 const KEEP_MESSAGES: usize = 100;
 /// The server is slow per message once attributedBody is requested, and one big request can hang it for minutes.
@@ -770,6 +775,8 @@ struct Private {
     focus_timer: Option<AbortHandle>,
     /// Focus key to when it was last asked about, so a poll and the background pass do not ask twice.
     focus_checked_at: HashMap<String, Millis>,
+    /// How often each message without its attachment was asked for again, and when last.
+    pending_asked: HashMap<String, (u32, tokio::time::Instant)>,
     outbox: VecDeque<OutboxItem>,
     flushing: bool,
     /// Whether a pass has completed since the connection last came up.
@@ -1508,32 +1515,71 @@ impl MessagesStore {
         if self.inner.state.read().capabilities.scheduled_messages {
             self.refresh_scheduled().await;
         }
-        self.refresh_pending().await
+        self.refresh_pending().await;
+        Ok(())
     }
 
     /// An attachment that arrives after its message moves none of the dates
-    /// `sweep_changes` asks about, so the messages still without theirs are read again.
-    async fn refresh_pending(&self) -> Result<(), TransportError> {
-        let pending: Vec<String> = {
-            let state = self.inner.state.read();
-            state.messages.values().flatten().filter(|message| message.attachment_pending).map(|message| message.guid.clone()).collect()
-        };
-        for guids in pending.chunks(PENDING_BATCH) {
+    /// `sweep_changes` asks about, so the messages still without theirs are read
+    /// again: a few per pass, each less often the longer it stays the way it is.
+    async fn refresh_pending(&self) {
+        for guids in self.pending_turn().chunks(PENDING_BATCH) {
             if self.stopped() || !self.online() {
-                return Ok(());
+                return;
             }
-            let found = self.inner.transport.messages_by_guid(guids).await?;
-            self.inner.batch(|| {
-                for message in found {
-                    // Trimmed or deleted meanwhile, it would come back with a gap behind it.
-                    let here = self.inner.state.read().find_message(&message.chat_guid, &message.guid).is_some();
-                    if here {
-                        self.apply_message(message, true, true);
+            let found = match self.inner.transport.messages_by_guid(guids).await {
+                Ok(found) => found,
+                Err(error) => {
+                    tracing::warn!("attachments: {error}");
+                    // Refused for something in this batch, or no answer at all: that is for a later pass.
+                    if matches!(error, TransportError::Server { .. }) {
+                        continue;
                     }
+                    return;
                 }
+            };
+            let followups: Vec<Followup> = self.inner.update(|state, events| {
+                // Trimmed or deleted meanwhile, it would come back with a gap behind it.
+                let here = found.into_iter().filter(|message| state.find_message(&message.chat_guid, &message.guid).is_some()).collect::<Vec<_>>();
+                here.into_iter().map(|message| self.inner.apply_message(state, events, message, true, true)).collect()
             });
+            self.follow_up(followups);
         }
-        Ok(())
+    }
+
+    /// The messages whose turn it is to be asked for again, up to `PENDING_BUDGET`.
+    /// Half of that is for the open conversation, where someone is looking.
+    /// Taking a turn counts as a miss until the attachment is there.
+    fn pending_turn(&self) -> Vec<String> {
+        let state = self.inner.state.read();
+        let mut private = self.inner.private.lock();
+        let now = tokio::time::Instant::now();
+        let open: Vec<String> = state.selected_chat.as_deref().map(|selected| conversation_members(&state.grouping, selected)).unwrap_or_default();
+        let mut asked = std::mem::take(&mut private.pending_asked);
+        let mut turn: Vec<(bool, u32, std::cmp::Reverse<Millis>, String)> = Vec::new();
+        for message in state.messages.values().flatten().filter(|message| message.attachment_pending) {
+            let here = open.contains(&message.chat_guid);
+            let misses = match asked.remove(&message.guid) {
+                Some((misses, last)) => {
+                    private.pending_asked.insert(message.guid.clone(), (misses, last));
+                    let wait = PENDING_WAIT.saturating_mul(1 << (misses - 1).min(16)).min(if here { PENDING_WAIT } else { PENDING_WAIT_MAX });
+                    if now < last + wait {
+                        continue;
+                    }
+                    misses
+                }
+                None => 0,
+            };
+            turn.push((!here, misses, std::cmp::Reverse(message.date), message.guid.clone()));
+        }
+        turn.sort();
+        let elsewhere = turn.partition_point(|(elsewhere, ..)| !elsewhere);
+        turn.drain(elsewhere.min(PENDING_BUDGET / 2)..elsewhere);
+        turn.truncate(PENDING_BUDGET);
+        for (_, misses, _, guid) in &turn {
+            private.pending_asked.insert(guid.clone(), (misses + 1, now));
+        }
+        turn.into_iter().map(|(.., guid)| guid).collect()
     }
 
     /// How many messages the Mac stored since `cursor`. When the table is another
@@ -3758,7 +3804,9 @@ mod tests {
         list_failure: Option<TransportError>,
         /// The rows each `load_rows` asked for.
         row_calls: Vec<i64>,
-        guid_calls: Vec<usize>,
+        guid_calls: Vec<Vec<String>>,
+        /// Makes the server refuse every batch that asks for this one.
+        poison: Option<String>,
         /// Chats whose messages the server refuses to list.
         missing_chats: Vec<String>,
         load_calls: Vec<String>,
@@ -3824,6 +3872,7 @@ mod tests {
                 list_failure: None,
                 row_calls: Vec::new(),
                 guid_calls: Vec::new(),
+                poison: None,
                 missing_chats: Vec::new(),
                 load_calls: Vec::new(),
                 attachment_calls: Vec::new(),
@@ -3981,7 +4030,10 @@ mod tests {
 
         async fn messages_by_guid(&self, guids: &[String]) -> TransportResult<Vec<Message>> {
             let mut fake = self.lock();
-            fake.guid_calls.push(guids.len());
+            fake.guid_calls.push(guids.to_vec());
+            if fake.poison.as_ref().is_some_and(|poison| guids.contains(poison)) {
+                return Err(TransportError::Server { status: 500, message: "Server Error".into() });
+            }
             Ok(fake.messages.iter().filter(|item| guids.contains(&item.guid)).cloned().collect())
         }
 
@@ -5235,18 +5287,63 @@ mod tests {
                 item.attachment_pending = false;
                 item.attachments = media(&item.chat_guid, &format!("att-{}", item.guid), 1, 10, "image/jpeg").attachments;
             }
-            transport.lock().guid_calls.clear();
-            store.reconcile().await;
+            for _ in 0..2 {
+                tokio::time::advance(PENDING_WAIT * 2).await;
+                store.reconcile().await;
+            }
             let state = store.state();
             assert_eq!(state.messages["a"].len(), 130);
             assert!(state.messages.values().flatten().all(|item| !item.attachment_pending));
             assert_eq!(state.messages["a"].iter().chain(&state.messages["b"]).filter(|item| item.attachments.len() == 1).count(), 120 + 40);
             drop(state);
-            // The newest page of the open thread was read before them.
-            assert_eq!(transport.lock().guid_calls, [100, 20]);
             transport.lock().guid_calls.clear();
             store.reconcile().await;
             assert!(transport.lock().guid_calls.is_empty());
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn attachments_that_stay_away_cost_a_pass_little_and_every_message_gets_its_turn() {
+            let mut chats = vec![chat("open", 100_000)];
+            chats.extend((0..30).map(|index| chat(&format!("c{index}"), 1000 + index)));
+            let transport = FakeTransport::new(chats);
+            for guid in ["open".to_owned()].into_iter().chain((0..30).map(|index| format!("c{index}"))) {
+                transport.lock().messages.extend((0..50).map(|index| Message { attachment_pending: true, ..message(&guid, "", 1000 + index, false) }));
+            }
+            let store = started(&transport, StoreOptions { warm_chats: Some(0), ..options() }).await;
+            settle(&store).await;
+            for index in 0..30 {
+                store.load_older(&format!("c{index}"), true).await;
+            }
+            let of_open: HashSet<String> = store.state().messages["open"].iter().map(|row| row.guid.clone()).collect();
+            tokio::time::advance(PENDING_WAIT * 2).await;
+            transport.lock().guid_calls.clear();
+            // Nothing the server has to say about this one, in any batch.
+            transport.lock().poison = of_open.iter().next().cloned();
+
+            store.reconcile().await;
+            let first: Vec<Vec<String>> = std::mem::take(&mut transport.lock().guid_calls);
+            assert_eq!(first.iter().map(Vec::len).collect::<Vec<_>>(), [25; 4]);
+            assert_eq!(first[..2].iter().flatten().cloned().collect::<HashSet<_>>(), of_open);
+
+            // Half an hour of passes.
+            for _ in 0..60 {
+                tokio::time::advance(Duration::from_secs(30)).await;
+                store.reconcile().await;
+            }
+            let calls = std::mem::take(&mut transport.lock().guid_calls);
+            assert!(calls.len() <= 60 * 4);
+            assert_eq!(first.iter().chain(&calls).flatten().collect::<HashSet<_>>().len(), 31 * 50);
+
+            // What is not on screen comes up less and less often.
+            let elsewhere = |calls: &[Vec<String>]| calls.iter().flatten().filter(|guid| !of_open.contains(*guid)).count();
+            for _ in 0..360 {
+                tokio::time::advance(Duration::from_secs(30)).await;
+                store.reconcile().await;
+            }
+            let later = std::mem::take(&mut transport.lock().guid_calls);
+            let half_hour = elsewhere(&later[later.len() - later.len() / 6..]);
+            assert!(half_hour * 3 < elsewhere(&calls), "{half_hour} against {}", elsewhere(&calls));
             store.stop().await;
         }
 

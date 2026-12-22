@@ -54,7 +54,9 @@ decided under the state's write lock (`PageRequest::commit`, `apply_swept`).
 `before` is a date and many rows can share one, so `page_before` asks for the
 boundary again and pages on by offset until it is past it. An attachment can arrive long
 after its message without moving any date the sweep asks about, so every pass
-reads the loaded messages that are `attachment_pending` again by guid. Names are not part of a
+reads loaded messages that are `attachment_pending` again by guid: at most
+`PENDING_BUDGET` of them, the open conversation first, each half as often every
+time it comes back unchanged. A batch that fails does not hold up the rest. Names are not part of a
 row either: `ContactIndex` (`contacts.rs`) labels rows as they enter the store
 and labels them all again when the address book changed. A card's number without a
 country code that two people in the chats could have names neither of them
