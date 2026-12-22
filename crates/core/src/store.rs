@@ -691,6 +691,24 @@ impl OutboxItem {
     fn row(&self) -> Message {
         Message { error: self.state.error(), ..self.optimistic.clone() }
     }
+
+    /// The chat it was written in, as far as its guid tells: `iMessage;-;address`, with a `+` for a group.
+    fn chat(&self) -> Chat {
+        let row = self.row();
+        let identifier = self.chat_guid.rsplit(';').next().unwrap_or_default().to_owned();
+        let is_group = self.chat_guid.contains(";+;");
+        let person = Handle { address: identifier.clone(), service: row.service, name: None, avatar: None };
+        Chat {
+            guid: self.chat_guid.clone(),
+            identifier,
+            service: row.service,
+            is_group,
+            participants: if is_group { Vec::new() } else { vec![person] },
+            last_activity: row.date,
+            last_message: Some(row),
+            ..Chat::default()
+        }
+    }
 }
 
 /// What `flush_outbox` does next.
@@ -3630,6 +3648,7 @@ impl Inner {
         };
         self.private.lock().outbox.push_back(item);
         self.apply_message(state, events, optimistic, Arrival::Local);
+        self.list_unsent(state, events);
     }
 
     /// Puts sends that are not confirmed back on their rows and back in the queue, in
@@ -3646,6 +3665,29 @@ impl Inner {
             item.clamp_deadline(now_ms());
             self.apply_message(state, events, item.row(), Arrival::Local);
             self.private.lock().outbox.push_back(item);
+        }
+        self.list_unsent(state, events);
+    }
+
+    /// The chats `listed` leaves out that have a send in the outbox. Without a row in the
+    /// list nobody would see what becomes of the send, also not when this Mac or account
+    /// has no such chat.
+    fn unlisted(&self, state: &AppState, listed: &[Arc<Chat>]) -> Vec<Arc<Chat>> {
+        let missing: Vec<OutboxItem> = {
+            let private = self.private.lock();
+            if private.outbox.is_empty() {
+                return Vec::new();
+            }
+            let mut seen: HashSet<&str> = listed.iter().map(|chat| chat.guid.as_str()).collect();
+            private.outbox.iter().filter(|item| seen.insert(item.chat_guid.as_str())).cloned().collect()
+        };
+        let row = |item: &OutboxItem| Arc::new(self.with_prefs(&self.named_chat(item.chat())));
+        missing.iter().map(|item| state.chat(&item.chat_guid).cloned().unwrap_or_else(|| row(item))).collect()
+    }
+
+    fn list_unsent(&self, state: &mut AppState, events: &mut Vec<StoreEvent>) {
+        if !self.unlisted(state, &state.chats).is_empty() {
+            self.set_chats(state, events, state.chats.clone());
         }
     }
 
@@ -3743,19 +3785,13 @@ impl Inner {
 
     /// `set_chats` with the server's own list: a chat that is gone takes its
     /// thread along. When it was open, the rest of its conversation takes over,
-    /// or else the top of the list. One with a send in the outbox stays: without its
-    /// row nobody would see what becomes of the send.
-    fn replace_chats(&self, state: &mut AppState, events: &mut Vec<StoreEvent>, mut next: Vec<Arc<Chat>>) {
-        let listed: HashSet<String> = next.iter().map(|chat| chat.guid.clone()).collect();
-        {
-            let private = self.private.lock();
-            let sending: HashSet<&str> = private.outbox.iter().map(|item| item.chat_guid.as_str()).collect();
-            next.extend(state.chats.iter().filter(|chat| !listed.contains(&chat.guid) && sending.contains(chat.guid.as_str())).cloned());
-        }
-        let kept: HashSet<&str> = next.iter().map(|chat| chat.guid.as_str()).collect();
-        let gone: Vec<String> = state.chats.iter().filter(|chat| !kept.contains(chat.guid.as_str())).map(|chat| chat.guid.clone()).collect();
+    /// or else the top of the list.
+    fn replace_chats(&self, state: &mut AppState, events: &mut Vec<StoreEvent>, next: Vec<Arc<Chat>>) {
+        let before = state.chats.clone();
         let siblings = state.selected_chat.as_deref().map(|selected| conversation_members(&state.grouping, selected)).unwrap_or_default();
         self.set_chats(state, events, next);
+        let kept: HashSet<&str> = state.chats.iter().map(|chat| chat.guid.as_str()).collect();
+        let gone: Vec<String> = before.iter().filter(|chat| !kept.contains(chat.guid.as_str())).map(|chat| chat.guid.clone()).collect();
         for chat_guid in gone {
             state.messages.remove(&chat_guid);
             state.reach.remove(&chat_guid);
@@ -3767,9 +3803,10 @@ impl Inner {
         }
     }
 
-    /// Replaces the whole list: sorts it, reports rows whose Arc changed and whether
+    /// Replaces the whole list, with what is `unlisted` in it: sorts it, reports rows whose Arc changed and whether
     /// membership or order did, then regroups.
     fn set_chats(&self, state: &mut AppState, events: &mut Vec<StoreEvent>, mut next: Vec<Arc<Chat>>) {
+        next.extend(self.unlisted(state, &next));
         sort_chats(&mut next);
         let same_order = next.len() == state.chats.len() && next.iter().zip(&state.chats).all(|(a, b)| a.guid == b.guid);
         if same_order {
@@ -5238,6 +5275,61 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
+        async fn a_chat_with_a_send_in_it_is_listed_whatever_the_mac_and_the_cache_know_of_it() {
+            const PERSON: &str = "iMessage;-;+15555550101";
+            const GROUP: &str = "iMessage;+;chat1";
+            for chats_lost in [false, true] {
+                let dir = crate::dedupe::tests::TestDir::new("unlisted");
+                let options = || StoreOptions { cache: Some(Arc::new(StateCache::new(&dir.join("cache")))), warm_chats: Some(0), ..options() };
+                let first = FakeTransport::new(vec![chat(PERSON, 1000), chat(GROUP, 900)]);
+                let store = started(&first, options()).await;
+                offline(&first);
+                settle(&store).await;
+                store.send(PERSON, "to one", None);
+                store.send(GROUP, "to all", None);
+                store.stop().await;
+                if chats_lost {
+                    let file = dir.join("cache/state.json");
+                    let mut state: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+                    state["chats"] = serde_json::json!(9);
+                    std::fs::write(&file, state.to_string()).unwrap();
+                }
+
+                let second = FakeTransport::new(vec![chat("b", 5000)]);
+                (second.lock().elsewhere, second.lock().server_info) = (true, mac("you"));
+                let store = started(&second, options()).await;
+                until("the verdicts", || store.pending_sends() == 0).await;
+                let listed = || {
+                    let state = store.state();
+                    let mut listed: Vec<String> = conversation_chats(&state).iter().map(|chat| chat.guid.clone()).collect();
+                    listed.sort();
+                    listed
+                };
+                assert_eq!(listed(), ["b", GROUP, PERSON]);
+                store.refresh_chats().await.unwrap();
+                second.emit(TransportEvent::ChatRemoved { chat_guid: PERSON.into() });
+                settle(&store).await;
+                assert_eq!(listed(), ["b", GROUP, PERSON]);
+                if chats_lost {
+                    assert_eq!(store.state().chat(PERSON).map(|chat| crate::chat_title(chat)).as_deref(), Some("+15555550101"));
+                    assert_eq!(store.state().chat(GROUP).map(|chat| (chat.is_group, chat.participants.len())), Some((true, 0)));
+                }
+                assert_eq!((errors(&store, PERSON).len(), errors(&store, GROUP).len()), (1, 1));
+
+                store.discard(PERSON, &temps(&store)[0]);
+                store.discard(GROUP, &temps(&store)[0]);
+                store.refresh_chats().await.unwrap();
+                assert_eq!(listed(), ["b"]);
+
+                offline(&second);
+                settle(&store).await;
+                store.send(PERSON, "again", None);
+                assert_eq!(listed(), ["b", PERSON]);
+                store.stop().await;
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
         async fn asks_who_the_server_is_before_everything_that_leaves() {
             let transport = FakeTransport::new(vec![chat("a", 1000)]);
             let calls = || {
@@ -6307,7 +6399,9 @@ mod tests {
             drop(writing);
             until("the end", || deleting.is_finished()).await;
             let kept: CachedState = serde_json::from_slice(&std::fs::read(fixture.dir.join("cache/state.json")).unwrap()).unwrap();
-            assert!(kept.chats.iter().all(|chat| chat.guid != "a"));
+            // What is left of it is what was written since.
+            let left: Vec<_> = kept.chats.iter().filter(|chat| chat.guid == "a").map(|chat| chat.last_message.as_ref().map(|last| last.text.clone())).collect();
+            assert_eq!(left, [Some("since".to_owned())]);
             let store = relaunched(&fixture, store).await;
             stir(&store).await;
             assert_eq!(fixture.deletions(), 1);
@@ -6704,6 +6798,7 @@ mod tests {
                 store.restore().await;
                 let outbox: Vec<(String, bool)> = store.inner.private.lock().outbox.iter().map(|item| (item.optimistic.text.clone(), item.state == SendState::Queued)).collect();
                 assert_eq!(outbox, [("left".to_owned(), false), ("waiting".to_owned(), true)]);
+                assert!(store.state().chat("a").is_some());
                 store.stop().await;
             };
             crate::cache::crashes::watch(&cache);
@@ -6741,7 +6836,7 @@ mod tests {
 
                 let store = fixture.offline_store();
                 store.send("a", "early", None);
-                if stopped { store.stop().await } else { assert!(!store.restore().await) }
+                if stopped { store.stop().await } else { assert!(store.restore().await) }
                 assert_eq!(fixture.on_disk(), ["from before", "early"]);
                 assert_eq!(store.state().messages["a"].iter().map(|row| row.text.as_str()).collect::<Vec<_>>(), ["from before", "early"]);
             }
