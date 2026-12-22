@@ -1,8 +1,9 @@
 //! The only way from here to the BlueBubbles server. Every request goes through `Reader::ask`,
-//! which takes a `Read`: a closed list of the routes that only look something up. There is no
+//! which takes a `Route`: a closed list of the routes that only look something up. There is no
 //! function that takes a path or a method, so a request that changes something cannot be
-//! written without adding it to this list. The core's transport is not used for the same
-//! reason, and because it saves photos into the app's cache.
+//! written without adding it to this list, and `tests/stdio.rs` compares the list with the one
+//! it allows. The core's transport is not used for the same reason, and because it saves
+//! photos into the app's cache.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,26 +31,31 @@ const PAGES: u32 = 10;
 /// The most the server gives in one answer.
 pub const MESSAGE_LIMIT: u32 = 1000;
 
-enum Read {
-    Contacts,
-    Chats(Value),
-    Messages(Value),
+macro_rules! routes {
+    ($($name:ident: $method:ident $path:literal,)+) => {
+        #[derive(Clone, Copy)]
+        enum Route {
+            $($name),+
+        }
+
+        impl Route {
+            fn parts(self) -> (reqwest::Method, &'static str) {
+                match self {
+                    $(Route::$name => (reqwest::Method::$method, $path)),+
+                }
+            }
+        }
+
+        /// Every route there is, for the test that holds them to an allowlist.
+        pub const ROUTES: &[(&str, &str)] = &[$((stringify!($method), $path)),+];
+    };
 }
 
-impl Read {
-    /// The two POSTs are queries: the server takes their filters in a body.
-    fn request(self, http: &reqwest::Client, base: &reqwest::Url) -> reqwest::RequestBuilder {
-        let at = |path: &str| {
-            let mut url = base.clone();
-            url.set_path(path);
-            url
-        };
-        match self {
-            Read::Contacts => http.get(at("/api/v1/contact")).timeout(CONTACTS_TIMEOUT),
-            Read::Chats(filters) => http.post(at("/api/v1/chat/query")).json(&filters),
-            Read::Messages(filters) => http.post(at("/api/v1/message/query")).json(&filters),
-        }
-    }
+// BlueBubbles lists chats and messages by POST only: the filters go in a body.
+routes! {
+    Contacts: GET "/api/v1/contact",
+    Chats: POST "/api/v1/chat/query",
+    Messages: POST "/api/v1/message/query",
 }
 
 #[derive(Deserialize)]
@@ -115,14 +121,21 @@ impl Reader {
         Ok(Self { http, base, password: server.password, book: tokio::sync::Mutex::default() })
     }
 
-    async fn ask<T: DeserializeOwned>(&self, read: Read) -> Result<T, String> {
+    async fn ask<T: DeserializeOwned>(&self, route: Route, filters: Option<Value>) -> Result<T, String> {
         // reqwest puts the URL, and so the password, in its errors.
         let plain = |error: reqwest::Error| {
             let error = error.without_url();
             let cause = std::iter::successors(std::error::Error::source(&error), |error| error.source()).last();
             format!("The Messages server cannot be reached: {}", cause.map_or_else(|| error.to_string(), ToString::to_string))
         };
-        let response = read.request(&self.http, &self.base).query(&[("password", &self.password)]).send().await.map_err(plain)?;
+        let (method, path) = route.parts();
+        let mut url = self.base.clone();
+        url.set_path(path);
+        let mut request = self.http.request(method, url).query(&[("password", &self.password)]);
+        if let Some(filters) = filters {
+            request = request.json(&filters);
+        }
+        let response = request.send().await.map_err(plain)?;
         let status = response.status();
         let body = response.bytes().await.map_err(plain)?;
         if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -142,9 +155,10 @@ impl Reader {
     async fn contacts(&self) -> Vec<Contact> {
         let mut book = self.book.lock().await;
         if book.next_read.is_none_or(|next| Instant::now() >= next) {
-            let answer = self.ask::<Vec<RawContact>>(Read::Contacts).await;
-            book.next_read = Some(Instant::now() + if answer.is_ok() { CONTACTS_TTL } else { CONTACTS_RETRY });
-            if let Ok(raw) = answer {
+            let answer = tokio::time::timeout(CONTACTS_TIMEOUT, self.ask::<Vec<RawContact>>(Route::Contacts, None)).await;
+            let read = matches!(answer, Ok(Ok(_)));
+            book.next_read = Some(Instant::now() + if read { CONTACTS_TTL } else { CONTACTS_RETRY });
+            if let Ok(Ok(raw)) = answer {
                 book.contacts = raw.iter().map(|raw| to_contact(raw, None)).collect();
             }
         }
@@ -153,7 +167,7 @@ impl Reader {
 
     pub async fn chats(&self) -> Result<Chats, String> {
         let filters = json!({ "with": ["participants", "lastmessage"], "sort": "lastmessage", "limit": CHAT_LIMIT, "offset": 0 });
-        let (raw, contacts) = tokio::join!(self.ask::<Vec<RawChat>>(Read::Chats(filters)), self.contacts());
+        let (raw, contacts) = tokio::join!(self.ask::<Vec<RawChat>>(Route::Chats, Some(filters)), self.contacts());
         let mut all: Vec<Chat> = raw?.iter().map(|raw| to_chat(raw, &MapOptions::default())).collect();
         let index = ContactIndex::new(&contacts).among(&all);
         for chat in &mut all {
@@ -181,7 +195,7 @@ impl Reader {
         if let Some(after) = filters.after {
             body["after"] = json!(after);
         }
-        let raw: Vec<RawMessage> = self.ask(Read::Messages(body)).await?;
+        let raw: Vec<RawMessage> = self.ask(Route::Messages, Some(body)).await?;
         Ok(raw.iter().map(|raw| to_message(raw, None, &MapOptions::default())).collect())
     }
 

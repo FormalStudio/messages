@@ -197,6 +197,14 @@ Tailscale in userspace mode the agent only has to listen on loopback:
 [Model Context Protocol](https://modelcontextprotocol.io), above all the code a login just
 sent you by SMS. It only reads: it has no way to send, delete or mark as read.
 
+What that rests on: the server can make three requests, `GET /api/v1/contact`,
+`POST /api/v1/chat/query` and `POST /api/v1/message/query`. The two POSTs are lookups, since
+BlueBubbles takes their filters in a body and has no GET for them. They are a closed list in
+`crates/mcp/src/reader.rs`, the only file with an HTTP client, and no function there takes a
+path or a method. The tests fail when a route is added to that list, when the scripted server
+sees any other request during any of them, and when any other API path is in the binary. It
+follows no redirects, and writes no file and nothing in the app's cache.
+
 ```
 cargo build --release -p messages-mcp
 claude mcp add --scope user messages -- "$PWD/target/release/messages-mcp"

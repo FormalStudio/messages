@@ -9,9 +9,10 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use messages_mcp::reader::ROUTES;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use testing::{Request, Response, Server, serve, temp_dir};
+use testing::{Request, Response, temp_dir};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
@@ -31,6 +32,35 @@ fn message(guid: &str, chat: &str, sender: &str, text: &str, ago: i64) -> Value 
         "handle": if sender == "me" { Value::Null } else { json!({ "address": sender, "service": "SMS" }) },
         "chats": [{ "guid": chat }], "attachments": [],
     })
+}
+
+/// All that may ever be asked. The two POSTs are BlueBubbles' queries: it has no GET that lists
+/// chats or searches messages.
+const ALLOWED: [(&str, &str); 3] = [("GET", "/api/v1/contact"), ("POST", "/api/v1/chat/query"), ("POST", "/api/v1/message/query")];
+
+/// The scripted server. A test that made it see anything outside `ALLOWED` fails when it ends.
+struct Server(testing::Server);
+
+async fn serve(answer: impl Fn(&Request) -> Response + Send + Sync + 'static) -> Server {
+    Server(testing::serve(answer).await)
+}
+
+impl std::ops::Deref for Server {
+    type Target = testing::Server;
+
+    fn deref(&self) -> &testing::Server {
+        &self.0
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            for request in self.requests.lock().iter() {
+                assert!(ALLOWED.contains(&(request.method.as_str(), request.path())), "{} {}", request.method, request.path());
+            }
+        }
+    }
 }
 
 type Table = Arc<Mutex<Vec<Value>>>;
@@ -206,10 +236,9 @@ async fn every_tool_only_reads() {
         };
         agent.ask(tool["name"].as_str().unwrap(), arguments).await;
     }
-    let mut routes: Vec<String> = server.requests.lock().iter().map(|request| format!("{} {}", request.method, request.path())).collect();
-    routes.sort();
-    routes.dedup();
-    assert_eq!(routes, ["GET /api/v1/contact", "POST /api/v1/chat/query", "POST /api/v1/message/query"]);
+    for (method, path) in ALLOWED {
+        assert!(server.requests.lock().iter().any(|request| (request.method.as_str(), request.path()) == (method, path)), "{method} {path} is not used");
+    }
     assert_eq!(std::fs::read_dir(&agent.home).unwrap().count(), 0, "nothing is written to disk");
 }
 
@@ -405,8 +434,13 @@ async fn a_failure_is_told_without_the_password() {
     }
 }
 
-/// `reader.rs` holds the closed list of routes. This keeps it the only door: no other file has
-/// an HTTP client, and none uses the parts of the core that can send.
+#[test]
+fn every_route_is_on_the_allowlist() {
+    assert_eq!(ROUTES, ALLOWED);
+}
+
+/// `ROUTES` is all of them only while no other file has an HTTP client, and none uses the parts
+/// of the core that can send.
 #[test]
 fn nothing_but_the_reader_can_reach_the_server() {
     let sources = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -423,14 +457,16 @@ fn nothing_but_the_reader_can_reach_the_server() {
     }
 }
 
-/// The core has the routes that send. None of that code is linked in.
+/// The core's client has the routes that send, and none of it is linked in: each path under
+/// the server's API in the binary is an allowed one.
 #[test]
-fn no_route_that_changes_anything_is_in_the_binary() {
+fn no_other_route_is_in_the_binary() {
     let binary = std::fs::read(env!("CARGO_BIN_EXE_messages-mcp")).unwrap();
     let binary = String::from_utf8_lossy(&binary);
-    let has = |route: &str| binary.contains(route);
-    assert!(has("/api/v1/message/query"));
-    for route in ["/message/text", "/message/attachment", "/message/react", "/message/schedule", "/chat/new", "/unsend"] {
-        assert!(!has(route), "{route}");
+    let mut found = 0;
+    for (at, _) in binary.match_indices("/api/v1") {
+        assert!(ALLOWED.iter().any(|(_, path)| binary[at..].starts_with(path)), "{:?}", binary[at..].chars().take(40).collect::<String>());
+        found += 1;
     }
+    assert!(found >= ALLOWED.len());
 }
