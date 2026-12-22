@@ -1923,16 +1923,12 @@ impl MessagesStore {
         let Some(start) = self.inner.state.read().cursor.as_ref().map(|cursor| cursor.row) else { return Ok(true) };
         let mut from = start;
         let mut asked = HashSet::new();
-        let mut held = false;
         while left > 0 {
             if self.stopped() || !self.online() {
                 return Ok(false);
             }
             // Deleted messages leave holes; one this wide is not worth walking.
             if from - start > REPAGE_ROWS as i64 * 2 {
-                if held {
-                    break;
-                }
                 let latest = self.inner.transport.latest_row().await?;
                 self.follow_from(latest);
                 break;
@@ -1941,23 +1937,11 @@ impl MessagesStore {
             let page = self.inner.transport.load_rows(from, through).await?;
             left = left.saturating_sub(page.len() as u64);
             from = through;
-            if page.is_empty() {
-                continue;
-            }
-            let rows: Vec<RowCursor> = page.iter().map(|stored| RowCursor { row: stored.row, guid: Some(stored.message.guid.clone()) }).collect();
+            let Some(last) = page.last().map(|last| RowCursor { row: last.row, guid: Some(last.message.guid.clone()) }) else { continue };
             self.fetch_unknown_chats(&page, &mut asked).await;
             self.apply_swept(page.into_iter().map(|stored| stored.message).collect(), Arrival::CatchUp);
-            if held {
-                continue;
-            }
-            // News that waits for its chat is only in memory: the next look, or the next launch, has to find its row again.
-            let waiting = self.inner.waiting_for_chat();
-            let settled = rows.iter().position(|row| row.guid.as_ref().is_some_and(|guid| waiting.contains(guid)));
-            held = settled.is_some();
-            if let Some(last) = rows.into_iter().take(settled.unwrap_or(usize::MAX)).next_back() {
-                self.inner.state.write().cursor = Some(last);
-                self.inner.schedule_cache();
-            }
+            self.inner.state.write().cursor = Some(last);
+            self.inner.schedule_cache();
         }
         Ok(true)
     }
@@ -4100,12 +4084,6 @@ impl Inner {
                 }
             }
         }
-    }
-
-    /// What is still news once its chat comes. A chat that never does holds nothing up for longer than that.
-    fn waiting_for_chat(&self) -> HashSet<String> {
-        let private = self.private.lock();
-        private.unplaced.iter().filter(|waiting| is_young(&waiting.message)).map(|waiting| waiting.message.guid.clone()).collect()
     }
 
     /// Announces what came in for a chat before the chat itself did, unless it is
@@ -8053,44 +8031,13 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
-        async fn news_that_waits_for_its_chat_survives_a_relaunch() {
-            let dir = crate::dedupe::tests::TestDir::new("waits");
-            let cache = || StoreOptions { cache: Some(Arc::new(StateCache::new(&dir.join("cache")))), warm_chats: Some(0), ..options() };
-            let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
-            let store = started(&transport, cache()).await;
-            let mut events = store.events();
-            let late = now_ms() - 60_000;
-            transport.lock().messages.extend([message("b", "before", late, false), message("new", "waits", late, false), message("b", "after", late + 1, false)]);
-            for _ in 0..2 {
-                store.catch_up().await;
-                settle(&store).await;
-            }
-            assert_eq!(announced(&mut events), ["before", "after"]);
-            assert_eq!(store.inner.state.read().cursor.as_ref().unwrap().row, 1);
-            store.stop().await;
-
-            transport.lock().chats.push(chat("new", 0));
-            let store = store_with(&transport, cache());
-            let mut events = store.events();
-            store.start().await;
-            store.reconcile().await;
-            settle(&store).await;
-            assert_eq!(announced(&mut events), ["waits"]);
-            assert_eq!(store.inner.state.read().cursor.as_ref().unwrap().row, 3);
-            store.stop().await;
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn what_waited_for_its_chat_too_long_is_no_news_and_holds_nothing_up() {
+        async fn what_waited_for_its_chat_too_long_is_no_news() {
             let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
             let store = started(&transport, StoreOptions { warm_chats: Some(0), ..options() }).await;
             let mut events = store.events();
             transport.lock().messages.push(message("new", "nearly old", now_ms() - 105_000, false));
             store.catch_up().await;
-            assert_eq!(store.inner.state.read().cursor.as_ref().unwrap().row, 0);
             tokio::time::sleep(Duration::from_secs(16)).await;
-            store.catch_up().await;
-            assert_eq!(store.inner.state.read().cursor.as_ref().unwrap().row, 1);
             transport.emit(TransportEvent::Chat(chat("new", 0)));
             settle(&store).await;
             assert_eq!(announced(&mut events), [""; 0]);
