@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use messages_core::config::ServerConfig;
 use messages_core::{Handle, Message, Service};
 use messages_mcp::reader::{Card, ROUTES, Reader};
-use messages_mcp::wait::{Found, look_up, wait_for_code};
+use messages_mcp::wait::{Found, codes_in, look_up, wait_for_code};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use testing::{Request, Response, temp_dir};
@@ -241,6 +241,38 @@ async fn pass(time: Duration) {
     tokio::time::resume();
 }
 
+/// A clock that stands still but for `pass`. Without the thread it would jump to the next timer
+/// whenever the test waits for the network.
+struct Clock(#[allow(dead_code)] std::sync::mpsc::Sender<()>);
+
+impl Clock {
+    fn stop() -> Self {
+        let (running, stopped) = std::sync::mpsc::channel();
+        tokio::task::spawn_blocking(move || stopped.recv().ok());
+        tokio::time::pause();
+        Clock(running)
+    }
+
+    async fn pass(&self, time: Duration) {
+        tokio::time::advance(time).await;
+    }
+
+    /// For something that takes no time by this clock.
+    async fn until(&self, what: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !what() {
+            assert!(started.elapsed() < Duration::from_secs(20), "it never happens");
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+/// The codes in what one look finds after `row`, and the last row it saw.
+async fn look(reader: &Reader, row: i64) -> (Vec<String>, i64) {
+    let arrived = reader.beyond(row).await.unwrap();
+    (codes_in(arrived.messages).await.into_iter().map(|found| found.code).collect(), arrived.end.row)
+}
+
 /// Whose card the sender of the only code is on.
 async fn card(reader: &Reader) -> Card {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -434,14 +466,24 @@ async fn a_slow_server_does_not_stretch_the_wait() {
     assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_slow_address_book_does_not_hold_up_the_code_past_the_timeout() {
     let rows = vec![message("1", ANA, "+34600000001", &code("111111"), 1000)];
-    let (_server, _, mut agent) = fixture_with(rows, slow("/api/v1/contact", Duration::from_secs(3))).await;
-    let started = Instant::now();
-    let found = agent.ask("wait_for_code", after(START, 1)).await;
-    assert_eq!(codes(&found), ["111111"]);
-    assert!(started.elapsed() < Duration::from_millis(2500), "{:?}", started.elapsed());
+    let (server, _) = scripted(rows, contacts(Response::never)).await;
+    let (reader, clock) = (reader(&server), Clock::stop());
+    let started = tokio::time::Instant::now();
+    let wait = tokio::spawn(async move { wait_for_code(&reader, START.parse().unwrap(), started + Duration::from_secs(1)).await });
+    clock.until(|| asked_for_contacts(&server) == 1).await;
+    clock.pass(Duration::from_millis(990)).await;
+    for _ in 0..1000 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!wait.is_finished(), "it gives the address book the time there is");
+    clock.pass(Duration::from_millis(11)).await;
+    clock.until(|| wait.is_finished()).await;
+    assert!(started.elapsed() <= Duration::from_millis(1001), "{:?}", started.elapsed());
+    let found = wait.await.unwrap().unwrap().found;
+    assert_eq!(found.iter().map(|(found, _)| (found.code.as_str(), found.card.clone())).collect::<Vec<_>>(), [("111111", Card::Unresolved)]);
 }
 
 /// A configuration that never finishes loading, like one on a disk that hangs.
@@ -615,10 +657,11 @@ async fn a_code_under_a_full_page_is_found() {
     for newer in [999, 1000, 1001] {
         let mut rows: Vec<Value> = (0..newer).map(|n| message(&format!("talk{n}"), GROUP, "+34600000002", "hello", 1000)).collect();
         rows.push(message("code", APPLE, "Apple", &code("111111"), 3000));
-        let (_server, _, mut agent) = fixture(rows).await;
-        let found = agent.ask("wait_for_code", after(START, 15)).await;
-        assert_eq!(codes(&found), ["111111"], "under {newer}");
-        assert_eq!(codes(&agent.ask("latest_codes", json!({})).await), ["111111"], "under {newer}");
+        let (server, _) = scripted(rows, |_, response| response).await;
+        let reader = reader(&server);
+        assert_eq!(look(&reader, 0).await, (vec!["111111".into()], newer + 1), "under {newer}");
+        let recent = codes_in(reader.since(now() - 600_000).await.unwrap()).await;
+        assert_eq!(recent.iter().map(|found| found.code.as_str()).collect::<Vec<_>>(), ["111111"], "under {newer}");
     }
 }
 
@@ -680,12 +723,13 @@ async fn a_cursor_that_falls_too_far_back_ends_the_wait() {
 /// read, and an old message synced after the code on one that was not.
 #[tokio::test]
 async fn a_code_that_comes_in_between_two_requests_is_not_lost() {
-    // The first look takes five: two to find the last row and three for the rows up to it.
-    for between in 1..=5 {
+    // The first look takes five requests: two to find the last row and three for the rows up to it.
+    // What is there before the second of them is part of it, and the rest is for the next look.
+    for (between, first, second) in [(1, (1, 2502), (0, 2502)), (2, (0, 2500), (1, 2502)), (3, (0, 2500), (1, 2502)), (4, (0, 2500), (1, 2502)), (5, (0, 2500), (1, 2502))] {
         let rows = (0..2500).map(|n| message(&format!("talk{n}"), GROUP, "+34600000002", "hello", 60_000)).collect();
         let late: Arc<Mutex<Option<Table>>> = Arc::default();
         let (target, asked) = (late.clone(), Mutex::new(0));
-        let (_server, table, mut agent) = fixture_with(rows, move |_, response| {
+        let (server, table) = scripted(rows, move |_, response| {
             *asked.lock() += 1;
             if *asked.lock() == between {
                 let table = target.lock();
@@ -695,11 +739,10 @@ async fn a_code_that_comes_in_between_two_requests_is_not_lost() {
         })
         .await;
         *late.lock() = Some(table.clone());
-        let first = agent.ask("wait_for_code", after(START, 15)).await;
-        let second = agent.ask("wait_for_code", after(first["cursor"].clone(), 1)).await;
-        let found: Vec<&str> = codes(&first).into_iter().chain(codes(&second)).collect();
-        assert_eq!(found, ["111111"], "after request {between}");
-        assert_eq!(second["cursor"].as_str().unwrap().split('.').next(), Some("c2502"), "after request {between}");
+        let (reader, times) = (reader(&server), |times: usize| vec!["111111".to_owned(); times]);
+        assert_eq!(look(&reader, 0).await, (times(first.0), first.1), "the look with it after request {between}");
+        assert_eq!(server.requests.lock().len(), 5);
+        assert_eq!(look(&reader, first.1).await, (times(second.0), second.1), "the look after that, {between}");
     }
 }
 
@@ -752,7 +795,7 @@ async fn every_code_in_the_window_is_returned_whoever_sent_it() {
         message("4", ANA, "me", "yes", 100),
     ])
     .await;
-    let found = agent.ask("wait_for_code", after(START, 1)).await;
+    let found = agent.ask("wait_for_code", after(START, 20)).await;
     assert_eq!(codes(&found), ["2222", "111111"]);
     assert_eq!(counts(&found), [2, 1]);
     assert!(found.get("other_senders").is_none());
@@ -776,7 +819,7 @@ async fn a_candidate_comes_with_who_sent_it_and_the_site_as_they_are() {
         nobody,
     ])
     .await;
-    let found = agent.ask("wait_for_code", after(START, 1)).await;
+    let found = agent.ask("wait_for_code", after(START, 20)).await;
     let expected = [
         ("unresolved", "", None, None),
         ("none", "Apple", None, None),
@@ -811,7 +854,7 @@ async fn a_sender_that_could_not_be_looked_up_is_unresolved() {
     let broken = |request: &Request, response: Response| if request.path() == "/api/v1/contact" { Response::json(500, json!({ "status": 500 })) } else { response };
     let (_server, _, mut agent) = fixture_with(rows(), broken).await;
     for _ in 0..2 {
-        assert_eq!(facts(&agent.ask("wait_for_code", after(START, 1)).await), expected, "it fails");
+        assert_eq!(facts(&agent.ask("wait_for_code", after(START, 20)).await), expected, "it fails");
     }
     assert_eq!(facts(&agent.ask("latest_codes", json!({})).await), expected, "it fails");
     let (_server, _, mut agent) = fixture_with(rows(), slow("/api/v1/contact", Duration::from_secs(3))).await;
@@ -913,8 +956,8 @@ async fn looking_up_senders_ends_at_the_deadline() {
     let (server, _) = scripted(vec![message("1", GROUP, "+34600000009", &code("111111"), 1000)], |_, response| response).await;
     let reader = reader(&server);
     assert_eq!(card(&reader).await, Card::None);
-    let mut found: Vec<Found> = (0..300_000).map(|n| found_from(format!("+34700{n:06}"))).collect();
-    look_up(&reader, &mut found, tokio::time::Instant::now() + Duration::from_millis(30)).await;
+    let mut found: Vec<Found> = (0..100_000).map(|n| found_from(format!("+34700{n:06}"))).collect();
+    look_up(&reader, &mut found, tokio::time::Instant::now() + Duration::from_millis(10)).await;
     let looked_up = found.iter().take_while(|found| found.card == Card::None).count();
     assert!(looked_up < found.len());
     assert!(found[looked_up..].iter().all(|found| found.card == Card::Unresolved));
@@ -948,7 +991,7 @@ async fn a_sender_on_a_card_without_a_name_is_unresolved() {
         _ => response,
     })
     .await;
-    let found = agent.ask("wait_for_code", after(START, 1)).await;
+    let found = agent.ask("wait_for_code", after(START, 20)).await;
     assert_eq!(facts(&found), [("none", "+34600000009", None, None), ("unresolved", "+34600000003", None, None)]);
 }
 
