@@ -26,7 +26,7 @@ use super::socket::{SocketEvent, SocketIo};
 use crate::contacts::ContactIndex;
 use crate::dedupe::{cached_file, cached_file_blocking, sha1_hex, share_by_content};
 use crate::image::{heif_to_png, is_heif, square_thumbnail};
-use crate::model::{Chat, Contact, FocusStatus, Message, Millis, ScheduledMessage, ServerInfo, Service, TapbackKind};
+use crate::model::{Chat, Contact, FocusStatus, Message, Millis, ScheduledMessage, ServerInfo, Service, TapbackKind, macos_major};
 use crate::transport::*;
 
 #[derive(Clone, Debug)]
@@ -43,6 +43,11 @@ const ICON_SLOTS: usize = 6;
 /// Every contact photo is a full RGBA bitmap while it is cut square.
 const CONTACT_AVATARS: usize = 4;
 const THUMBNAIL_SIDE: u32 = 256;
+
+/// What a message query has to join for a message to map completely.
+const FULL_MESSAGE: [&str; 4] = ["chats", "attachments", "payloadData", "attributedBody"];
+/// The most a message query answers with.
+const QUERY_LIMIT: u32 = 1000;
 
 const MESSAGE_EVENTS: [&str; 3] = ["new-message", "updated-message", "message-send-error"];
 const GROUP_EVENTS: [&str; 6] =
@@ -109,6 +114,8 @@ struct Envelope<T> {
     #[serde(default)]
     message: Option<Value>,
     data: Option<T>,
+    #[serde(default)]
+    metadata: Option<Value>,
     #[serde(default)]
     error: Option<Value>,
     #[serde(default)]
@@ -289,6 +296,10 @@ impl Inner {
     }
 
     async fn request_within<T: DeserializeOwned>(&self, method: reqwest::Method, path: &str, query: &[(&str, String)], body: Body, timeout: Duration) -> TransportResult<Option<T>> {
+        self.envelope(method, path, query, body, timeout).await.map(|envelope| envelope.data)
+    }
+
+    async fn envelope<T: DeserializeOwned>(&self, method: reqwest::Method, path: &str, query: &[(&str, String)], body: Body, timeout: Duration) -> TransportResult<Envelope<T>> {
         let mut builder = self.http.request(method, self.url(path, query));
         builder = match body {
             Body::None => builder.timeout(timeout),
@@ -303,7 +314,7 @@ impl Inner {
         match serde_json::from_slice::<Envelope<T>>(&body) {
             Ok(envelope) => match envelope.failure(http) {
                 Some(err) => Err(err),
-                None => Ok(envelope.data),
+                None => Ok(envelope),
             },
             Err(shape) => match serde_json::from_slice::<Envelope<IgnoredAny>>(&body) {
                 Ok(envelope) => Err(envelope.failure(http).unwrap_or_else(|| TransportError::Server {
@@ -317,6 +328,20 @@ impl Inner {
 
     async fn data<T: DeserializeOwned>(&self, method: reqwest::Method, path: &str, query: &[(&str, String)], body: Body) -> TransportResult<T> {
         self.request(method, path, query, body).await?.ok_or_else(|| TransportError::Server { status: 200, message: "The server sent no data".into() })
+    }
+
+    /// One `POST /message/query`, and how many messages match it beyond its limit.
+    async fn query_messages(&self, clause: WhereClause, with: &[&str], sort: &str, limit: u32, offset: u32) -> TransportResult<(Vec<RawMessage>, u64)> {
+        let body = json!({ "with": with, "where": [clause.to_json()], "sort": sort, "limit": limit, "offset": offset });
+        let envelope: Envelope<Vec<RawMessage>> = self.envelope(reqwest::Method::POST, "/message/query", &[], Body::Json(body), REQUEST_TIMEOUT).await?;
+        let rows = envelope.data.unwrap_or_default();
+        let total = envelope.metadata.as_ref().and_then(|metadata| metadata.get("total")).and_then(Value::as_u64);
+        Ok((rows, total.ok_or_else(|| TransportError::Server { status: 200, message: "The server did not count the messages".into() })?))
+    }
+
+    async fn guid_at(&self, row: i64) -> TransportResult<Option<String>> {
+        let (rows, _) = self.query_messages(WhereClause::new("message.ROWID = :row", Some(json!({ "row": row }))), &[], "ASC", 1, 0).await?;
+        Ok(rows.into_iter().next().map(|raw| raw.guid))
     }
 
     async fn call(&self, method: reqwest::Method, path: &str, body: Body) -> TransportResult<()> {
@@ -784,6 +809,20 @@ impl WhereClause {
     }
 }
 
+/// chat.db counts nanoseconds from 2001.
+fn cocoa_nanos(ms: Millis) -> i64 {
+    (ms - 978_307_200_000).max(0) * 1_000_000
+}
+
+/// Edits and unsends have their own columns from macOS 13 on.
+fn changed_since(since: Millis, macos_major: u32) -> WhereClause {
+    let mut statement = "message.date_read > :since OR message.date_delivered > :since".to_owned();
+    if macos_major >= 13 {
+        statement.push_str(" OR message.date_edited > :since OR message.date_retracted > :since");
+    }
+    WhereClause::new(&format!("({statement})"), Some(json!({ "since": cocoa_nanos(since) })))
+}
+
 /// Search filters to where clauses. Dates stay in the top-level `after`/`before` fields (Cocoa epoch in chat.db).
 /// Column and alias names are the server's TypeORM ones (message, handle, chat, attachment);
 /// `chat` is joined because the search always asks for "chats".
@@ -932,16 +971,58 @@ impl Transport for BlueBubblesTransport {
         Ok(Page { items, has_more })
     }
 
+    /// The server has no "highest row" to ask for. The message count is never past
+    /// it, since row numbers are not reused, and what lies beyond is one page.
+    async fn latest_row(&self) -> TransportResult<RowCursor> {
+        let totals: Value = self.inner.data(reqwest::Method::GET, "/server/statistics/totals", &[], Body::None).await?;
+        let mut cursor = RowCursor { row: totals.get("messages").and_then(Value::as_i64).unwrap_or(0), guid: None };
+        loop {
+            let beyond = WhereClause::new("message.ROWID > :row", Some(json!({ "row": cursor.row })));
+            let (rows, _) = self.inner.query_messages(beyond, &[], "DESC", QUERY_LIMIT, 0).await?;
+            let Some(top) = rows.into_iter().max_by_key(|raw| raw.original_rowid) else { break };
+            if top.original_rowid <= cursor.row {
+                break;
+            }
+            cursor = RowCursor { row: top.original_rowid, guid: Some(top.guid) };
+        }
+        if cursor.guid.is_none() {
+            cursor.guid = self.inner.guid_at(cursor.row).await?;
+        }
+        Ok(cursor)
+    }
+
+    async fn rows_since(&self, cursor: &RowCursor) -> TransportResult<Option<u64>> {
+        if cursor.guid.is_some() && self.inner.guid_at(cursor.row).await? != cursor.guid {
+            return Ok(None);
+        }
+        let beyond = WhereClause::new("message.ROWID > :row", Some(json!({ "row": cursor.row })));
+        let (_, total) = self.inner.query_messages(beyond, &["chats"], "ASC", 1, 0).await?;
+        Ok(Some(total))
+    }
+
+    async fn load_rows(&self, after: i64, through: i64) -> TransportResult<Vec<StoredMessage>> {
+        let range = WhereClause::new("message.ROWID > :after AND message.ROWID <= :through", Some(json!({ "after": after, "through": through })));
+        let limit = u32::try_from(through - after).unwrap_or(QUERY_LIMIT).min(QUERY_LIMIT);
+        let (mut raw, _) = self.inner.query_messages(range, &FULL_MESSAGE, "ASC", limit, 0).await?;
+        raw.sort_by_key(|raw| raw.original_rowid);
+        let messages = self.inner.map_messages(&raw, None).await;
+        Ok(raw.iter().zip(messages).map(|(raw, message)| StoredMessage { row: raw.original_rowid, message }).collect())
+    }
+
+    async fn changed_messages(&self, since: Millis, limit: u32, offset: u32) -> TransportResult<Page<Message>> {
+        let major = macos_major(self.inner.server_info.read().as_ref());
+        let (raw, total) = self.inner.query_messages(changed_since(since, major), &FULL_MESSAGE, "DESC", limit, offset).await?;
+        Ok(Page { has_more: !raw.is_empty() && u64::from(offset) + (raw.len() as u64) < total, items: self.inner.map_messages(&raw, None).await })
+    }
+
     async fn search_messages(&self, query: &str, filters: &SearchFilters) -> TransportResult<Vec<Message>> {
-        // An empty query with `after` is the reconcile sweep: everything since then, oldest first.
-        let sweep = query.is_empty() && filters.after.is_some();
         let mut clauses: Vec<Value> = build_search_where(filters).iter().map(WhereClause::to_json).collect();
         if !query.is_empty() {
             clauses.push(json!({ "statement": "message.text LIKE :text COLLATE NOCASE", "args": { "text": format!("%{query}%") } }));
         }
         let body = object(vec![
-            ("with", Some(json!(["chats", "attachments", "payloadData", "attributedBody"]))),
-            ("sort", Some(Value::from(if sweep { "ASC" } else { "DESC" }))),
+            ("with", Some(json!(FULL_MESSAGE))),
+            ("sort", Some(Value::from("DESC"))),
             ("limit", Some(Value::from(filters.limit.unwrap_or(50)))),
             ("chatGuid", filters.chat_guid.clone().map(Value::from)),
             ("after", filters.after.map(Value::from)),
@@ -1253,6 +1334,14 @@ mod tests {
         assert_eq!(clauses.len(), 3);
         assert_eq!(clauses[2].to_json(), json!({ "statement": "chat.guid IN (:...chatGuids)", "args": { "chatGuids": ["a"] } }));
         assert_eq!(clauses[1].to_json(), json!({ "statement": "attachment.mime_type LIKE 'video/%'" }));
+    }
+
+    #[test]
+    fn changes_are_looked_up_in_apple_time_and_only_in_columns_that_exist() {
+        let clause = changed_since(978_307_201_000, 15);
+        assert_eq!(clause.args, Some(json!({ "since": 1_000_000_000_i64 })));
+        assert!(clause.statement.contains("date_edited"));
+        assert!(!changed_since(0, 12).statement.contains("date_edited"));
     }
 
     #[test]

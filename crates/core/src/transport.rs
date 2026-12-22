@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::model::{Chat, Contact, FocusStatus, Handle, Message, Millis, ScheduledMessage, ServerInfo, Service, TapbackKind};
@@ -60,6 +61,23 @@ pub struct Page<T> {
     pub has_more: bool,
 }
 
+/// A place in the server's message table, whose rows are numbered in the order
+/// the Mac stored them. iCloud stores a message long after its own date, so only
+/// this order says what is new.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowCursor {
+    pub row: i64,
+    /// The message at `row`, which tells the same table from one built anew.
+    #[serde(default)]
+    pub guid: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredMessage {
+    pub row: i64,
+    pub message: Message,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ListChatsOptions {
     pub limit: Option<u32>,
@@ -100,7 +118,7 @@ pub struct SearchFilters {
     /// From an `in:` filter. Some(empty) (no chat matched) returns nothing, unlike None.
     pub chat_guids: Option<Vec<String>>,
     pub limit: Option<u32>,
-    /// Exclusive lower bound. The reconcile sweep uses this with an empty query and no `before`.
+    /// Exclusive lower bound.
     pub after: Option<Millis>,
     /// Inclusive upper bound.
     pub before: Option<Millis>,
@@ -152,7 +170,15 @@ pub trait Transport: Send + Sync + 'static {
     async fn list_chats(&self, options: ListChatsOptions) -> TransportResult<Page<Chat>>;
     async fn get_chat(&self, chat_guid: &str) -> TransportResult<Chat>;
     async fn load_messages(&self, chat_guid: &str, options: LoadMessagesOptions) -> TransportResult<Page<Message>>;
-    /// Empty `query` with `after` lists everything created since then, oldest first; the store reconciles with it.
+    /// The end of the message table.
+    async fn latest_row(&self) -> TransportResult<RowCursor>;
+    /// How many messages were stored after `cursor`, or None when the table it came from is gone.
+    async fn rows_since(&self, cursor: &RowCursor) -> TransportResult<Option<u64>>;
+    /// The messages in the rows after `after`, up to and including `through`, in row order.
+    async fn load_rows(&self, after: i64, through: i64) -> TransportResult<Vec<StoredMessage>>;
+    /// Messages read, delivered, edited or unsent since `since`.
+    async fn changed_messages(&self, since: Millis, limit: u32, offset: u32) -> TransportResult<Page<Message>>;
+    /// Newest first.
     async fn search_messages(&self, query: &str, filters: &SearchFilters) -> TransportResult<Vec<Message>>;
     async fn list_contacts(&self) -> TransportResult<Vec<Contact>>;
     /// Asks whether the address book changed since it was last read, and emits `Contacts` when it did.

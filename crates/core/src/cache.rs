@@ -13,6 +13,7 @@ use tokio::task::AbortHandle;
 
 use crate::model::{Chat, Contact, Message, Millis};
 use crate::store::AppState;
+use crate::transport::RowCursor;
 
 const MESSAGES_PER_CHAT: usize = 100;
 const SAVE_DELAY: Duration = Duration::from_millis(2000);
@@ -25,8 +26,13 @@ const SAVE_DELAY: Duration = Duration::from_millis(2000);
 pub struct CachedState {
     /// Always 1; anything else is ignored.
     pub version: u32,
+    /// When the last pass over the server that completed began.
     #[serde(default)]
-    pub saved_at: Millis,
+    pub synced_at: Millis,
+    /// How far into the server's message table these rows reach. A cache
+    /// without it has its threads paged again.
+    #[serde(default)]
+    pub cursor: Option<RowCursor>,
     #[serde(default)]
     pub selected_chat: Option<String>,
     pub chats: Vec<Arc<Chat>>,
@@ -167,11 +173,12 @@ fn write(file: &Path, temp: &Path, state: &CachedState) -> std::io::Result<()> {
     std::fs::rename(temp, file)
 }
 
-/// Keeps the last 100 settled messages per chat; sends still in flight travel
+/// Keeps the last 100 settled messages per paged chat (rows of any other came off
+/// the socket with gaps between them); sends still in flight travel
 /// in `outbox` instead, so they come back as queued rows and not as ghosts.
 pub fn snapshot_for_cache(state: &AppState, outbox: Vec<crate::store::OutboxItem>, read_at: HashMap<String, Millis>) -> CachedState {
     let mut messages = HashMap::with_capacity(state.messages.len());
-    for (guid, list) in &state.messages {
+    for (guid, list) in state.messages.iter().filter(|(guid, _)| state.has_older.contains_key(*guid)) {
         let settled: Vec<Arc<Message>> = list
             .iter()
             .filter(|message| message.temp_guid.as_deref() != Some(message.guid.as_str()))
@@ -185,7 +192,8 @@ pub fn snapshot_for_cache(state: &AppState, outbox: Vec<crate::store::OutboxItem
     }
     CachedState {
         version: 1,
-        saved_at: chrono::Utc::now().timestamp_millis(),
+        synced_at: state.last_sync_at,
+        cursor: state.cursor.clone(),
         selected_chat: state.selected_chat.clone(),
         chats: state.chats.clone(),
         messages,
@@ -215,7 +223,7 @@ mod tests {
         let dir = temp_dir("mime");
         let json = serde_json::json!({
             "version": 1,
-            "savedAt": 1,
+            "syncedAt": 1,
             "selectedChat": "a",
             "chats": [{ "guid": "a", "identifier": "a", "service": "iMessage", "isGroup": false, "participants": [], "pinned": false, "muted": false, "archived": false, "unread": false, "lastActivity": 1 }],
             "contacts": [],
@@ -245,7 +253,7 @@ mod tests {
         let dir = temp_dir("debounce");
         let cache = StateCache::new(&dir);
         let snapshot = |n: i64| -> Snapshot {
-            Box::new(move || CachedState { version: 1, saved_at: n, selected_chat: None, chats: vec![], messages: HashMap::new(), contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new() })
+            Box::new(move || CachedState { version: 1, synced_at: n, cursor: None, selected_chat: None, chats: vec![], messages: HashMap::new(), contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new() })
         };
         cache.schedule(snapshot(1));
         cache.schedule(snapshot(2));
@@ -253,10 +261,10 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(2100)).await;
         // The write itself runs on the blocking pool; flush waits it out.
         cache.flush().await;
-        assert_eq!(cache.load().await.unwrap().saved_at, 2);
+        assert_eq!(cache.load().await.unwrap().synced_at, 2);
         cache.schedule(snapshot(3));
         cache.flush().await;
-        assert_eq!(cache.load().await.unwrap().saved_at, 3);
+        assert_eq!(cache.load().await.unwrap().synced_at, 3);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -272,7 +280,10 @@ mod tests {
         rows.push(Arc::new(Message { temp_guid: Some("temp-1".into()), ..message("a", "temp-1", 200) }));
         state.messages.insert("a".into(), rows);
         state.messages.insert("b".into(), vec![Arc::new(Message { temp_guid: Some("temp-2".into()), ..message("b", "temp-2", 1) })]);
+        state.messages.insert("never paged".into(), vec![Arc::new(message("never paged", "m", 1))]);
+        state.has_older = HashMap::from([("a".into(), true), ("b".into(), true)]);
         let snapshot = snapshot_for_cache(&state, vec![], HashMap::new());
+        assert!(!snapshot.messages.contains_key("never paged"));
         assert_eq!(snapshot.messages["a"].len(), 100);
         assert_eq!(snapshot.messages["a"][99].guid, "m149");
         assert!(!snapshot.messages.contains_key("b"));
@@ -312,7 +323,7 @@ mod tests {
                 .collect();
             messages.insert(chat.guid.clone(), rows);
         }
-        let state = CachedState { version: 1, saved_at: 0, selected_chat: None, chats, messages, contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new() };
+        let state = CachedState { version: 1, synced_at: 0, cursor: None, selected_chat: None, chats, messages, contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new() };
         let bytes = serde_json::to_vec(&state).unwrap();
         let started = std::time::Instant::now();
         let runs = 20;

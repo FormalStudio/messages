@@ -37,8 +37,17 @@ checklist the client was held to against the TS client it replaced.
 BlueBubbles' own client shows stale threads until you switch chats. Here every
 socket event lands in one in-memory store, sends are optimistic with a temp
 guid that the server echo replaces, and `store.reconcile()` re-reads the chat
-list, messages created since the last pass, and the open thread every 30s and
-after every reconnect. The UI never refetches on navigation.
+list, the address book, messages stored since the last pass, and the open
+thread every 30s and after every reconnect. The UI never refetches on
+navigation.
+
+"Since" is a row number of the Mac's message table (`AppState::cursor`), never a
+date: iCloud stores messages with their own old date hours or days later, and a
+date moves past them. A paged thread holds everything from its oldest row up to
+the cursor. When the table is a new one, or more than `REPAGE_ROWS` came in,
+every thread is marked as never paged and read again. Names are not part of a
+row either: `ContactIndex` (`contacts.rs`) labels rows as they enter the store
+and labels them all again when the address book changed.
 
 chat.db keeps one chat per address, so one person can be two rows. The store
 folds one-to-one chats that share a contact (or an address) into one
@@ -97,8 +106,8 @@ again for every message it maps, so a file in the attachment cache is never
 fetched twice. A message the server sends again keeps the attachment size the
 client read from the file header (`measured`): the server's own size ignores
 EXIF, so without that the open thread recropped its photos every sweep. What
-a restart does cost is one page of the open thread and the sweep since
-`savedAt`.
+a restart does cost is one page of the open thread and the sweep since the
+saved cursor.
 
 `apps/mac-agent` (`@messages/mac-agent`) runs on the Mac as a launchd user
 agent (`scripts/install-mac-agent.sh`, label `es.canarycoders.messages.agent`,

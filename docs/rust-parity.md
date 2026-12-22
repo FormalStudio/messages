@@ -48,8 +48,8 @@ for core items and `apps/desktop/src/ui/` for UI items at that commit
 ### Reconcile
 - [x] Runs every 30 s (`reconcile_every_ms`, 0 disables) and after every reconnect (store.ts:402-403, 586)
 - [x] One pass at a time; skipped while not online (store.ts:633)
-- [x] Order: chat list, then the open thread's newest page, then the sweep (store.ts:637-658)
-- [x] Sweep: empty query with `after = last_sync_at`, 10 per page, ascending, cursor is the newest date of the page, `last_sync_at` advanced per page (store.ts:111, 647-658; bluebubbles/client.ts:232-258)
+- [x] Order: address book, chat list, the open thread's newest page, the sweep, then the receipts and edits since the last pass (store.ts:637-658)
+- [x] Sweep: 10 rows of the message table per request from `AppState::cursor`, a row number and not a date, because iCloud stores messages long after their own date; over `REPAGE_ROWS` behind, or a table built anew, pages the threads again instead
 - [x] Scheduled list refreshed at the end when supported (store.ts:660)
 - [x] After each pass: trim, warm threads, warm focus (store.ts:664-667)
 - [x] Chat list paged 200 at a time up to 5000; the first page paints on a cold start, a refresh keeps the old list until complete (store.ts:753-776)
@@ -96,7 +96,7 @@ for core items and `apps/desktop/src/ui/` for UI items at that commit
 ### Cache (state.json)
 - [x] `$XDG_CACHE_HOME/messages/state.json` (macOS `~/Library/Caches/messages`), version 1 (cache.ts:123-130; config.ts:280-285)
 - [x] Paints chats, contacts, the selected chat and up to 100 messages per chat before the server answers (store.ts:374-387)
-- [x] Cached chats start with `has_older = true`; contacts seed the transport's index (store.ts:376-386)
+- [x] Cached chats start with `has_older = true`, or never paged when the cache has no cursor; contacts seed the transport's index (store.ts:376-386)
 - [x] With a cache: go online, reconcile, then page the open thread if it was never paged (store.ts:391-395)
 - [x] Writes debounced 2 s, snapshot taken when the timer fires, atomic temp file per instance, dir 0700, file 0600 (cache.ts:132-203)
 - [x] In-flight sends are never cached (cache.ts:226-227)

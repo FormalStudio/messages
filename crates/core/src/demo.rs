@@ -845,6 +845,23 @@ impl Transport for DemoTransport {
         Ok(Page { has_more: items.len() < all.len(), items })
     }
 
+    // The fixtures reach the store as events, so the table behind them never moves.
+    async fn latest_row(&self) -> TransportResult<RowCursor> {
+        Ok(RowCursor::default())
+    }
+
+    async fn rows_since(&self, _cursor: &RowCursor) -> TransportResult<Option<u64>> {
+        Ok(Some(0))
+    }
+
+    async fn load_rows(&self, _after: i64, _through: i64) -> TransportResult<Vec<StoredMessage>> {
+        Ok(Vec::new())
+    }
+
+    async fn changed_messages(&self, _since: Millis, _limit: u32, _offset: u32) -> TransportResult<Page<Message>> {
+        Ok(Page { items: Vec::new(), has_more: false })
+    }
+
     async fn search_messages(&self, query: &str, filters: &SearchFilters) -> TransportResult<Vec<Message>> {
         let needle = query.trim().to_lowercase();
         let state = self.inner.state.lock();
@@ -857,7 +874,6 @@ impl Transport for DemoTransport {
                 continue;
             }
             for message in list {
-                // Exclusive: the reconcile sweep passes the last-synced date and wants only what came after it.
                 if filters.after.is_some_and(|after| message.date <= after) {
                     continue;
                 }
