@@ -2,7 +2,7 @@
 //! `nd::system`: a message that arrives while Messages is in the background posts a
 //! notification, clicking it opens that conversation; the tray shows the unread count.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 
 use messages_core::notify::notification_body;
 use messages_core::store::Incoming;
@@ -14,10 +14,10 @@ use crate::bridge::{self, Bridge};
 
 const TRAY: &str = "messages";
 
-/// The tray's last unread count, so it is only rebuilt when the count moves.
+/// The unread conversations the tray lists, None without a tray, so it is only rebuilt when they change.
 #[derive(Default)]
 struct TrayState {
-    shown: Cell<Option<usize>>,
+    shown: RefCell<Option<Vec<(String, String)>>>,
 }
 
 pub fn install(cx: &mut App) {
@@ -104,11 +104,11 @@ pub fn sync_tray(cx: &mut App) {
         conversation_chats(&state).iter().filter(|c| c.unread).map(|c| (c.guid.clone(), chat_title(c))).collect()
     });
     let Some(state) = cx.try_global::<TrayState>() else { return };
-    let count = unread.as_ref().map(Vec::len);
-    if state.shown.get() == count {
+    if *state.shown.borrow() == unread {
         return;
     }
-    state.shown.set(count);
+    state.shown.replace(unread.clone());
+    let count = unread.as_ref().map(Vec::len);
     let system = nd::system::system();
     let Some(unread) = unread else {
         nd::system::spawn(system.tray().remove(nd::system::TrayId(TRAY.into())), |_, _| {});
