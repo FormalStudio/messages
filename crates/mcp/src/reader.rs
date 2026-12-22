@@ -414,8 +414,9 @@ impl Reader {
             contacts.iter().any(|contact| ContactIndex::new(&[Contact { name: "someone".into(), ..contact.clone() }]).resolve(address).is_some())
         };
         let card = |address: &String| match index.resolve(address) {
+            _ if !whole => Card::Unresolved,
             Some(name) => Card::Named(name.to_owned()),
-            None if whole && usable(address) && !on_a_card(address) => Card::None,
+            None if usable(address) && !on_a_card(address) => Card::None,
             None => Card::Unresolved,
         };
         addresses.iter().map(card).collect()

@@ -864,6 +864,28 @@ async fn a_bad_address_book_is_asked_for_again_after_half_a_minute() {
     assert_eq!((card(&reader).await, asked_for_contacts(&server)), (Card::None, 2));
 }
 
+/// The name can be someone else's by now. It will still do to show a chat by.
+#[tokio::test]
+async fn a_name_from_an_earlier_read_does_not_say_who_sent_a_code() {
+    let broken = Arc::new(Mutex::new(false));
+    let now_broken = broken.clone();
+    let fails = move |request: &Request, response: Response| if request.path() == "/api/v1/contact" && *now_broken.lock() { Response::json(500, json!({})) } else { response };
+    let (server, _) = scripted(vec![message("1", ANA, "+34600000001", &code("111111"), 1000)], fails).await;
+    let reader = reader(&server);
+    let named = Card::Named("Ana Ruiz".into());
+    assert_eq!(card(&reader).await, named);
+    *broken.lock() = true;
+    pass(Duration::from_secs(9 * 60)).await;
+    assert_eq!((card(&reader).await, asked_for_contacts(&server)), (named.clone(), 1));
+    pass(Duration::from_secs(2 * 60)).await;
+    assert_eq!((card(&reader).await, asked_for_contacts(&server)), (Card::Unresolved, 2));
+    let chats = reader.chats().await.unwrap();
+    assert_eq!(messages_core::chat_title(chats.find(ANA).unwrap()), "Ana Ruiz");
+    *broken.lock() = false;
+    pass(Duration::from_secs(31)).await;
+    assert_eq!((card(&reader).await, asked_for_contacts(&server)), (named, 3));
+}
+
 /// There is a card, so "none" would be wrong, and it has no name to give.
 #[tokio::test]
 async fn a_sender_on_a_card_without_a_name_is_unresolved() {
