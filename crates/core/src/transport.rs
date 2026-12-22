@@ -91,8 +91,13 @@ pub struct ListChatsOptions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoadMessagesOptions {
     pub limit: u32,
+    /// Counts in, in whole milliseconds. chat.db dates are finer than that, so
+    /// the rest of this same millisecond is left out: ask for the next one to have it all.
     pub before: Option<Millis>,
 }
+
+/// The most messages one page holds.
+pub const PAGE_LIMIT: u32 = 1000;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SendTextOptions {

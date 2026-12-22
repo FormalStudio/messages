@@ -46,8 +46,6 @@ const THUMBNAIL_SIDE: u32 = 256;
 
 /// What a message query has to join for a message to map completely.
 const FULL_MESSAGE: [&str; 4] = ["chats", "attachments", "payloadData", "attributedBody"];
-/// The most a message query answers with.
-const QUERY_LIMIT: u32 = 1000;
 
 const MESSAGE_EVENTS: [&str; 3] = ["new-message", "updated-message", "message-send-error"];
 const GROUP_EVENTS: [&str; 6] =
@@ -1014,7 +1012,7 @@ impl Transport for BlueBubblesTransport {
         let mut cursor = RowCursor { row: totals.get("messages").and_then(Value::as_i64).unwrap_or(0), guid: None };
         loop {
             let beyond = WhereClause::new("message.ROWID > :row", Some(json!({ "row": cursor.row })));
-            let (rows, _) = self.inner.query_messages(beyond, &[], "DESC", QUERY_LIMIT, 0).await?;
+            let (rows, _) = self.inner.query_messages(beyond, &[], "DESC", PAGE_LIMIT, 0).await?;
             let Some(top) = rows.into_iter().max_by_key(|raw| raw.original_rowid) else { break };
             if top.original_rowid <= cursor.row {
                 break;
@@ -1038,7 +1036,7 @@ impl Transport for BlueBubblesTransport {
 
     async fn load_rows(&self, after: i64, through: i64) -> TransportResult<Vec<StoredMessage>> {
         let range = WhereClause::new("message.ROWID > :after AND message.ROWID <= :through", Some(json!({ "after": after, "through": through })));
-        let limit = u32::try_from(through - after).unwrap_or(QUERY_LIMIT).min(QUERY_LIMIT);
+        let limit = u32::try_from(through - after).unwrap_or(PAGE_LIMIT).min(PAGE_LIMIT);
         let (mut raw, _) = self.inner.query_messages(range, &FULL_MESSAGE, "ASC", limit, 0).await?;
         raw.sort_by_key(|raw| raw.original_rowid);
         let messages = self.inner.map_messages(&raw, None).await;

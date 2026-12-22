@@ -838,7 +838,7 @@ impl Transport for DemoTransport {
         let all: Vec<&Message> = state
             .messages
             .get(chat_guid)
-            .map(|list| list.iter().filter(|message| options.before.is_none_or(|before| message.date < before)).collect())
+            .map(|list| list.iter().filter(|message| options.before.is_none_or(|before| message.date <= before)).collect())
             .unwrap_or_default();
         let start = all.len().saturating_sub(options.limit as usize);
         let items: Vec<Message> = all[start..].iter().map(|message| (*message).clone()).collect();

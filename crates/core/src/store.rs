@@ -40,7 +40,7 @@ use crate::model::{
     capabilities_for, handle_name,
 };
 use crate::transport::{
-    AttachmentPathOptions, ConnectionStatus, EditOptions, FaceTimeStatus, ListChatsOptions, LoadMessagesOptions, Page, ReactOptions, RowCursor,
+    AttachmentPathOptions, ConnectionStatus, EditOptions, FaceTimeStatus, ListChatsOptions, LoadMessagesOptions, PAGE_LIMIT, Page, ReactOptions, RowCursor,
     SEND_ATTACHMENT_TIMEOUT, SEND_TEXT_TIMEOUT, SendAttachmentOptions, SendTextOptions, Transport, TransportError, TransportEvent, TransportKind,
 };
 
@@ -1722,8 +1722,21 @@ impl MessagesStore {
         });
     }
 
+    /// The page behind `oldest`. It starts with that same millisecond, which can
+    /// hold more messages than the page before had room for.
     async fn page_before(&self, chat_guid: &str, oldest: Millis) -> Result<Page<Message>, TransportError> {
-        self.inner.transport.load_messages(chat_guid, LoadMessagesOptions { limit: self.page_size(), before: Some(oldest) }).await
+        let here = self.inner.state.read().messages.get(chat_guid).map_or(0, |list| list.iter().filter(|row| (oldest..=oldest + 1).contains(&row.date)).count());
+        let mut limit = (self.page_size() + here as u32).min(PAGE_LIMIT);
+        loop {
+            let page = self.inner.transport.load_messages(chat_guid, LoadMessagesOptions { limit, before: Some(oldest + 1) }).await?;
+            if !page.has_more || page.items.first().is_some_and(|first| first.date < oldest) {
+                return Ok(page);
+            }
+            if limit >= PAGE_LIMIT {
+                return Err(TransportError::Network("More messages share one moment than the server lists".into()));
+            }
+            limit = (limit * 2).min(PAGE_LIMIT);
+        }
     }
 
     async fn load_before(&self, chat_guid: &str, oldest: Millis) -> Result<(), TransportError> {
@@ -3614,7 +3627,7 @@ mod tests {
             let mut all: Vec<Message> = fake
                 .messages
                 .iter()
-                .filter(|item| item.chat_guid == chat_guid && options.before.is_none_or(|before| item.date < before))
+                .filter(|item| item.chat_guid == chat_guid && options.before.is_none_or(|before| item.date <= before))
                 .cloned()
                 .collect();
             all.sort_by_key(|item| item.date);
@@ -4509,6 +4522,22 @@ mod tests {
             assert_eq!(texts(&store, "b")[0], "row 10");
             store.load_older("b", true).await;
             assert_eq!(texts(&store, "b")[..2], ["ancient", "row 0"]);
+            assert_eq!(store.state().has_older.get("b"), Some(&false));
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn pages_past_a_moment_that_holds_more_than_a_page() {
+            let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
+            transport.lock().messages.push(message("b", "first", 1, false));
+            for index in 0..120 {
+                transport.lock().messages.push(message("b", &format!("import {index}"), 5000, false));
+            }
+            let store = paged(&transport).await;
+            assert_eq!(texts(&store, "b").len(), 50);
+            store.load_older("b", true).await;
+            store.load_older("b", true).await;
+            assert_eq!(texts(&store, "b").iter().collect::<HashSet<_>>().len(), 121);
             assert_eq!(store.state().has_older.get("b"), Some(&false));
             store.stop().await;
         }
