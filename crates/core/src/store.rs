@@ -333,6 +333,7 @@ const REPAGE_ROWS: u64 = 500;
 const CLOCK_SLACK_MS: Millis = 2 * 60_000;
 /// A message a pass finds before the socket delivers it is still news when it is this young.
 const NEWS_MS: Millis = 2 * 60_000;
+const ANNOUNCED: usize = 500;
 const WARM_CHATS: usize = 40;
 /// Gap between background pages, so warming never crowds out a send or an open thread.
 const WARM_GAP_MS: u64 = 400;
@@ -425,6 +426,27 @@ fn push_event(events: &mut Vec<StoreEvent>, event: StoreEvent) {
     if !events.contains(&event) {
         events.push(event);
     }
+}
+
+fn is_young(message: &Message) -> bool {
+    now_ms() - message.date < NEWS_MS
+}
+
+/// Whether a message that came in as `arrival` is worth telling about. A page can
+/// bring it in the second before the socket or the sweep does, so one this young
+/// does not have to be a new row, nor, with the chat list ahead of a burst, the newest one.
+fn is_news(private: &Private, message: &Message, arrival: Arrival, is_new: bool, newest: bool) -> bool {
+    let read = message.date_read.is_some() || ((arrival != Arrival::Socket || !is_new) && read_here(private, message));
+    let recent = match arrival {
+        Arrival::Local | Arrival::History => false,
+        Arrival::Socket => is_young(message) || (is_new && newest),
+        Arrival::CatchUp => is_young(message),
+    };
+    recent && !read && !message.from_me
+}
+
+fn read_here(private: &Private, message: &Message) -> bool {
+    private.read_locally.get(&message.chat_guid).is_some_and(|read_at| message.date <= *read_at)
 }
 
 /// The row's own copy of the last message is richer (a downloaded path, a temp
@@ -694,13 +716,15 @@ impl<'a> PageRequest<'a> {
     /// `settle` then brings in line, and with it what the sweep held back for it.
     /// All under one lock: the sweep finds the thread either before the page or after it.
     /// False when the threads were reset in the meantime.
-    fn commit(&self, epoch: u64, page: Vec<Message>, settle: impl FnOnce(&mut AppState) -> Reach) -> bool {
+    fn commit(&self, epoch: u64, page: Vec<Message>, older: bool, settle: impl FnOnce(&mut AppState) -> Reach) -> bool {
         let inner = &self.store.inner;
         let followups = inner.update(|state, events| {
             if inner.private.lock().paging_epoch != epoch {
                 return None;
             }
-            let mut followups: Vec<Followup> = page.into_iter().map(|message| inner.apply_message(state, events, message, true, true)).collect();
+            // The first page of a thread is what was said before anyone looked.
+            let arrival = if older || !state.reach.contains_key(self.chat_guid) { Arrival::History } else { Arrival::CatchUp };
+            let mut followups: Vec<Followup> = page.into_iter().map(|message| inner.apply_message(state, events, message, arrival)).collect();
             let rows = |state: &AppState| state.messages.get(self.chat_guid).map_or(0, Vec::len);
             let before = rows(state);
             let reach = settle(state);
@@ -727,6 +751,41 @@ impl Drop for PageRequest<'_> {
                 private.paging.remove(self.chat_guid);
             }
         }
+    }
+}
+
+/// How a message got here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arrival {
+    /// Written here.
+    Local,
+    /// The server announced it just now.
+    Socket,
+    /// A pass found it: stored or changed since the last one.
+    CatchUp,
+    /// Paged in with the thread it belongs to.
+    History,
+}
+
+/// The messages last announced. A thread can let go of a row and read it again,
+/// and the server sends some twice, so the rows cannot say what was news before.
+#[derive(Default)]
+struct Announced {
+    order: VecDeque<String>,
+    guids: HashSet<String>,
+}
+
+impl Announced {
+    /// False when it already was.
+    fn insert(&mut self, guid: &str) -> bool {
+        if !self.guids.insert(guid.to_owned()) {
+            return false;
+        }
+        self.order.push_back(guid.to_owned());
+        if self.order.len() > ANNOUNCED {
+            self.order.pop_front().map(|oldest| self.guids.remove(&oldest));
+        }
+        true
     }
 }
 
@@ -775,6 +834,7 @@ struct Private {
     focus_timer: Option<AbortHandle>,
     /// Focus key to when it was last asked about, so a poll and the background pass do not ask twice.
     focus_checked_at: HashMap<String, Millis>,
+    announced: Announced,
     /// Every change up to here, by the Mac's clock, was left to paging the threads again.
     changes_repaged: Millis,
     /// How often each message without its attachment was asked for again, and when last.
@@ -1009,6 +1069,15 @@ impl MessagesStore {
             push_event(events, StoreEvent::Selection);
             self.inner.set_chats(state, events, chats);
         });
+        {
+            // The run before had these, and announced what there was to announce.
+            let state = self.inner.state.read();
+            let mut private = self.inner.private.lock();
+            let last = state.chats.iter().filter_map(|chat| chat.last_message.as_ref());
+            for message in state.messages.values().flatten().map(|row| &**row).chain(last).filter(|message| is_young(message)) {
+                private.announced.insert(&message.guid);
+            }
+        }
         self.inner.transport.seed_contacts(&contacts);
         // Sends that are not confirmed: back on their rows and back in the queue,
         // to go on once the connection is up.
@@ -1027,7 +1096,7 @@ impl MessagesStore {
                     attempt.deadline = latest;
                 }
             }
-            self.apply_message(Message { error: item.state.error(), ..item.optimistic.clone() }, false, false);
+            self.apply_message(Message { error: item.state.error(), ..item.optimistic.clone() }, Arrival::Local);
             self.inner.private.lock().outbox.push_back(item);
         }
     }
@@ -1373,7 +1442,7 @@ impl MessagesStore {
             TransportEvent::Message(message) => {
                 let followup = self.inner.update(|state, events| {
                     let behind = state.before_window(&message) && !self.inner.awaits(&message);
-                    (!behind).then(|| self.inner.apply_message(state, events, message, true, false))
+                    (!behind).then(|| self.inner.apply_message(state, events, message, Arrival::Socket))
                 });
                 self.follow_up(followup);
             }
@@ -1543,7 +1612,7 @@ impl MessagesStore {
             let followups: Vec<Followup> = self.inner.update(|state, events| {
                 // Trimmed or deleted meanwhile, it would come back with a gap behind it.
                 let here = found.into_iter().filter(|message| state.find_message(&message.chat_guid, &message.guid).is_some()).collect::<Vec<_>>();
-                here.into_iter().map(|message| self.inner.apply_message(state, events, message, true, true)).collect()
+                here.into_iter().map(|message| self.inner.apply_message(state, events, message, Arrival::CatchUp)).collect()
             });
             self.follow_up(followups);
         }
@@ -1687,7 +1756,7 @@ impl MessagesStore {
             let page = self.inner.transport.load_messages(chat_guid, LoadMessagesOptions { limit: self.page_size(), before: None, offset: 0 }).await?;
             let floor = page.items.first().map(|message| message.date).filter(|_| page.has_more);
             let listed: HashSet<String> = page.items.iter().map(|message| message.guid.clone()).collect();
-            let committed = request.commit(epoch, page.items, |state| {
+            let committed = request.commit(epoch, page.items, false, |state| {
                 let before = state.reach.get(chat_guid).copied();
                 let list = state.messages.entry(chat_guid.to_owned()).or_default();
                 list.retain(|row| {
@@ -1845,7 +1914,7 @@ impl MessagesStore {
             for chat in &chats {
                 if let Some(last) = &chat.last_message {
                     if last.reaction.is_some() {
-                        self.inner.update(|state, events| self.inner.stash_reaction(state, events, last, false, false));
+                        self.inner.update(|state, events| self.inner.stash_reaction(state, events, last, Arrival::History));
                     }
                 }
             }
@@ -1985,7 +2054,7 @@ impl MessagesStore {
             _ => Reach::Whole,
         };
         // Refused, the thread is paged from its newest row again and may not reach back to here.
-        request.commit(epoch, page.items, |_| reach);
+        request.commit(epoch, page.items, true, |_| reach);
         Ok(())
     }
 
@@ -1995,8 +2064,8 @@ impl MessagesStore {
         Ok(found.into_iter().map(|message| self.inner.named_message(message)).collect())
     }
 
-    pub fn apply_message(&self, message: Message, from_server: bool, silent: bool) {
-        self.follow_up([self.inner.update(|state, events| self.inner.apply_message(state, events, message, from_server, silent))]);
+    pub fn apply_message(&self, message: Message, arrival: Arrival) {
+        self.follow_up([self.inner.update(|state, events| self.inner.apply_message(state, events, message, arrival))]);
     }
 
     fn follow_up(&self, followups: impl IntoIterator<Item = Followup>) {
@@ -2185,7 +2254,7 @@ impl MessagesStore {
             effect: effect.map(str::to_owned),
             ..Message::default()
         };
-        self.apply_message(optimistic.clone(), false, false);
+        self.apply_message(optimistic.clone(), Arrival::Local);
         self.enqueue(optimistic, Outgoing::Text { text: body.to_owned(), reply_to, effect: effect.map(str::to_owned) });
     }
 
@@ -2260,7 +2329,7 @@ impl MessagesStore {
             }],
             ..Message::default()
         };
-        self.apply_message(optimistic.clone(), false, false);
+        self.apply_message(optimistic.clone(), Arrival::Local);
         self.enqueue(optimistic, Outgoing::Attachment { path: path.to_owned(), name });
         let store = self.clone();
         let (chat_guid, file) = (chat_guid.to_owned(), path.to_owned());
@@ -2516,7 +2585,7 @@ impl MessagesStore {
     }
 
     fn settle_send(&self, item: &OutboxItem, sent: Message) {
-        self.apply_message(Message { temp_guid: Some(item.temp_guid.clone()), ..sent }, false, false);
+        self.apply_message(Message { temp_guid: Some(item.temp_guid.clone()), ..sent }, Arrival::Local);
         self.inner.private.lock().outbox.retain(|queued| queued.temp_guid != item.temp_guid);
         self.inner.schedule_cache();
     }
@@ -2530,7 +2599,7 @@ impl MessagesStore {
             queued.state = end;
             let row = Message { error: queued.state.error(), ..queued.optimistic.clone() };
             drop(private);
-            self.inner.apply_message(state, events, row, false, false);
+            self.inner.apply_message(state, events, row, Arrival::Local);
         });
         self.inner.schedule_cache();
     }
@@ -2587,7 +2656,7 @@ impl MessagesStore {
         for attachment in optimistic.attachments.iter_mut().filter(|attachment| attachment.guid == failed.guid) {
             attachment.guid = temp_guid.clone();
         }
-        self.apply_message(optimistic.clone(), false, false);
+        self.apply_message(optimistic.clone(), Arrival::Local);
         self.enqueue(optimistic, send);
     }
 
@@ -2630,7 +2699,7 @@ impl MessagesStore {
         self.replace_message(Message { text: text.to_owned(), date_edited: Some(now_ms()), ..(*target).clone() });
         let options = EditOptions { part_index: None, backwards_compat_text: Some(format!("Edited to \u{201C}{text}\u{201D}")) };
         match self.inner.transport.edit_message(&target.chat_guid, message_guid, text, options).await {
-            Ok(updated) => self.apply_message(updated, false, false),
+            Ok(updated) => self.apply_message(updated, Arrival::Local),
             Err(error) => self.roll_back(target, error),
         }
     }
@@ -3363,8 +3432,14 @@ impl Inner {
         let mut followups = Vec::new();
         for message in messages {
             if message.reaction.is_some() || (state.reach.contains_key(&message.chat_guid) && !state.before_window(&message)) {
-                followups.push(self.apply_message(state, events, message, true, true));
-            } else if let Some((_, held)) = self.private.lock().paging.get_mut(&message.chat_guid) {
+                followups.push(self.apply_message(state, events, message, Arrival::CatchUp));
+                continue;
+            }
+            // Its row comes with a page, which is not where news comes from.
+            if is_news(&self.private.lock(), &message, Arrival::CatchUp, true, false) {
+                self.announce(state, events, Arc::new(self.named_message(message.clone())), None);
+            }
+            if let Some((_, held)) = self.private.lock().paging.get_mut(&message.chat_guid) {
                 held.push(message);
             }
         }
@@ -3518,15 +3593,13 @@ impl Inner {
         if !chat.is_group && chat.participants.len() == 1 { chat.participants.first().cloned() } else { None }
     }
 
-    fn stash_reaction(&self, state: &mut AppState, events: &mut Vec<StoreEvent>, message: &Message, from_server: bool, silent: bool) {
+    fn stash_reaction(&self, state: &mut AppState, events: &mut Vec<StoreEvent>, message: &Message, arrival: Arrival) {
         let Some(reaction) = &message.reaction else { return };
         let target = state.find_message(&message.chat_guid, &reaction.target_guid).cloned();
-        if from_server && !silent && !message.from_me && !reaction.removed {
-            if let Some(chat) = state.chat(&message.chat_guid).filter(|chat| !chat.muted) {
-                events.push(StoreEvent::Incoming(Incoming { chat: chat.clone(), message: Arc::new(message.clone()), target: target.clone() }));
-            }
-        }
         let sender = self.reaction_sender(state, message);
+        if arrival == Arrival::Socket && !message.from_me && !reaction.removed {
+            self.announce(state, events, Arc::new(Message { sender: sender.clone(), ..message.clone() }), target.clone());
+        }
         match target {
             Some(target) => {
                 let tapback = Tapback { guid: message.guid.clone(), kind: reaction.kind, emoji: reaction.emoji.clone(), from_me: message.from_me, sender };
@@ -3547,6 +3620,14 @@ impl Inner {
                     sender,
                 });
             }
+        }
+    }
+
+    /// Every message is news once, also when nobody was to be told because its chat is muted.
+    fn announce(&self, state: &AppState, events: &mut Vec<StoreEvent>, message: Arc<Message>, target: Option<Arc<Message>>) {
+        let Some(chat) = state.chat(&message.chat_guid) else { return };
+        if self.private.lock().announced.insert(&message.guid) && !chat.muted {
+            events.push(StoreEvent::Incoming(Incoming { chat: chat.clone(), message, target }));
         }
     }
 
@@ -3586,11 +3667,11 @@ impl Inner {
         push_event(events, StoreEvent::Typing(chat_guid.to_owned()));
     }
 
-    fn apply_message(&self, state: &mut AppState, events: &mut Vec<StoreEvent>, incoming: Message, from_server: bool, silent: bool) -> Followup {
+    fn apply_message(&self, state: &mut AppState, events: &mut Vec<StoreEvent>, incoming: Message, arrival: Arrival) -> Followup {
         let mut followup = Followup::default();
         let incoming = self.named_message(incoming);
         if incoming.reaction.is_some() {
-            self.stash_reaction(state, events, &incoming, from_server, silent);
+            self.stash_reaction(state, events, &incoming, arrival);
             return followup;
         }
         let chat_guid = incoming.chat_guid.clone();
@@ -3650,6 +3731,9 @@ impl Inner {
                 };
                 // A re-read that brings back what is already here must not touch state at all.
                 if *existing == merged {
+                    if is_news(&self.private.lock(), &existing, arrival, false, false) {
+                        self.announce(state, events, existing, None);
+                    }
                     return followup;
                 }
                 let message = Arc::new(merged);
@@ -3678,19 +3762,16 @@ impl Inner {
         let (read, marked_unread) = {
             let mut private = self.private.lock();
             // A page of old rows says nothing about a chat marked unread here.
-            if is_new && !silent {
+            if is_new && matches!(arrival, Arrival::Local | Arrival::Socket) {
                 private.forced_unread.remove(&chat_guid);
             }
             // One the socket brings now was not here to be read, however late it is.
-            let read_here = silent && private.read_locally.get(&chat_guid).is_some_and(|read_at| message.date <= *read_at);
+            let read_here = (arrival != Arrival::Socket || !is_new) && read_here(&private, &message);
             (message.date_read.is_some() || read_here, private.forced_unread.contains(&chat_guid))
         };
         let newest_is_this = state.messages.get(&chat_guid).and_then(|list| list.last()).is_some_and(|newest| newest.guid == message.guid)
             && state.chat(&chat_guid).and_then(|chat| chat.last_message.as_ref()).is_none_or(|last| last.date <= message.date);
-        // A pass can find a message in the second before the socket delivers it, and the
-        // socket's copy is then no longer new. The chat list can also be ahead of a burst,
-        // so being the newest is not asked of a message this young.
-        let news = is_new && from_server && !message.from_me && !read && ((!silent && newest_is_this) || now_ms() - message.date < NEWS_MS);
+        let news = is_news(&self.private.lock(), &message, arrival, is_new, newest_is_this);
         match state.chat(&chat_guid).cloned() {
             Some(_) if newest_is_this => {
                 let primary = conversation_guid(&state.grouping, &chat_guid);
@@ -3707,15 +3788,15 @@ impl Inner {
                     }
                 });
                 // The chat is already flagged read by now, so `mark_read` would skip it; tell the server directly.
-                if is_new && !message.from_me && selected_and_visible && from_server {
+                if is_new && !message.from_me && selected_and_visible && arrival != Arrival::Local {
                     followup.read_receipt = Some(chat_guid.clone());
                 }
             }
-            None if from_server => followup.fetch_chat = Some(chat_guid.clone()),
+            None if arrival != Arrival::Local => followup.fetch_chat = Some(chat_guid.clone()),
             _ => {}
         }
-        if let Some(chat) = state.chat(&chat_guid).filter(|chat| news && !chat.muted) {
-            events.push(StoreEvent::Incoming(Incoming { chat: chat.clone(), message: message.clone(), target: None }));
+        if news {
+            self.announce(state, events, message.clone(), None);
         }
         if is_new && !message.from_me {
             for member in conversation_members(&state.grouping, &chat_guid) {
@@ -4717,7 +4798,7 @@ mod tests {
         /// What the server says on the socket once it finds the message it was asked to send.
         fn name_it(store: &MessagesStore, guid: &str) {
             let temp_guid = store.inner.private.lock().outbox.front().map(|item| item.temp_guid.clone());
-            store.apply_message(Message { guid: guid.into(), temp_guid, ..message("a", "once", now_ms(), true) }, true, false);
+            store.apply_message(Message { guid: guid.into(), temp_guid, ..message("a", "once", now_ms(), true) }, Arrival::Socket);
         }
 
         async fn run_out(store: &MessagesStore) {
@@ -5225,7 +5306,7 @@ mod tests {
                 })
             };
             assert!(halfway(&|| store.apply_swept(vec![message("b", "swept", 5000, false)])));
-            assert!(halfway(&|| assert!(request.commit(0, vec![message("b", "paged", 1000, false)], |_| Reach::From(1000)))));
+            assert!(halfway(&|| assert!(request.commit(0, vec![message("b", "paged", 1000, false)], false, |_| Reach::From(1000)))));
             assert_eq!(texts(&store, "b"), ["paged", "swept"]);
         }
 
@@ -5526,6 +5607,74 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
+        async fn a_message_is_announced_once_however_often_its_row_goes_and_comes_back() {
+            let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
+            let store = paged(&transport).await;
+            let mut events = store.events();
+            let new = message("b", "new", now_ms(), false);
+            transport.lock().messages.push(new.clone());
+            transport.emit(TransportEvent::Message(new.clone()));
+            settle(&store).await;
+            assert_eq!(announced(&mut events), ["new"]);
+
+            store.repage_all();
+            store.inner.update(|state, _| state.messages.clear());
+            store.load_older("b", true).await;
+            store.inner.update(|state, _| state.messages.clear());
+            transport.emit(TransportEvent::Message(new.clone()));
+            store.apply_swept(vec![new]);
+            settle(&store).await;
+            assert!(announced(&mut events).is_empty());
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn the_first_page_of_a_thread_is_no_news_but_what_comes_right_after_is() {
+            let dir = std::env::temp_dir().join(format!("messages-store-news-{}-{}", std::process::id(), fastrand::u64(..)));
+            let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
+            let new = message("b", "new", now_ms(), false);
+            transport.lock().messages.extend([message("b", "old", 5, false), message("a", "just before", now_ms(), false), new.clone()]);
+            let cache = || StoreOptions { cache: Some(Arc::new(StateCache::new(&dir))), ..options() };
+            let store = store_with(&transport, cache());
+            let mut events = store.events();
+            store.start().await;
+            store.load_older("b", true).await;
+            settle(&store).await;
+            assert!(announced(&mut events).is_empty());
+            // The page was ahead of the socket.
+            transport.emit(TransportEvent::Message(new.clone()));
+            settle(&store).await;
+            assert_eq!(announced(&mut events), ["new"]);
+            store.inner.schedule_cache();
+            store.stop().await;
+
+            // Launched again at once, what was here is not news a second time.
+            let store = store_with(&transport, cache());
+            let mut events = store.events();
+            store.start().await;
+            store.reconcile().await;
+            store.apply_swept(vec![new]);
+            settle(&store).await;
+            assert!(announced(&mut events).is_empty());
+            store.stop().await;
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_pass_announces_what_it_finds_in_a_thread_nobody_opened() {
+            let transport = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
+            let store = started(&transport, StoreOptions { warm_chats: Some(0), ..options() }).await;
+            store.reconcile().await;
+            let mut events = store.events();
+            transport.lock().messages.extend([message("b", "missed", now_ms(), false), message("b", "imported", 5, false)]);
+            store.reconcile().await;
+            store.load_older("b", true).await;
+            settle(&store).await;
+            assert_eq!(announced(&mut events), ["missed"]);
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
         async fn paging_a_thread_leaves_what_was_read_or_marked_unread_as_it_was() {
             let transport = FakeTransport::new(vec![chat("a", 3000), chat("b", 2000), chat("c", 1000)]);
             let store = started(&transport, StoreOptions { warm_chats: Some(0), ..options() }).await;
@@ -5820,7 +5969,7 @@ mod tests {
             let first = shown(&store);
             assert_eq!((first.width, first.height, first.measured), (Some(240), Some(180), true));
 
-            store.apply_message(server, true, true);
+            store.apply_message(server, Arrival::CatchUp);
             let again = shown(&store);
             assert_eq!((again.width, again.height), (Some(240), Some(180)));
             assert_eq!(again.local_path, Some(PathBuf::from(source)));

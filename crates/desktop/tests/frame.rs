@@ -145,7 +145,7 @@ fn sync_photo(cx: &mut HeadlessAppContext, host: &GpuiHost, message: messages_co
         host.update(gcx, |app| {
             let store = messages::bridge::store(app).unwrap();
             let mut events = store.events();
-            store.apply_message(message, true, true);
+            store.apply_message(message, messages_core::store::Arrival::CatchUp);
             let event = events.try_recv().unwrap();
             assert!(matches!(event, messages_core::StoreEvent::Message { .. }));
             messages::bridge::Bridge::deliver(app, Ok(event));

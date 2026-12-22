@@ -57,7 +57,11 @@ boundary again and pages on by offset until it is past it. An attachment can arr
 after its message without moving any date the sweep asks about, so every pass
 reads loaded messages that are `attachment_pending` again by guid: at most
 `PENDING_BUDGET` of them, the open conversation first, each half as often every
-time it comes back unchanged. A batch that fails does not hold up the rest. Names are not part of a
+time it comes back unchanged. A batch that fails does not hold up the rest. What is worth a
+notification (`StoreEvent::Incoming`) is decided by how a message got here
+(`Arrival`), not by whether its row is new: rows come and go. The first page of a
+thread is history and announces nothing; the socket and the sweep announce, each
+guid once (`Private.announced`, seeded from the cache at launch). Names are not part of a
 row either: `ContactIndex` (`contacts.rs`) labels rows as they enter the store
 and labels them all again when the address book changed. A card's number without a
 country code that two people in the chats could have names neither of them
