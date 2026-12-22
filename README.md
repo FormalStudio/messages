@@ -219,11 +219,16 @@ codex mcp add messages -- "$PWD/target/release/messages-mcp"
 | Tool | |
 |---|---|
 | `now` | where the messages end, as a cursor to take right before asking a service for a code |
-| `wait_for_code` | waits for the codes in what the Mac gets after `cursor`, the last to arrive first |
-| `latest_codes` | the codes of the last `minutes` (default 10) |
+| `wait_for_code` | waits for messages with a code among what the Mac gets after `cursor` |
+| `latest_codes` | what looks like a code in the messages of the last `minutes` (default 10) |
 | `recent_messages` | the newest messages, in every chat or one |
 | `search_messages` | messages that contain a text |
 | `list_chats` | chats with their names and last activity |
+
+A code it returns is a candidate. The server cannot know which login a code belongs to, so an
+agent is told to use one only when it is the only one that came in the wait (`count`), its
+`timing` is plausible and its sender or service is the right one, and to have a new code sent
+in any other case.
 
 What is new goes by the order in which the Mac got its messages, the row number in chat.db, and
 by no clock. A cursor holds the last row there was. A wait returns the codes in later rows, each

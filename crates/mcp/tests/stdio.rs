@@ -253,11 +253,16 @@ fn code(digits: &str) -> String {
 }
 
 fn codes(answer: &Value) -> Vec<&str> {
-    answer["codes"].as_array().unwrap().iter().map(|entry| entry["code"].as_str().unwrap()).collect()
+    answer["candidates"].as_array().unwrap().iter().map(|entry| entry["code"].as_str().unwrap()).collect()
+}
+
+/// How many candidates, how many of other senders, and how many messages without a code.
+fn counts(answer: &Value) -> [u64; 3] {
+    ["count", "other_senders", "without_code"].map(|name| answer[name].as_u64().unwrap())
 }
 
 fn timings(answer: &Value) -> Vec<&str> {
-    answer["codes"].as_array().unwrap().iter().map(|entry| entry["timing"].as_str().unwrap()).collect()
+    answer["candidates"].as_array().unwrap().iter().map(|entry| entry["timing"].as_str().unwrap()).collect()
 }
 
 fn texts(answer: &Value) -> Vec<&str> {
@@ -289,6 +294,25 @@ async fn every_tool_only_reads() {
     assert_eq!(std::fs::read_dir(&agent.home).unwrap().count(), 0, "nothing is written to disk");
 }
 
+/// An agent reads these and not the README.
+#[tokio::test]
+async fn the_tools_promise_no_more_than_a_candidate() {
+    let (_server, _, mut agent) = fixture(Vec::new()).await;
+    let tools = agent.request("tools/list", json!({})).await["result"]["tools"].take();
+    for tool in tools.as_array().unwrap() {
+        let said = tool["description"].as_str().unwrap();
+        match tool["name"].as_str().unwrap() {
+            "wait_for_code" => {
+                for part in ["candidate", "cannot know which login", "`count` is 1", "plausible", "sender or service", "do not guess"] {
+                    assert!(said.contains(part), "{part}: {said}");
+                }
+            }
+            "latest_codes" => assert!(said.contains("candidates") && said.contains("wait_for_code"), "{said}"),
+            _ => assert!(!said.contains("code is"), "{said}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn latest_codes_are_the_ones_in_the_window() {
     let (_server, _, mut agent) = fixture(vec![
@@ -301,9 +325,9 @@ async fn latest_codes_are_the_ones_in_the_window() {
     .await;
     let found = agent.ask("latest_codes", json!({})).await;
     assert_eq!(codes(&found), ["3333", "222222"]);
-    assert_eq!(found["codes"][0]["untrusted"]["sender"], "Ana Ruiz");
-    assert_eq!(found["codes"][0]["untrusted"]["address"], "+34600000001");
-    assert_eq!(found["codes"][1]["untrusted"]["domain"], "apple.com");
+    assert_eq!(found["candidates"][0]["untrusted"]["sender"], "Ana Ruiz");
+    assert_eq!(found["candidates"][0]["untrusted"]["address"], "+34600000001");
+    assert_eq!(found["candidates"][1]["untrusted"]["domain"], "apple.com");
     assert_eq!(codes(&agent.ask("latest_codes", json!({ "minutes": 60 })).await).len(), 3);
     assert!(agent.refused("latest_codes", json!({ "minutes": 0 })).await.contains("minutes"));
 }
@@ -541,6 +565,7 @@ async fn of_several_codes_the_last_to_arrive_is_first_and_none_comes_twice() {
     table.lock().extend([message("1", APPLE, "Apple", &code("111111"), 100), message("2", APPLE, "Apple", &code("222222"), 300)]);
     let found = agent.ask("wait_for_code", after(cursor, 5)).await;
     assert_eq!(codes(&found), ["222222", "111111"]);
+    assert_eq!(counts(&found), [2, 0, 0]);
     let next = agent.ask("wait_for_code", after(found["cursor"].clone(), 1)).await;
     assert!(codes(&next).is_empty(), "{next}");
 }
@@ -577,12 +602,18 @@ async fn a_code_of_another_service_is_passed_over() {
     let (_server, _, mut agent) = fixture(vec![
         message("1", APPLE, "+34600000009", &code("111111"), 3000),
         message("2", ANA, "+34600000001", "Your Uber code is 2222", 1000),
+        message("3", ANA, "+34600000001", "Did it come?", 500),
+        message("4", ANA, "me", "yes", 100),
     ])
     .await;
     let from = |sender: &str| json!({ "sender": sender, "cursor": START, "timeout_seconds": 1 });
-    assert_eq!(codes(&agent.ask("wait_for_code", from("apple")).await), ["111111"]);
+    let found = agent.ask("wait_for_code", from("apple")).await;
+    assert_eq!(codes(&found), ["111111"]);
+    assert_eq!(counts(&found), [1, 1, 1]);
     assert_eq!(codes(&agent.ask("wait_for_code", from("ana ruiz")).await), ["2222"]);
-    assert!(codes(&agent.ask("wait_for_code", from("google")).await).is_empty());
+    let found = agent.ask("wait_for_code", from("google")).await;
+    assert!(codes(&found).is_empty());
+    assert_eq!(counts(&found), [0, 2, 1]);
 }
 
 #[tokio::test]

@@ -57,6 +57,10 @@ fn timing(message: &Message, start: Option<Millis>, end: Option<Millis>) -> Timi
 pub struct Waited {
     /// The last to arrive first.
     pub found: Vec<(Found, Timing)>,
+    /// How many codes `from` left out.
+    pub from_others: usize,
+    /// How many messages had no code that was recognised.
+    pub without: usize,
     /// Past every row that was looked at.
     pub next: Cursor,
 }
@@ -85,23 +89,28 @@ pub async fn wait_for_code(reader: &Reader, from: Option<&str>, cursor: Cursor, 
     let mut answer = Ok(first.map_err(|_| NO_ANSWER)??);
     // Keeps the time of `cursor`: when nothing came, the next call is still the same wait.
     let mut next = cursor;
+    let (mut from_others, mut without) = (0, 0);
     loop {
         let missed = match answer {
             Ok(arrived) => {
+                let received = arrived.messages.iter().filter(|message| !message.from_me).count();
                 let Ok(mut found) = timeout_at(deadline, codes_in(arrived.messages)).await else {
                     return Err("The timeout passed before all the messages were read. Call again with a longer one.".into());
                 };
                 next.row = arrived.end.row;
+                let codes = found.len();
+                without = received - codes;
                 if !found.is_empty() {
                     found = named(reader, found, deadline).await;
                     found.retain(|found| from.is_none_or(|from| is_from(found, from)));
                 }
+                from_others = codes - found.len();
                 if !found.is_empty() {
                     let found = found.into_iter().map(|found| {
                         let timing = timing(&found.message, cursor.time, arrived.end.time);
                         (found, timing)
                     });
-                    return Ok(Waited { found: found.collect(), next: arrived.end });
+                    return Ok(Waited { found: found.collect(), from_others, without, next: arrived.end });
                 }
                 None
             }
@@ -114,7 +123,7 @@ pub async fn wait_for_code(reader: &Reader, from: Option<&str>, cursor: Cursor, 
         };
         answer = match timeout_at(deadline, look).await {
             Ok(answer) => answer,
-            Err(_) => return missed.map_or(Ok(Waited { found: Vec::new(), next }), Err),
+            Err(_) => return missed.map_or(Ok(Waited { found: Vec::new(), from_others, without, next }), Err),
         };
     }
 }
