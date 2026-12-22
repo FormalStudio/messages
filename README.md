@@ -218,21 +218,22 @@ codex mcp add messages -- "$PWD/target/release/messages-mcp"
 
 | Tool | |
 |---|---|
-| `now` | what time the server has, to take right before asking a service for a code |
-| `wait_for_code` | waits for the verification codes that arrive after `since`, the time `now` gave, and returns them newest first |
+| `now` | where the messages end, as a cursor to take right before asking a service for a code |
+| `wait_for_code` | waits for the codes in what the Mac gets after `cursor`, the last to arrive first |
 | `latest_codes` | the codes of the last `minutes` (default 10) |
 | `recent_messages` | the newest messages, in every chat or one |
 | `search_messages` | messages that contain a text |
 | `list_chats` | chats with their names and last activity |
 
+What is new goes by the order in which the Mac got its messages, the row number in chat.db, and
+by no clock. A cursor holds the last row there was. A wait returns the codes in later rows, each
+once, and a cursor past every row it looked at.
+
 `wait_for_code` looks once a second, and each look is one `POST /api/v1/message/query` for the
-messages dated from 30 seconds before `since` on. The first look goes 10 minutes further back, 1000 messages make it a second request, and a code
-that is found costs one `GET /api/v1/contact` when the names are more than 10 minutes old. A
-wait of 50 seconds without a code is about 50 requests, and `now` is one more. `since` is by
-the Mac's clock, which `now` takes from the `Date` of an answer. The two clocks can be 10
-minutes apart; more is an error. A code is new only when the time the Mac got it says so, or
-for an iMessage, which has none, when its date does by both clocks. One that cannot be told is
-counted in `skipped` and not returned.
+rows after the cursor (1000 of them make it a second request). A code that is found costs one
+`GET /api/v1/contact` when the names are more than 10 minutes old. A wait of 50 seconds without
+a code is about 50 requests. `now` is two, and one more for every 1000 messages that were
+synced late.
 
 A number is a code when the message ties a word for one to it ("your code is", "is your PIN",
 "use ... to log in", in English, Spanish and Dutch) or has it on the autofill line at the end.

@@ -91,8 +91,15 @@ fn answer(request: &Request, table: &Table) -> Response {
         ("POST", "/api/v1/message/query") => {
             let text = args(&body, "text").and_then(Value::as_str).map(|text| text.trim_matches('%').to_lowercase());
             let mut rows: Vec<Value> = table.lock().clone();
+            // The order in the table is the order the Mac got them in.
+            for (at, row) in rows.iter_mut().enumerate() {
+                row["originalROWID"] = json!(at + 1);
+            }
+            let chats = body["with"].as_array().is_some_and(|with| with.contains(&json!("chats")));
             rows.retain(|row| {
                 row["dateCreated"].as_i64() >= body["after"].as_i64()
+                    && args(&body, "row").is_none_or(|after| row["originalROWID"].as_i64() > after.as_i64())
+                    && (!chats || row["chats"] != json!([]))
                     && args(&body, "chatGuids").is_none_or(|guids| guids.as_array().unwrap().contains(&row["chats"][0]["guid"]))
                     && text.as_ref().is_none_or(|text| row["text"].as_str().unwrap_or_default().to_lowercase().contains(text))
             });
@@ -179,9 +186,9 @@ impl Agent {
         result["structuredContent"].take()
     }
 
-    /// What time the server has, from the tool for it.
-    async fn moment(&mut self) -> Value {
-        self.ask("now", json!({})).await["now"].take()
+    /// Where the messages end now.
+    async fn place(&mut self) -> Value {
+        self.ask("now", json!({})).await["cursor"].take()
     }
 
     async fn refused(&mut self, tool: &str, arguments: Value) -> String {
@@ -217,9 +224,12 @@ fn http_date(ahead: i64) -> Option<String> {
     Some(chrono::DateTime::from_timestamp_millis(now() + ahead).unwrap().format("%a, %d %b %Y %H:%M:%S GMT").to_string())
 }
 
-/// The moment `ago` milliseconds ago, as a tool takes it.
-fn at(ago: i64) -> String {
-    chrono::DateTime::from_timestamp_millis(now() - ago).unwrap().to_rfc3339()
+/// Before every message.
+const START: &str = "c0.0";
+
+/// The arguments of wait_for_code.
+fn after(cursor: impl Into<Value>, seconds: u64) -> Value {
+    json!({ "cursor": cursor.into(), "timeout_seconds": seconds })
 }
 
 /// A server that takes `time` to answer on `path`. It blocks a thread, so its tests need the multi-thread runtime.
@@ -230,11 +240,6 @@ fn slow(path: &'static str, time: Duration) -> impl Fn(&Request, Response) -> Re
         }
         response
     }
-}
-
-/// A Mac whose clock is `ahead` milliseconds ahead of this one.
-fn clock(ahead: i64) -> impl Fn(&Request, Response) -> Response {
-    move |_, response| Response { date: http_date(ahead), ..response }
 }
 
 /// `message`, with the moment the Mac got it, which it notes for an SMS.
@@ -268,7 +273,7 @@ async fn every_tool_only_reads() {
         assert!(tool["description"].as_str().unwrap().ends_with(NOTICE), "{tool}");
         assert_eq!(tool["outputSchema"]["type"], "object");
         let arguments = match tool["name"].as_str().unwrap() {
-            "wait_for_code" => json!({ "since": at(0), "timeout_seconds": 1 }),
+            "wait_for_code" => after(START, 1),
             "search_messages" => json!({ "query": "hi" }),
             _ => json!({}),
         };
@@ -302,11 +307,11 @@ async fn latest_codes_are_the_ones_in_the_window() {
 #[tokio::test]
 async fn a_code_from_before_now_is_not_waited_for() {
     let (_server, _, mut agent) = fixture(vec![message("1", APPLE, "Apple", &code("111111"), 1500)]).await;
-    let since = agent.moment().await;
+    let cursor = agent.place().await;
     let started = Instant::now();
-    let found = agent.ask("wait_for_code", json!({ "since": since, "timeout_seconds": 3 })).await;
+    let found = agent.ask("wait_for_code", after(cursor.clone(), 3)).await;
     assert!(codes(&found).is_empty());
-    assert_eq!(found["since"].as_str().map(chrono::DateTime::parse_from_rfc3339), since.as_str().map(chrono::DateTime::parse_from_rfc3339));
+    assert_eq!(found["cursor"], cursor);
     assert!((Duration::from_secs(3)..Duration::from_secs(5)).contains(&started.elapsed()));
 }
 
@@ -314,22 +319,24 @@ async fn a_code_from_before_now_is_not_waited_for() {
 #[tokio::test]
 async fn a_wait_asks_one_thing_a_second() {
     let (server, _, mut agent) = fixture(Vec::new()).await;
-    let started = now();
-    agent.ask("wait_for_code", json!({ "since": at(0), "timeout_seconds": 4 })).await;
+    agent.place().await;
+    assert_eq!(server.requests.lock().len(), 2);
+    server.requests.lock().clear();
+    agent.ask("wait_for_code", after("c7.0", 4)).await;
     let requests = server.requests.lock();
     assert!((3..=4).contains(&requests.len()), "{}", requests.len());
-    for (look, request) in requests.iter().enumerate() {
+    for request in requests.iter() {
         assert_eq!(request.path(), "/api/v1/message/query");
-        let minutes = (started - request.json()["after"].as_i64().unwrap()) as f64 / 60_000.0;
-        assert!((minutes - if look == 0 { 10.5 } else { 0.5 }).abs() < 0.1, "{minutes}");
+        assert_eq!(request.json()["where"], json!([{ "statement": "message.ROWID > :row", "args": { "row": 7 } }]));
     }
 }
 
 #[tokio::test]
 async fn a_code_that_arrives_during_the_call_ends_it() {
     let (_server, table, mut agent) = fixture(vec![message("1", APPLE, "Apple", &code("111111"), 1500)]).await;
+    let cursor = agent.place().await;
     let started = Instant::now();
-    let id = agent.send("tools/call", json!({ "name": "wait_for_code", "arguments": { "since": at(0), "timeout_seconds": 20 } })).await;
+    let id = agent.send("tools/call", json!({ "name": "wait_for_code", "arguments": after(cursor, 20) })).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     table.lock().push(message("2", APPLE, "Apple", &code("222222"), 0));
     let answer = agent.read().await;
@@ -342,11 +349,11 @@ async fn a_code_that_arrives_during_the_call_ends_it() {
 async fn a_slow_server_does_not_stretch_the_wait() {
     let (_server, _, mut agent) = fixture_with(Vec::new(), slow("/api/v1/message/query", Duration::from_millis(1600))).await;
     let started = Instant::now();
-    assert!(codes(&agent.ask("wait_for_code", json!({ "since": at(0), "timeout_seconds": 3 })).await).is_empty());
+    assert!(codes(&agent.ask("wait_for_code", after(START, 3)).await).is_empty());
     assert!((Duration::from_secs(3)..Duration::from_millis(3500)).contains(&started.elapsed()), "{:?}", started.elapsed());
 
     let started = Instant::now();
-    assert!(agent.refused("wait_for_code", json!({ "since": at(0), "timeout_seconds": 1 })).await.contains("did not answer"));
+    assert!(agent.refused("wait_for_code", after(START, 1)).await.contains("did not answer"));
     assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
 }
 
@@ -355,7 +362,7 @@ async fn a_slow_address_book_does_not_hold_up_the_code_past_the_timeout() {
     let rows = vec![message("1", ANA, "+34600000001", &code("111111"), 1000)];
     let (_server, _, mut agent) = fixture_with(rows, slow("/api/v1/contact", Duration::from_secs(3))).await;
     let started = Instant::now();
-    let found = agent.ask("wait_for_code", json!({ "since": at(5000), "timeout_seconds": 1 })).await;
+    let found = agent.ask("wait_for_code", after(START, 1)).await;
     assert_eq!(codes(&found), ["111111"]);
     assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
 }
@@ -368,7 +375,7 @@ async fn a_slow_start_counts_towards_the_timeout() {
     std::fs::create_dir_all(&config).unwrap();
     assert!(std::process::Command::new("mkfifo").arg(config.join("config.json")).status().unwrap().success());
     let started = Instant::now();
-    agent.refused("wait_for_code", json!({ "since": at(0), "timeout_seconds": 1 })).await;
+    agent.refused("wait_for_code", after(START, 1)).await;
     assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
 }
 
@@ -379,94 +386,92 @@ async fn reading_many_messages_ends_at_the_timeout() {
     let rows = (0..3000).map(|n| message(&format!("{n}"), GROUP, "+34600000002", &text, 100)).collect();
     let (_server, _, mut agent) = fixture(rows).await;
     let started = Instant::now();
-    agent.call("wait_for_code", json!({ "since": at(5000), "timeout_seconds": 4 })).await;
+    agent.call("wait_for_code", after(START, 4)).await;
     assert!(started.elapsed() < Duration::from_millis(4600), "{:?}", started.elapsed());
 }
 
 #[tokio::test]
-async fn since_covers_the_time_between_the_request_and_the_call() {
-    let (_server, _, mut agent) = fixture(vec![message("1", APPLE, "Apple", &code("111111"), 9000), message("2", APPLE, "Apple", &code("222222"), 2000)]).await;
+async fn a_code_between_now_and_the_call_is_returned_at_once() {
+    let (_server, table, mut agent) = fixture(vec![message("1", APPLE, "Apple", &code("111111"), 9000)]).await;
+    let cursor = agent.place().await;
+    table.lock().push(message("2", APPLE, "Apple", &code("222222"), 0));
     let started = Instant::now();
-    let found = agent.ask("wait_for_code", json!({ "since": at(5000), "timeout_seconds": 20 })).await;
+    let found = agent.ask("wait_for_code", after(cursor, 20)).await;
     assert_eq!(codes(&found), ["222222"]);
     assert!(started.elapsed() < Duration::from_secs(2));
-    assert!(agent.refused("wait_for_code", json!({ "since": at(-20 * 60_000) })).await.contains("future"));
-    assert!(agent.refused("wait_for_code", json!({ "since": "yesterday" })).await.contains("since"));
-    assert!(agent.refused("wait_for_code", json!({ "since": at(0), "timeout_seconds": 301 })).await.contains("300"));
+    assert!(agent.refused("wait_for_code", after("yesterday", 5)).await.contains("cursor"));
+    assert!(agent.refused("wait_for_code", after(START, 301)).await.contains("300"));
     let without = agent.request("tools/call", json!({ "name": "wait_for_code", "arguments": { "timeout_seconds": 1 } })).await;
-    assert!(without.to_string().contains("missing field `since`"), "{without}");
+    assert!(without.to_string().contains("missing field `cursor`"), "{without}");
 }
 
-/// A Mac whose clock is `skew` off, with SMS that it marks with when it got them.
-/// They are dated by that clock too, or by a network whose clock is right.
-async fn new_by_the_clock_of_the_mac(skew: i64, dated_by_mac: bool) {
-    let row = |guid: &str, digits: &str, ago: i64| {
-        let mut row = delivered(message(guid, APPLE, "Apple", &code(digits), ago - skew));
-        if !dated_by_mac {
-            row["dateCreated"] = json!(now() - ago);
-        }
+/// Whatever the times on a message say, it is returned once: by the wait it came in after, and
+/// by no other.
+#[tokio::test]
+async fn no_time_on_a_message_keeps_it_out_or_brings_it_back() {
+    let minutes = |minutes: i64| json!(now() + minutes * 60_000);
+    let odd = [
+        ("a fast sender", minutes(20), Value::Null),
+        ("a slow sender", minutes(-20), Value::Null),
+        ("a slow network", minutes(-20), minutes(0)),
+        ("no delivery", minutes(0), json!(0)),
+        ("a delivery to come", minutes(0), minutes(20)),
+        ("a delivery long ago", minutes(0), minutes(-20)),
+        ("no date", json!(0), Value::Null),
+        ("synced late", minutes(-24 * 60), minutes(-24 * 60)),
+    ];
+    let dated = |guid: &str, digits: &str, date: &Value, delivery: &Value| {
+        let mut row = message(guid, APPLE, "Apple", &code(digits), 0);
+        row["dateCreated"] = date.clone();
+        row["dateDelivered"] = delivery.clone();
         row
     };
-    let (_server, table, mut agent) = fixture_with(vec![row("old", "111111", 5000)], clock(skew)).await;
-    let since = agent.moment().await;
-    let found = agent.ask("wait_for_code", json!({ "since": since, "timeout_seconds": 2 })).await;
-    assert!(codes(&found).is_empty(), "{skew}: from before `now`: {found}");
-
-    table.lock().push(row("new", "222222", 0));
-    let found = agent.ask("wait_for_code", json!({ "since": since, "timeout_seconds": 2 })).await;
-    assert_eq!(codes(&found), ["222222"], "{skew}: between `now` and the call");
-
-    let id = agent.send("tools/call", json!({ "name": "wait_for_code", "arguments": { "since": found["since"], "timeout_seconds": 5 } })).await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    table.lock().push(row("newer", "333333", 0));
-    let answer = agent.read().await;
-    assert_eq!(answer["id"], id);
-    assert_eq!(codes(&answer["result"]["structuredContent"]), ["333333"], "{skew}: during the call");
-}
-
-#[tokio::test]
-async fn a_mac_three_minutes_ahead_or_behind_gives_the_same_codes() {
-    tokio::join!(
-        new_by_the_clock_of_the_mac(180_000, false),
-        new_by_the_clock_of_the_mac(180_000, true),
-        new_by_the_clock_of_the_mac(-180_000, false),
-        new_by_the_clock_of_the_mac(-180_000, true),
-    );
-}
-
-/// iCloud brings the Mac a message it did not have, with the times of when it was sent.
-#[tokio::test]
-async fn an_old_message_that_turns_up_during_the_wait_is_not_new() {
-    let (_server, table, mut agent) = fixture(Vec::new()).await;
-    let since = agent.moment().await;
-    agent.send("tools/call", json!({ "name": "wait_for_code", "arguments": { "since": since, "timeout_seconds": 4 } })).await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    table.lock().extend([delivered(message("sms", APPLE, "Apple", &code("111111"), 15_000)), message("imessage", APPLE, "Apple", &code("222222"), 10_000)]);
-    let found = agent.read().await["result"]["structuredContent"].take();
-    assert!(codes(&found).is_empty(), "{found}");
-    assert_eq!(found["skipped"], 0);
-}
-
-/// Dated by a sender whose clock is right, on a Mac whose clock is not, and not marked with
-/// when it got there. By the one clock it is from before `now` and by the other from after.
-#[tokio::test]
-async fn a_message_that_can_be_old_or_new_is_only_counted() {
-    for (skew, ago) in [(180_000, 0), (-180_000, 60_000)] {
-        let (_server, table, mut agent) = fixture_with(Vec::new(), clock(skew)).await;
-        let since = agent.moment().await;
-        table.lock().push(message("1", APPLE, "Apple", &code("111111"), ago));
-        let found = agent.ask("wait_for_code", json!({ "since": since, "timeout_seconds": 1 })).await;
-        assert!(codes(&found).is_empty(), "{skew}: {found}");
-        assert_eq!(found["skipped"], 1, "{skew}");
-        assert!(found["note"].as_str().unwrap().contains("skipped"));
+    for (what, date, delivery) in &odd {
+        let (_server, table, mut agent) = fixture(vec![dated("old", "111111", date, delivery)]).await;
+        let cursor = agent.place().await;
+        table.lock().push(dated("new", "222222", date, delivery));
+        let found = agent.ask("wait_for_code", after(cursor, 2)).await;
+        assert_eq!(codes(&found), ["222222"], "{what}");
+        table.lock().push(dated("newer", "333333", date, delivery));
+        let found = agent.ask("wait_for_code", after(found["cursor"].clone(), 2)).await;
+        assert_eq!(codes(&found), ["333333"], "{what}: the one after");
     }
 }
 
 #[tokio::test]
-async fn a_clock_that_is_hours_off_is_an_error() {
-    let (_server, _, mut agent) = fixture_with(Vec::new(), clock(-3 * 60 * 60_000)).await;
-    assert!(agent.refused("now", json!({})).await.contains("minutes behind"));
-    assert!(agent.refused("wait_for_code", json!({ "since": at(0), "timeout_seconds": 5 })).await.contains("minutes behind"));
+async fn two_messages_with_one_time_are_each_returned_once() {
+    let (_server, table, mut agent) = fixture(Vec::new()).await;
+    let cursor = agent.place().await;
+    let (first, mut second) = (delivered(message("1", APPLE, "Apple", &code("111111"), 0)), message("2", APPLE, "Apple", &code("222222"), 0));
+    second["dateCreated"] = first["dateCreated"].clone();
+    second["dateDelivered"] = first["dateDelivered"].clone();
+    table.lock().push(first);
+    let found = agent.ask("wait_for_code", after(cursor, 5)).await;
+    assert_eq!(codes(&found), ["111111"]);
+    table.lock().push(second);
+    let found = agent.ask("wait_for_code", after(found["cursor"].clone(), 5)).await;
+    assert_eq!(codes(&found), ["222222"]);
+}
+
+/// chat.db has the message before it has the chat it is in.
+#[tokio::test]
+async fn a_message_that_is_in_no_chat_yet_is_seen() {
+    let (_server, table, mut agent) = fixture(Vec::new()).await;
+    let cursor = agent.place().await;
+    let mut row = message("1", APPLE, "Apple", &code("111111"), 0);
+    row["chats"] = json!([]);
+    table.lock().push(row);
+    assert_eq!(codes(&agent.ask("wait_for_code", after(cursor, 2)).await), ["111111"]);
+}
+
+/// Older than a page of others by its date, and the last to come in.
+#[tokio::test]
+async fn now_is_after_a_message_that_was_synced_late() {
+    let mut rows: Vec<Value> = (0..150).map(|n| message(&format!("talk{n}"), GROUP, "+34600000002", "hello", 1000)).collect();
+    rows.push(message("late", APPLE, "Apple", &code("111111"), 60 * 60_000));
+    let (_server, _, mut agent) = fixture(rows).await;
+    let cursor = agent.place().await;
+    assert!(codes(&agent.ask("wait_for_code", after(cursor, 1)).await).is_empty());
 }
 
 #[tokio::test]
@@ -475,31 +480,21 @@ async fn a_code_under_a_full_page_is_found() {
         let mut rows: Vec<Value> = (0..newer).map(|n| message(&format!("talk{n}"), GROUP, "+34600000002", "hello", 1000)).collect();
         rows.push(message("code", APPLE, "Apple", &code("111111"), 3000));
         let (_server, _, mut agent) = fixture(rows).await;
-        let found = agent.ask("wait_for_code", json!({ "since": at(8000), "timeout_seconds": 3 })).await;
+        let found = agent.ask("wait_for_code", after(START, 3)).await;
         assert_eq!(codes(&found), ["111111"], "under {newer}");
         assert_eq!(codes(&agent.ask("latest_codes", json!({})).await), ["111111"], "under {newer}");
     }
 }
 
 #[tokio::test]
-async fn of_several_codes_the_newest_is_first_and_none_comes_twice() {
+async fn of_several_codes_the_last_to_arrive_is_first_and_none_comes_twice() {
     let (_server, table, mut agent) = fixture(Vec::new()).await;
-    let since = agent.moment().await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    table.lock().extend([message("1", APPLE, "Apple", &code("111111"), 300), message("2", APPLE, "Apple", &code("222222"), 100)]);
-    let found = agent.ask("wait_for_code", json!({ "since": since, "timeout_seconds": 5 })).await;
+    let cursor = agent.place().await;
+    table.lock().extend([message("1", APPLE, "Apple", &code("111111"), 100), message("2", APPLE, "Apple", &code("222222"), 300)]);
+    let found = agent.ask("wait_for_code", after(cursor, 5)).await;
     assert_eq!(codes(&found), ["222222", "111111"]);
-    assert_eq!(found["more"], 1);
-    assert!(found["note"].as_str().unwrap().contains("newest"));
-
-    let next = agent.ask("wait_for_code", json!({ "since": found["since"], "timeout_seconds": 1 })).await;
+    let next = agent.ask("wait_for_code", after(found["cursor"].clone(), 1)).await;
     assert!(codes(&next).is_empty(), "{next}");
-    assert_eq!(next["since"], found["since"]);
-    table.lock().push(message("3", APPLE, "Apple", &code("333333"), 0));
-    let next = agent.ask("wait_for_code", json!({ "since": next["since"], "timeout_seconds": 5 })).await;
-    assert_eq!(codes(&next), ["333333"]);
-    assert_eq!(next["more"], 0);
-    assert!(next.get("note").is_none());
 }
 
 /// Each is a row with the text of a message and a date of its own, and none is a new message.
@@ -523,9 +518,8 @@ async fn only_a_message_as_it_was_sent_has_a_code() {
         row("other event", json!({ "itemType": 9 })),
     ];
     let (_server, table, mut agent) = fixture(rows).await;
-    let since = at(5000);
     assert!(codes(&agent.ask("latest_codes", json!({})).await).is_empty());
-    assert!(codes(&agent.ask("wait_for_code", json!({ "since": since, "timeout_seconds": 1 })).await).is_empty());
+    assert!(codes(&agent.ask("wait_for_code", after(START, 1)).await).is_empty());
     table.lock().push(row("sent", json!({ "associatedMessageGuid": null, "itemType": 0 })));
     assert_eq!(codes(&agent.ask("latest_codes", json!({})).await), ["111111"]);
 }
@@ -537,8 +531,7 @@ async fn a_code_of_another_service_is_passed_over() {
         message("2", ANA, "+34600000001", "Your Uber code is 2222", 1000),
     ])
     .await;
-    let since = at(5000);
-    let from = |sender: &str| json!({ "sender": sender, "since": since, "timeout_seconds": 1 });
+    let from = |sender: &str| json!({ "sender": sender, "cursor": START, "timeout_seconds": 1 });
     assert_eq!(codes(&agent.ask("wait_for_code", from("apple")).await), ["111111"]);
     assert_eq!(codes(&agent.ask("wait_for_code", from("ana ruiz")).await), ["2222"]);
     assert!(codes(&agent.ask("wait_for_code", from("google")).await).is_empty());
@@ -548,7 +541,7 @@ async fn a_code_of_another_service_is_passed_over() {
 async fn a_cancelled_wait_stops_asking_the_server() {
     let (server, _, mut agent) = fixture(Vec::new()).await;
     let asked = || server.requests.lock().len();
-    let id = agent.send("tools/call", json!({ "name": "wait_for_code", "arguments": { "since": at(0), "timeout_seconds": 60 } })).await;
+    let id = agent.send("tools/call", json!({ "name": "wait_for_code", "arguments": after(START, 60) })).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert!(asked() >= 2, "it was polling");
     agent.write(json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": id } })).await;
@@ -564,7 +557,7 @@ async fn a_cancelled_wait_stops_asking_the_server() {
 #[tokio::test]
 async fn the_server_ends_with_its_client() {
     let (_server, _, mut agent) = fixture(Vec::new()).await;
-    agent.send("tools/call", json!({ "name": "wait_for_code", "arguments": { "since": at(0), "timeout_seconds": 60 } })).await;
+    agent.send("tools/call", json!({ "name": "wait_for_code", "arguments": after(START, 60) })).await;
     drop(agent.input.take());
     tokio::time::timeout(Duration::from_secs(10), agent.child.wait()).await.expect("it exits").unwrap();
 }
@@ -661,7 +654,7 @@ async fn what_others_wrote_is_only_under_untrusted() {
     .await;
     for (tool, arguments) in [
         ("latest_codes", json!({})),
-        ("wait_for_code", json!({ "since": at(5000), "timeout_seconds": 1 })),
+        ("wait_for_code", after(START, 1)),
         ("recent_messages", json!({})),
         ("search_messages", json!({ "query": PLANTED })),
         ("list_chats", json!({})),
@@ -682,7 +675,7 @@ async fn a_failure_is_told_without_the_password() {
     let mut agent = Agent::start(&server.url).await;
     assert!(agent.refused("list_chats", json!({})).await.contains("refused the password"));
     let mut agent = Agent::start("http://127.0.0.1:1").await;
-    for (tool, arguments) in [("list_chats", json!({})), ("wait_for_code", json!({ "since": at(0), "timeout_seconds": 30 }))] {
+    for (tool, arguments) in [("list_chats", json!({})), ("wait_for_code", after(START, 30))] {
         let error = agent.refused(tool, arguments).await;
         assert!(error.contains("cannot be reached") && !error.contains(PASSWORD), "{error}");
     }
@@ -693,14 +686,13 @@ async fn a_failure_is_told_without_the_password() {
 async fn no_failure_shows_the_address_of_a_request() {
     let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     type Way = (&'static str, fn(&Request) -> Response);
-    let ways: [Way; 7] = [
+    let ways: [Way; 6] = [
         ("refused", |_| Response::json(401, json!({ "status": 401 }))),
         ("broken", |request| Response::json(500, json!({ "error": request.target }))),
         ("redirect", |request| Response::redirect(302, &format!("http://127.0.0.1:1{}", request.target))),
         ("hangs up", |_| Response::lost()),
         ("cut short", |_| Response::json(200, json!({ "data": [] })).cut_short()),
         ("not json", |request| Response::bytes(200, request.target.as_bytes())),
-        ("no clock", |_| Response::json(200, json!({ "data": [] }))),
     ];
     let mut urls = vec![("unreachable", format!("http://{nobody}"), None), ("unknown host", "http://nowhere.invalid".to_owned(), None)];
     for (way, answer) in ways {
@@ -710,7 +702,7 @@ async fn no_failure_shows_the_address_of_a_request() {
     for (way, url, _server) in &urls {
         let mut agent = Agent::start(url).await;
         let mut said = String::new();
-        for (tool, arguments) in [("now", json!({})), ("wait_for_code", json!({ "since": at(0), "timeout_seconds": 2 }))] {
+        for (tool, arguments) in [("now", json!({})), ("wait_for_code", after(START, 2))] {
             let result = agent.call(tool, arguments).await;
             assert_eq!(result["isError"], true, "{way}: {result}");
             said += &result.to_string();

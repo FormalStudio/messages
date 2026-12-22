@@ -72,47 +72,39 @@ struct Book {
     next_read: Option<Instant>,
 }
 
-/// How far apart the two clocks may be. More than this is a clock to set right.
-pub const MAX_SKEW: Millis = 10 * 60_000;
-
-/// The date on an answer is in whole seconds, and the server renews it about once a second.
-pub const SKEW_PRECISION: Millis = 2000;
-
-/// The clock of the server, from the date on an answer.
-#[derive(Clone, Copy)]
-struct Clock {
-    /// How far it is ahead of this one.
-    skew: Millis,
-    /// What it said when the answer came.
-    now: Millis,
+/// A place in the order in which the Mac got its messages, and what time the Mac had there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cursor {
+    /// chat.db numbers its rows as they come in, and uses no number twice.
+    pub row: i64,
+    /// Says nothing about which messages are new. None when the server gave no date.
+    pub time: Option<Millis>,
 }
 
-impl Clock {
-    /// What is new cannot be told without a clock, or when the two are far apart.
-    fn sound(clock: Option<Self>) -> Result<Self, String> {
-        let clock = clock.ok_or("The Messages server does not tell what time it has.")?;
-        if clock.skew.abs() > MAX_SKEW {
-            let side = if clock.skew > 0 { "ahead of" } else { "behind" };
-            return Err(format!("The clock of the Mac is {} minutes {side} the one here, so what is new cannot be told. Set the wrong one right.", clock.skew.abs() / 60_000));
-        }
-        Ok(clock)
+impl std::fmt::Display for Cursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "c{}.{}", self.row, self.time.unwrap_or(0))
     }
 }
 
-/// What the server had, and how far its clock was ahead of this one.
-pub struct Look {
+impl std::str::FromStr for Cursor {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let parts = text.trim().strip_prefix('c').and_then(|rest| rest.split_once('.'));
+        let number = |part: &str| part.parse::<i64>().ok().filter(|number| *number >= 0);
+        parts
+            .and_then(|(row, time)| Some(Cursor { row: number(row)?, time: Some(number(time)?).filter(|time| *time > 0) }))
+            .ok_or_else(|| "`cursor` has to be one that `now` or wait_for_code gave.".into())
+    }
+}
+
+/// What the Mac got after a cursor.
+pub struct Arrived {
+    /// The messages as they were first sent, the last to arrive first.
     pub messages: Vec<Message>,
-    pub skew: Millis,
-}
-
-/// The least difference that explains `date`, the server's clock at some moment between `sent`
-/// and `received`.
-fn skew(date: Millis, sent: Millis, received: Millis) -> Millis {
-    0.max(date - received).min(date + SKEW_PRECISION - sent)
-}
-
-fn now() -> Millis {
-    chrono::Utc::now().timestamp_millis()
+    /// The last row there was, whatever it was.
+    pub end: Cursor,
 }
 
 pub struct Reader {
@@ -181,7 +173,8 @@ impl Reader {
         self.ask_at(route, filters).await.map(|(data, _)| data)
     }
 
-    async fn ask_at<T: DeserializeOwned>(&self, route: Route, filters: Option<Value>) -> Result<(T, Option<Clock>), String> {
+    /// The answer, and what time the server had.
+    async fn ask_at<T: DeserializeOwned>(&self, route: Route, filters: Option<Value>) -> Result<(T, Option<Millis>), String> {
         // reqwest puts the URL, and so the password, in its errors.
         let plain = |error: reqwest::Error| {
             let error = error.without_url();
@@ -195,11 +188,8 @@ impl Reader {
         if let Some(filters) = filters {
             request = request.json(&filters);
         }
-        let sent = now();
         let response = request.send().await.map_err(plain)?;
         let date = response.headers().get(reqwest::header::DATE).and_then(|date| chrono::DateTime::parse_from_rfc2822(date.to_str().ok()?).ok());
-        let received = now();
-        let clock = date.map(|date| skew(date.timestamp_millis(), sent, received)).map(|skew| Clock { skew, now: received + skew });
         let status = response.status();
         let body = response.bytes().await.map_err(plain)?;
         if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -212,7 +202,7 @@ impl Reader {
         if envelope.encrypted == Some(true) {
             return Err("Turn off \"Encrypt communications\" in the BlueBubbles server settings.".into());
         }
-        envelope.data.map(|data| (data, clock)).ok_or_else(|| "The Messages server sent no data.".into())
+        envelope.data.map(|data| (data, date.map(|date| date.timestamp_millis()))).ok_or_else(|| "The Messages server sent no data.".into())
     }
 
     /// The address book, or what is left of the last one when the server does not give it.
@@ -245,52 +235,73 @@ impl Reader {
         Ok(Chats { all, grouping, names: index })
     }
 
-    /// Newest first, one request.
-    async fn page(&self, text: Option<&str>, filters: &SearchFilters, limit: u32, offset: u32) -> Result<(Vec<RawMessage>, Option<Clock>), String> {
-        let mut clauses: Vec<Value> =
-            build_search_where(filters).into_iter().map(|clause| json!({ "statement": clause.statement, "args": clause.args.unwrap_or_else(|| json!({})) })).collect();
-        if let Some(text) = text {
-            clauses.push(json!({ "statement": "message.text LIKE :text COLLATE NOCASE", "args": { "text": format!("%{text}%") } }));
-        }
-        let mut body = json!({ "with": ["chats", "attachments"], "sort": "DESC", "limit": limit, "offset": offset });
-        if !clauses.is_empty() {
-            body["where"] = Value::Array(clauses);
-        }
-        if let Some(after) = filters.after {
-            body["after"] = json!(after);
-        }
-        self.ask_at(Route::Messages, Some(body)).await
+    /// One request, by date with the newest first, and what time the server had.
+    async fn page(&self, mut filters: Value, limit: u32, offset: usize) -> Result<(Vec<RawMessage>, Option<Millis>), String> {
+        filters["sort"] = json!("DESC");
+        filters["limit"] = json!(limit);
+        filters["offset"] = json!(offset);
+        self.ask_at(Route::Messages, Some(filters)).await
     }
 
-    /// Every message as it was first sent, dated from `after` on by the server's clock, newest first.
-    pub async fn since(&self, after: Millis) -> Result<Look, String> {
-        let filters = SearchFilters { after: Some(after), ..SearchFilters::default() };
-        let (mut rows, clock) = self.page(None, &filters, MESSAGE_LIMIT, 0).await?;
-        let Clock { skew, .. } = Clock::sound(clock)?;
+    /// Every row that `filters` lets through, and what time the server had at the start.
+    async fn all(&self, filters: Value) -> Result<(Vec<RawMessage>, Option<Millis>), String> {
+        let (mut rows, time) = self.page(filters.clone(), MESSAGE_LIMIT, 0).await?;
         let mut last = rows.len();
         while last == MESSAGE_LIMIT as usize {
-            let (page, _) = self.page(None, &filters, MESSAGE_LIMIT, rows.len() as u32).await?;
+            let (page, _) = self.page(filters.clone(), MESSAGE_LIMIT, rows.len()).await?;
             last = page.len();
             rows.extend(page);
         }
         // One that arrives between two pages moves the rest down, so the next page repeats a row.
         let mut seen = HashSet::new();
-        rows.retain(|row| seen.insert(row.guid.clone()) && original(row));
-        Ok(Look { messages: rows.iter().map(plain).collect(), skew })
+        rows.retain(|row| seen.insert(row.guid.clone()));
+        Ok((rows, time))
     }
 
-    /// What time the server has, from the smallest thing that can be asked.
-    pub async fn time(&self) -> Result<Millis, String> {
-        let (_, clock) = self.page(None, &SearchFilters::default(), 1, 0).await?;
-        Clock::sound(clock).map(|clock| clock.now)
+    /// Every message as it was first sent, dated from `after` on, newest first.
+    pub async fn since(&self, after: Millis) -> Result<Vec<Message>, String> {
+        let (rows, _) = self.all(json!({ "after": after })).await?;
+        Ok(rows.iter().filter(|row| original(row)).map(plain).collect())
+    }
+
+    /// What the Mac got after `row`. Asks for no chats: a row that is not in one yet would be
+    /// left out, and turn up later before a cursor that is already past it.
+    pub async fn beyond(&self, row: i64) -> Result<Arrived, String> {
+        let (mut rows, time) = self.all(json!({ "where": [{ "statement": "message.ROWID > :row", "args": { "row": row } }] })).await?;
+        rows.sort_by_key(|row| std::cmp::Reverse(row.original_rowid));
+        let last = rows.first().map_or(row, |last| last.original_rowid.max(row));
+        Ok(Arrived { messages: rows.iter().filter(|row| original(row)).map(plain).collect(), end: Cursor { row: last, time } })
+    }
+
+    /// The last row there is. The server cannot be asked for it, so this takes the last of the
+    /// newest messages by date, and then whatever came in after that one with an older date.
+    pub async fn head(&self) -> Result<Cursor, String> {
+        let (rows, time) = self.page(json!({}), PAGE, 0).await?;
+        let mut row = rows.iter().map(|row| row.original_rowid).max().unwrap_or(0);
+        loop {
+            let end = self.beyond(row).await?.end.row;
+            if end == row {
+                return Ok(Cursor { row, time });
+            }
+            row = end;
+        }
     }
 
     /// The newest `limit` messages that say something: a tapback is a row of its own on the server.
     pub async fn messages(&self, text: Option<&str>, chats: Option<Vec<String>>, limit: usize) -> Result<Vec<Message>, String> {
-        let filters = SearchFilters { chat_guids: chats, ..SearchFilters::default() };
+        let chosen = SearchFilters { chat_guids: chats, ..SearchFilters::default() };
+        let mut clauses: Vec<Value> =
+            build_search_where(&chosen).into_iter().map(|clause| json!({ "statement": clause.statement, "args": clause.args.unwrap_or_else(|| json!({})) })).collect();
+        if let Some(text) = text {
+            clauses.push(json!({ "statement": "message.text LIKE :text COLLATE NOCASE", "args": { "text": format!("%{text}%") } }));
+        }
+        let mut filters = json!({ "with": ["chats", "attachments"] });
+        if !clauses.is_empty() {
+            filters["where"] = Value::Array(clauses);
+        }
         let mut found = Vec::new();
         for page in 0..PAGES {
-            let (rows, _) = self.page(text, &filters, PAGE, page * PAGE).await?;
+            let (rows, _) = self.page(filters.clone(), PAGE, (page * PAGE) as usize).await?;
             let last = rows.len() < PAGE as usize;
             // `%` and `_` in the text are wildcards to the server.
             let said = |message: &Message| text.is_none_or(|text| message.text.to_lowercase().contains(&text.to_lowercase()));
@@ -314,13 +325,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clocks_differ_only_by_what_a_date_cannot_explain() {
-        // Right, with the date rounded down and renewed late.
-        assert_eq!(skew(100_000, 100_900, 100_950), 0);
-        assert_eq!(skew(100_000, 101_900, 101_950), 0);
-        // Right, and slow to answer.
-        assert_eq!(skew(103_000, 100_000, 105_000), 0);
-        assert_eq!(skew(280_000, 100_000, 100_100), 179_900);
-        assert_eq!(skew(100_000, 280_000, 280_100), -178_000);
+    fn a_cursor_reads_back() {
+        for cursor in [Cursor { row: 48213, time: Some(1_790_000_000_000) }, Cursor { row: 0, time: None }] {
+            assert_eq!(cursor.to_string().parse(), Ok(cursor));
+        }
+        for text in ["", "c", "c1", "1.2", "c-1.2", "c1.-2", "c1.2.3", "2026-09-21T14:13:10Z", "1790000000"] {
+            assert!(text.parse::<Cursor>().unwrap_err().contains("cursor"), "{text}");
+        }
     }
 }
