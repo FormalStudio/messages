@@ -26,6 +26,9 @@ fn summary(message: &Message) -> String {
         }
         return if !message.text.is_empty() { message.text.clone() } else { format!("Sent {}", first.name) };
     }
+    if message.attachment_pending {
+        return "Sent an attachment".to_owned();
+    }
     message.text.clone()
 }
 
@@ -43,7 +46,7 @@ pub fn notification_body(chat: &Chat, message: &Message, target: Option<&Message
                 if !trimmed.is_empty() {
                     let clipped: String = trimmed.chars().take(80).collect();
                     format!("\u{201C}{clipped}\u{201D}")
-                } else if !target.attachments.is_empty() {
+                } else if target.attachment_pending || !target.attachments.is_empty() {
                     "an attachment".to_owned()
                 } else {
                     "a message".to_owned()
@@ -121,5 +124,18 @@ mod tests {
         let mut m = message("oops");
         m.date_retracted = Some(1);
         assert_eq!(notification_body(&chat(false), &m, None), Some("Unsent a message".to_owned()));
+    }
+
+    #[test]
+    fn an_attachment_still_on_its_way_is_named() {
+        let pending = Message { attachment_pending: true, ..message("") };
+        assert_eq!(notification_body(&chat(false), &pending, None).as_deref(), Some("Sent an attachment"));
+        let body = notification_body(&chat(true), &pending, None).unwrap();
+        assert!(body.ends_with(": Sent an attachment"), "{body}");
+        let reaction = Message {
+            reaction: Some(Reaction { target_guid: "m1".to_owned(), kind: TapbackKind::Love, emoji: None, removed: false }),
+            ..message("")
+        };
+        assert!(notification_body(&chat(false), &reaction, Some(&pending)).unwrap().ends_with("to an attachment"));
     }
 }
