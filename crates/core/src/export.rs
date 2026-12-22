@@ -24,6 +24,9 @@ fn group_event_text(event: &GroupEvent) -> String {
 }
 
 fn attachments_text(message: &Message) -> String {
+    if message.attachment_pending {
+        return "[Attachment]".to_owned();
+    }
     message.attachments.iter().filter(|item| !item.hidden).map(|item| format!("[{}]", item.name)).collect::<Vec<_>>().join(" ")
 }
 
@@ -221,6 +224,13 @@ mod tests {
         }];
         let markdown = format_conversation_markdown(&chat(false, None), &[alex()], &[Arc::new(m)]);
         assert!(markdown.contains("**Alex Rivera** 09:15  [IMG_1.jpg]"));
+    }
+
+    #[test]
+    fn names_an_attachment_still_on_its_way() {
+        let pending = Message { attachment_pending: true, ..message("") };
+        let markdown = format_conversation_markdown(&chat(false, None), &[alex()], &[Arc::new(pending)]);
+        assert!(markdown.contains("**Alex Rivera** 09:15  [Attachment]"));
     }
 
     #[test]
