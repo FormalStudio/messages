@@ -823,6 +823,13 @@ impl<'a> PageRequest<'a> {
         Self { store, chat_guid, tells: paging.tells }
     }
 
+    /// Before the page is asked for once more: the next one has what the stream told by now.
+    fn renew(&mut self) {
+        if let Some(paging) = self.store.inner.private.lock().paging.get(self.chat_guid) {
+            self.tells = paging.tells;
+        }
+    }
+
     /// Puts a page asked for at `epoch` in its thread, whose rows and reach
     /// `settle` then brings in line, and with it what the sweep held back for it.
     /// All under one lock: the sweep finds the thread either before the page or after it.
@@ -1485,16 +1492,22 @@ impl MessagesStore {
 
     /// An answer that was asked for. A stream has told of the features by itself, maybe after this was read.
     fn read_server(&self, info: ServerInfo) {
-        let told = self.inner.state.read().server.as_ref().and_then(|known| known.features.clone()).filter(|_| self.inner.transport.table().is_none());
-        self.know_server(ServerInfo { features: told.or(info.features), ..info });
+        let streams = self.inner.transport.table().is_none();
+        self.learn_server(|known| {
+            let told = known.and_then(|known| known.features.clone()).filter(|_| streams);
+            Some(ServerInfo { features: told.or(info.features), ..info })
+        });
     }
 
-    fn know_server(&self, info: ServerInfo) {
-        // What is written while the server names none was written for the last one it named.
-        if let Some(account) = info.account() {
-            self.inner.private.lock().account = Some(account.clone());
-        }
+    /// `merge` gets what is known by now and says what is known from here on, under one lock: an answer
+    /// and an event that come at once both count.
+    fn learn_server(&self, merge: impl FnOnce(Option<&ServerInfo>) -> Option<ServerInfo>) {
         self.inner.update(|state, events| {
+            let Some(info) = merge(state.server.as_ref()) else { return };
+            // What is written while the server names none was written for the last one it named.
+            if let Some(account) = info.account() {
+                self.inner.private.lock().account = Some(account.clone());
+            }
             if state.server.as_ref() == Some(&info) {
                 return;
             }
@@ -1735,12 +1748,9 @@ impl MessagesStore {
                     self.spawn(async move { store.sync_prefs().await });
                 }
             }
-            TransportEvent::Server(info) => self.know_server(info),
+            TransportEvent::Server(info) => self.learn_server(|_| Some(info)),
             TransportEvent::Features(features) => {
-                let known = self.inner.state.read().server.clone();
-                if let Some(info) = known {
-                    self.know_server(ServerInfo { features: Some(features), ..info });
-                }
+                self.learn_server(|known| known.map(|known| ServerInfo { features: Some(features), ..known.clone() }));
             }
             TransportEvent::Contacts(contacts) => self.set_contacts(contacts),
             // iCloud stores messages from years ago on a new Mac, and the server announces them like any other.
@@ -2241,9 +2251,11 @@ impl MessagesStore {
             let state = self.inner.state.read();
             state.messages.get(chat_guid).into_iter().flatten().map(|row| row.guid.clone()).collect()
         };
-        let request = PageRequest::new(self, chat_guid);
+        let mut request = PageRequest::new(self, chat_guid);
         loop {
+            // First, so that a reset after it asks for the page again.
             let epoch = self.inner.private.lock().paging_epoch;
+            request.renew();
             let page = self.inner.transport.load_messages(chat_guid, LoadMessagesOptions { limit: self.page_size(), before: None, offset: 0 }).await?;
             let floor = page.items.first().map(|message| message.date).filter(|_| page.has_more);
             let listed: HashSet<String> = page.items.iter().map(|message| message.guid.clone()).collect();
@@ -8200,7 +8212,11 @@ mod tests {
 
             // A page asked for since has what was told, and what came after that.
             let since = PageRequest::new(&store, "b");
-            drop((pages, older));
+            let [mut again, _] = pages;
+            again.renew();
+            drop(older);
+            assert!(again.commit(0, vec![row("edited", "asked again", 1000)], None, |_| Reach::From(500)));
+            assert_eq!(texts(&store, "b"), ["after too", "asked again"]);
             assert!(since.commit(0, vec![row("edited", "after that", 1000)], None, |_| Reach::From(500)));
             assert_eq!(texts(&store, "b"), ["after too", "after that"]);
         }
@@ -10135,7 +10151,8 @@ mod tests {
         async fn launch(store: &MessagesStore) {
             let from_cache = store.restore().await;
             store.spawn_event_loop();
-            store.know_server(store.transport().server_info().await.unwrap());
+            let info = store.transport().server_info().await.unwrap();
+            store.learn_server(|_| Some(info));
             store.handle(TransportEvent::Connection { status: ConnectionStatus::Online, error: None });
             store.catch_up(from_cache, 0).await;
         }
