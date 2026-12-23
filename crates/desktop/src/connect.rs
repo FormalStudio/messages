@@ -107,7 +107,7 @@ fn server_info(server: &ServerInfo, theme: &Theme) -> AnyElement {
         )
         .when(!private_api, |col| {
             col.child(
-                label("Tapbacks, typing, read receipts, edits and unsend need the Private API on the Mac.")
+                label("Tapbacks, replies, typing, read receipts, edits and unsend need the Private API on the Mac.")
                     .secondary()
                     .wraps(),
             )

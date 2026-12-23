@@ -16,6 +16,7 @@ tracing.workspace = true
 schemars = "1.2.3"
 toml_edit = "0.25"
 base64 = "0.22"
+emojis = "0.9"
 nd = { git = "https://github.com/FormalStudio/NativeDesktop", branch = "main", features = ["settings-ui"] }
 nd-settings = { git = "https://github.com/FormalStudio/NativeDesktop", branch = "main" }
 nd-ipc = { git = "https://github.com/FormalStudio/NativeDesktop", branch = "main" }

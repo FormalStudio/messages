@@ -68,7 +68,7 @@ for core items and `apps/desktop/src/ui/` for UI items at that commit
 - [x] One tapback per person per message; a new one replaces the author's earlier one; removal matches kind and emoji; blank senders are never the same person (store.ts:184-198)
 - [x] Reaction with no sender in a 1:1 chat is attributed to the other participant (store.ts:902-911)
 - [x] My react toggles optimistically (same kind and emoji removes), rolls back with a toast on failure (store.ts:1231-1246)
-- [x] Custom emoji tapbacks are rejected by BlueBubbles with a 400 (bluebubbles/client.ts:398-403)
+- [x] Custom emoji tapbacks are offered only when `server/info` lists API version 2 and the Mac runs macOS 15 or later; a 1.x server refuses them with a 400 (`Capabilities::emoji_reactions`)
 - [x] Edit is optimistic with `dateEdited`, sends `Edited to “<text>”` as backwards-compat text, rolls back on failure (store.ts:1248-1259)
 - [x] Unsend is optimistic with `dateRetracted`, rolls back on failure (store.ts:1261-1271)
 - [x] Notify Anyway sets `notified` optimistically, `POST /message/:guid/notify` (store.ts:1273-1284; bluebubbles/client.ts:480-482)

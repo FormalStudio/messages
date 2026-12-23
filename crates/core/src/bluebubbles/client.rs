@@ -1372,15 +1372,15 @@ impl Transport for BlueBubblesTransport {
     }
 
     async fn react(&self, _: Cleared, chat_guid: &str, message_guid: &str, kind: TapbackKind, options: ReactOptions) -> TransportResult<()> {
-        if kind == TapbackKind::Emoji {
-            // The server's possibleReactions is fixed to the six named tapbacks and their removals.
-            return Err(TransportError::Server { status: 400, message: "BlueBubbles does not support custom emoji tapbacks".into() });
-        }
+        // A v2 server takes any emoji beside the name. A 1.x one checks the name against its fixed
+        // list and refuses this one, which `Capabilities::emoji_reactions` keeps out of the UI.
+        let emoji = options.emoji.filter(|_| kind == TapbackKind::Emoji);
         let reaction = if options.remove { format!("-{}", kind.as_str()) } else { kind.as_str().to_owned() };
         let body = object(vec![
             ("chatGuid", Some(Value::from(chat_guid))),
             ("selectedMessageGuid", Some(Value::from(message_guid))),
             ("reaction", Some(Value::from(reaction))),
+            ("emoji", emoji.map(Value::from)),
             ("partIndex", options.part_index.map(Value::from)),
         ]);
         self.inner.call(reqwest::Method::POST, "/message/react", Body::Json(body)).await

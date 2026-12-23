@@ -1,6 +1,7 @@
 //! Field names serialize in camelCase, matching the format already on disk
 //! from earlier installs (state.json and config.json).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -76,6 +77,36 @@ impl TapbackKind {
             TapbackKind::Emoji => "emoji",
         }
     }
+
+    /// The reaction `emoji` stands for: a named tapback where one has that glyph, so a thumbs up
+    /// picked among all emoji is the same one as in the quick row.
+    pub fn for_emoji(emoji: &str) -> (TapbackKind, Option<String>) {
+        match TapbackKind::NAMED.into_iter().find(|kind| tapback_glyph(*kind, None) == emoji) {
+            Some(kind) => (kind, None),
+            None => (TapbackKind::Emoji, Some(emoji.to_owned())),
+        }
+    }
+}
+
+/// How many reactions the quick row holds.
+const QUICK_REACTIONS: usize = 6;
+
+/// The glyphs of the quick row: the ones used most first, then the named tapbacks in their own
+/// order. `mine` is the reaction already on the message, which always has a place, since
+/// choosing it again is what takes it back. Without `any_emoji` only the named ones can be sent.
+pub fn quick_reactions(counts: &HashMap<String, u32>, any_emoji: bool, mine: Option<&str>) -> Vec<String> {
+    let named: Vec<&str> = TapbackKind::NAMED.into_iter().map(|kind| tapback_glyph(kind, None)).collect();
+    let sendable = |glyph: &str| any_emoji || named.contains(&glyph);
+    let mut others: Vec<&str> = counts.keys().map(String::as_str).filter(|glyph| any_emoji && !named.contains(glyph)).collect();
+    others.sort_unstable();
+    let mut row: Vec<&str> = named.iter().copied().chain(others).collect();
+    row.sort_by_key(|glyph| std::cmp::Reverse(counts.get(*glyph).copied().unwrap_or(0)));
+    row.truncate(QUICK_REACTIONS);
+    if let Some(mine) = mine.filter(|mine| sendable(mine) && !row.contains(mine)) {
+        row.pop();
+        row.push(mine);
+    }
+    row.into_iter().map(str::to_owned).collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -362,6 +393,9 @@ pub struct ServerInfo {
     pub private_api: bool,
     /// The helper bundle is injected into Messages.app and talking to the server.
     pub helper_connected: bool,
+    /// The generations of its API the server speaks. Empty before 2.0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub api_versions: Vec<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icloud_account: Option<String>,
     /// The login of the newest iMessage chat.
@@ -393,6 +427,8 @@ pub struct ServerMarks {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Capabilities {
     pub reactions: bool,
+    /// Any emoji, and not only the six named tapbacks.
+    pub emoji_reactions: bool,
     pub typing: bool,
     pub read_receipts: bool,
     pub edit: bool,
@@ -426,6 +462,8 @@ pub fn capabilities_for(info: Option<&ServerInfo>) -> Capabilities {
     let before_27 = major < 27;
     Capabilities {
         reactions: private_api,
+        // A 1.x server refuses everything but the six names, and IMEmojiTapback came with Sequoia.
+        emoji_reactions: private_api && major >= 15 && info.is_some_and(|info| info.api_versions.contains(&2)),
         typing: private_api,
         read_receipts: private_api,
         edit: private_api && before_26,
@@ -493,6 +531,14 @@ pub fn delivery_state(message: &Message) -> DeliveryState {
     DeliveryState::Sent
 }
 
+/// Whether the message can take a reaction or an inline reply. Both name it by its guid on the
+/// server, so it has to be there, and only iMessage has either.
+pub fn can_answer(message: &Message) -> bool {
+    message.service == Service::IMessage
+        && message.date_retracted.is_none()
+        && !matches!(delivery_state(message), DeliveryState::Failed | DeliveryState::Sending)
+}
+
 pub fn is_visible_message(message: &Message) -> bool {
     message.reaction.is_none()
 }
@@ -515,6 +561,52 @@ mod tests {
 
     fn info(macos: &str, private_api: bool, helper_connected: bool) -> ServerInfo {
         ServerInfo { version: "1.9.9".into(), macos_version: Some(macos.into()), private_api, helper_connected, ..ServerInfo::default() }
+    }
+
+    #[test]
+    fn any_emoji_takes_a_v2_server_on_sequoia() {
+        let v2 = |macos: &str, on: bool| ServerInfo { api_versions: vec![1, 2], ..info(macos, on, on) };
+        assert!(capabilities_for(Some(&v2("15.0", true))).emoji_reactions);
+        assert!(!capabilities_for(Some(&v2("14.7", true))).emoji_reactions);
+        assert!(!capabilities_for(Some(&v2("27.0", false))).emoji_reactions);
+        let v1 = capabilities_for(Some(&info("27.0", true, true)));
+        assert!(v1.reactions && !v1.emoji_reactions);
+    }
+
+    #[test]
+    fn the_quick_row_goes_by_use_and_falls_back_to_the_named_tapbacks() {
+        let named: Vec<String> = TapbackKind::NAMED.into_iter().map(|kind| tapback_glyph(kind, None).to_owned()).collect();
+        assert_eq!(quick_reactions(&HashMap::new(), true, None), named);
+
+        let counts = HashMap::from([("\u{1F602}".to_owned(), 3), ("\u{1F525}".to_owned(), 5), ("\u{1F44D}".to_owned(), 1)]);
+        let row = quick_reactions(&counts, true, None);
+        assert_eq!(row, ["\u{1F525}", "\u{1F602}", "\u{1F44D}", "\u{2764}\u{FE0F}", "\u{1F44E}", "\u{203C}\u{FE0F}"]);
+        let classic = quick_reactions(&counts, false, Some("\u{1F525}"));
+        assert_eq!(classic, ["\u{1F602}", "\u{1F44D}", "\u{2764}\u{FE0F}", "\u{1F44E}", "\u{203C}\u{FE0F}", "\u{2753}"]);
+
+        let mine = quick_reactions(&counts, true, Some("\u{1F389}"));
+        assert_eq!((mine.len(), mine.last().map(String::as_str)), (6, Some("\u{1F389}")));
+    }
+
+    #[test]
+    fn an_emoji_that_is_a_named_tapback_goes_out_as_one() {
+        assert_eq!(TapbackKind::for_emoji("\u{1F44D}"), (TapbackKind::Like, None));
+        assert_eq!(TapbackKind::for_emoji("\u{1F525}"), (TapbackKind::Emoji, Some("\u{1F525}".into())));
+    }
+
+    #[test]
+    fn only_a_delivered_imessage_takes_a_reaction_or_a_reply() {
+        let sent = Message { guid: "a".into(), ..Message::default() };
+        assert!(can_answer(&sent));
+        for message in [
+            Message { service: Service::Sms, ..sent.clone() },
+            Message { service: Service::Rcs, ..sent.clone() },
+            Message { temp_guid: Some("a".into()), ..sent.clone() },
+            Message { error: Some("refused".into()), ..sent.clone() },
+            Message { date_retracted: Some(1), ..sent.clone() },
+        ] {
+            assert!(!can_answer(&message), "{message:?}");
+        }
     }
 
     #[test]

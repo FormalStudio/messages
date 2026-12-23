@@ -68,11 +68,37 @@ macro_rules! message_actions {
     )*};
 }
 
-message_actions!(Reply, CopyText, Translate, Edit, Unsend, Retry, Discard, NotifyAnyway, OpenThread, JumpTo, OpenTapbacks);
+message_actions!(
+    Reply,
+    CopyText,
+    Translate,
+    Edit,
+    Unsend,
+    Retry,
+    Discard,
+    NotifyAnyway,
+    OpenThread,
+    JumpTo,
+    OpenTapbacks,
+    OpenEmoji
+);
 
 actions!(
     messages,
-    [CloseTapbacks, LightboxPrev, LightboxNext, LightboxCopy, LightboxPlay, LightboxMute, RemoveLastRecipient]
+    [
+        CloseTapbacks,
+        PopupUp,
+        PopupDown,
+        PopupLeft,
+        PopupRight,
+        PopupPick,
+        LightboxPrev,
+        LightboxNext,
+        LightboxCopy,
+        LightboxPlay,
+        LightboxMute,
+        RemoveLastRecipient,
+    ]
 );
 
 #[derive(Clone, PartialEq, Debug, Action)]
@@ -80,6 +106,18 @@ actions!(
 pub struct React {
     pub at: MessageRef,
     pub kind: TapbackKind,
+    pub emoji: Option<String>,
+}
+
+/// A message's context menu, at a point of its row.
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = messages, no_json)]
+pub struct OpenMessageMenu {
+    pub at: MessageRef,
+    /// The attachment that was clicked.
+    pub attachment: Option<String>,
+    pub x: f32,
+    pub y: f32,
 }
 
 /// An attachment of a message: open it, copy it, copy its name.
@@ -186,6 +224,11 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("secondary-c", LightboxCopy, Some("Lightbox")),
         KeyBinding::new("space", LightboxPlay, Some("Lightbox")),
         KeyBinding::new("m", LightboxMute, Some("Lightbox")),
+        KeyBinding::new("up", PopupUp, Some("MessagePopup")),
+        KeyBinding::new("down", PopupDown, Some("MessagePopup")),
+        KeyBinding::new("left", PopupLeft, Some("MessagePopup")),
+        KeyBinding::new("right", PopupRight, Some("MessagePopup")),
+        KeyBinding::new("enter", PopupPick, Some("MessagePopup")),
         KeyBinding::new("backspace", RemoveLastRecipient, Some("NewChatTo")),
     ]);
     cx.bind_keys(bindings);

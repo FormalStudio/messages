@@ -810,6 +810,7 @@ impl Transport for DemoTransport {
             macos_version: Some("15.6".into()),
             private_api: true,
             helper_connected: true,
+            api_versions: vec![1, 2],
             icloud_account: Some("you@icloud.com".into()),
             imessage_account: None,
         })

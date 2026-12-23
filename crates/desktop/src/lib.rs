@@ -13,6 +13,7 @@ pub mod message;
 pub mod migrate;
 pub mod new_chat;
 pub mod notify;
+pub mod reactions;
 pub mod root;
 pub mod rows;
 pub mod rt;

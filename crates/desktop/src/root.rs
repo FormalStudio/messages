@@ -7,11 +7,12 @@ use std::time::Duration;
 use messages_core::config::Config;
 use messages_core::conversations::{conversation_chats, conversation_messages};
 use messages_core::transport::{ConnectionStatus, TransportKind};
-use messages_core::{MessagesStore, StoreOptions, chat_title};
+use messages_core::{MessagesStore, StoreOptions, can_answer, chat_title};
 use nd::prelude::*;
 
 use crate::actions::*;
 use crate::bridge::{Bridge, ConfigHandle, StoreHandle, Topic};
+use crate::reactions::Page;
 use crate::ui::Look;
 use crate::{composer, connect, details, header, new_chat, sidebar, switcher, thread};
 
@@ -354,7 +355,7 @@ impl Root {
             conversation_messages(&state, &chat)
                 .into_iter()
                 .rev()
-                .find(|m| !m.from_me && m.group_event.is_none() && m.date_retracted.is_none())
+                .find(|m| !m.from_me && m.group_event.is_none() && can_answer(m))
                 .map(|m| (m.chat_guid.clone(), m.guid.clone()))
         };
         if let Some((chat, message)) = target {
@@ -476,10 +477,18 @@ impl Root {
         }))
         .on_action(cx.listener(|this, OpenTapbacks(at): &OpenTapbacks, _, cx| {
             let guid = at.message.clone();
-            this.thread.update(cx, |thread, cx| thread.set_picker(Some(guid), cx));
+            this.thread.update(cx, |thread, cx| thread.open_reactions(&guid, Page::Quick, cx));
+        }))
+        .on_action(cx.listener(|this, OpenEmoji(at): &OpenEmoji, _, cx| {
+            let guid = at.message.clone();
+            this.thread.update(cx, |thread, cx| thread.open_reactions(&guid, Page::Emoji, cx));
+        }))
+        .on_action(cx.listener(|this, menu: &OpenMessageMenu, _, cx| {
+            let menu = menu.clone();
+            this.thread.update(cx, |thread, cx| thread.open_menu(&menu, cx));
         }))
         .on_action(cx.listener(|this, _: &CloseTapbacks, _, cx| {
-            this.thread.update(cx, |thread, cx| thread.set_picker(None, cx));
+            this.thread.update(cx, |thread, cx| thread.close_popup(cx));
         }))
         .on_action(cx.listener(|this, JumpTo(at): &JumpTo, _, cx| {
             let guid = at.message.clone();
@@ -487,8 +496,8 @@ impl Root {
         }))
         .on_action(cx.listener(|this, action: &React, _, _| {
             if let Some(store) = this.store().cloned() {
-                let (chat, message, kind) = (action.at.chat.clone(), action.at.message.clone(), action.kind);
-                crate::rt::detach(async move { store.react(&chat, &message, kind, None).await });
+                let React { at, kind, emoji } = action.clone();
+                crate::rt::detach(async move { store.react(&at.chat, &at.message, kind, emoji.as_deref()).await });
             }
         }))
         .on_action(cx.listener(|this, OpenAttachment(r): &OpenAttachment, _, cx| {
@@ -729,7 +738,15 @@ pub fn build_store(config: &Config, runtime: tokio::runtime::Handle, after: Opti
             let favorites = favorites.clone();
             tokio::spawn(messages_core::config::save_config(move |config| config.gif_favorites = Some(favorites)));
         }));
+    let on_reaction_counts_change: Option<messages_core::store::ReactionCountsCallback> = (!config.demo).then(|| {
+        std::sync::Arc::new(|counts: &std::collections::HashMap<String, u32>| {
+            let counts = counts.clone();
+            tokio::spawn(messages_core::config::save_config(move |config| config.keep_reaction_counts(counts)));
+        }) as _
+    });
     let options = StoreOptions {
+        reaction_counts: config.reaction_counts.clone(),
+        on_reaction_counts_change,
         prefs: config.chats.clone(),
         on_prefs_change,
         gif_favorites: config.gif_favorites.clone().unwrap_or_default(),

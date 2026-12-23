@@ -15,12 +15,15 @@ use messages_core::conversations::{
     conversation_focus, conversation_handles, conversation_has_older, conversation_key, conversation_loading,
     conversation_messages, conversation_typing,
 };
-use messages_core::{Chat, ConnectionStatus, FocusStatus, Handle, Message, MessagesStore, Service, handle_name};
+use messages_core::{
+    Chat, ConnectionStatus, FocusStatus, Handle, Message, MessagesStore, Service, handle_name, quick_reactions,
+};
 use nd::prelude::*;
 
 use crate::actions::*;
 use crate::bridge::{self, Bridge, Topic};
 use crate::message::{self, Kind, Media, Quote, RowProps, Translation};
+use crate::reactions::{self, MessagePopup, Offer, Page};
 use crate::rows::{BuildOptions, MessageRowData, Row, build_rows};
 use crate::ui;
 
@@ -36,6 +39,40 @@ const ENTER_SLACK_MS: i64 = 5000;
 /// How long after its first render a new row still mounts with the fade.
 const ENTER_WINDOW: f64 = 0.4;
 const ENTER: Duration = Duration::from_millis(180);
+/// How far a message is pulled before letting go of it replies.
+const REPLY_AT: f32 = 64.;
+/// How much of the pull past that still moves the message.
+const RESIST: f32 = 0.2;
+
+/// Where a message pulled `travel` to the right shows: under the fingers until letting go
+/// replies, held back after that.
+fn pull(travel: f32) -> f32 {
+    travel.clamp(0., REPLY_AT) + (travel - REPLY_AT).max(0.) * RESIST
+}
+
+/// How far the fingers went to the right, in a row `width` wide. nd reports it as a share of the
+/// row's width, on Linux of 400 at most.
+fn travel_of(event: &SwipePageEvent, width: f32) -> f32 {
+    let whole = if cfg!(target_os = "linux") { width.min(400.) } else { width };
+    if event.direction == SwipeDirection::Back { event.progress * whole } else { 0. }
+}
+
+/// A message being pulled to reply to it, or springing back.
+struct Pull {
+    key: String,
+    travel: f32,
+    held: bool,
+}
+
+/// What is open over a message.
+struct Popup {
+    message: String,
+    /// The point of the row it hangs from; `None` for the bubble.
+    at: Option<(f32, f32)>,
+    view: Entity<MessagePopup>,
+    /// Tells one from the next, so the row renders again.
+    serial: u32,
+}
 
 #[derive(Clone)]
 pub struct Assistant {
@@ -70,7 +107,7 @@ struct ThreadHost(WeakEntity<Thread>);
 
 pub struct Thread {
     list: ListState<String>,
-    adwaita_width: Option<f32>,
+    width: Option<f32>,
     slots: Rc<std::cell::RefCell<HashMap<String, Slot>>>,
     watched: HashSet<Topic>,
     primary: Option<String>,
@@ -90,8 +127,9 @@ pub struct Thread {
     /// The root of the reply thread shown instead of the conversation.
     thread_for: Option<String>,
     lightbox: Option<crate::lightbox::Lightbox>,
-    /// The message the tapback picker is open on.
-    picker: Option<String>,
+    popup: Option<Popup>,
+    popups: u32,
+    pull: Option<Pull>,
     assistant: Option<Assistant>,
     assistant_loaded: bool,
     requested_older: bool,
@@ -113,7 +151,7 @@ impl Thread {
         cx.set_global(ThreadHost(weak));
         Self {
             list: ListState::new(cx).alignment(Alignment::Bottom).follow(Follow::Tail).estimated_row_height(px(44.)),
-            adwaita_width: None,
+            width: None,
             slots: Rc::default(),
             watched: HashSet::new(),
             primary: None,
@@ -131,7 +169,9 @@ impl Thread {
             pending_jump: None,
             thread_for: None,
             lightbox: None,
-            picker: None,
+            popup: None,
+            popups: 0,
+            pull: None,
             assistant: None,
             assistant_loaded: false,
             requested_older: false,
@@ -242,12 +282,21 @@ impl Thread {
             self.media.compact_attachments.clear();
             self.entering.clear();
             self.hovered = None;
+            self.popup = None;
+            self.pull = None;
         }
         let is_group = chat.as_ref().is_some_and(|chat| chat.is_group);
         self.is_group = is_group;
         self.typing_who = chat.as_ref().and_then(|chat| chat.participants.first().cloned());
         self.fetch_media(&store, &messages, cx);
-        let props = PropsInput { primary: guid.clone(), is_group, capabilities, assistant: self.assistant.is_some() };
+        let props = PropsInput {
+            primary: guid.clone(),
+            is_group,
+            capabilities,
+            assistant: self.assistant.is_some(),
+            // Only under libadwaita is a conversation ever narrower than its pictures.
+            width: self.width.filter(|_| ui::look(cx) == ui::Look::Adwaita),
+        };
         let rows: Vec<Row> = match self.thread_for.clone() {
             Some(root) => reply_rows(&messages, &root, is_group),
             None => build_rows(
@@ -344,7 +393,7 @@ impl Thread {
                     let props = RowProps {
                         primary: input.primary.clone(),
                         is_group: input.is_group,
-                        max_width: message::media_width(self.adwaita_width, input.is_group && !message.from_me),
+                        max_width: message::media_width(input.width, input.is_group && !message.from_me),
                         capabilities: input.capabilities,
                         assistant: input.assistant,
                         quote,
@@ -355,7 +404,11 @@ impl Thread {
                         },
                         highlighted: self.highlight.as_deref() == Some(message.guid.as_str()),
                         translation: self.translations.get(&message.guid).cloned(),
-                        picker: self.picker.as_deref() == Some(message.guid.as_str()),
+                        popup: self
+                            .popup
+                            .as_ref()
+                            .filter(|popup| popup.message == message.guid)
+                            .map_or(0, |p| p.serial),
                         hovered: self.hovered.as_deref() == Some(data.key.as_str()),
                     };
                     (data.key.clone(), Slot::Message { data: data.clone(), props })
@@ -751,11 +804,72 @@ impl Thread {
         );
     }
 
-    pub fn set_picker(&mut self, guid: Option<String>, cx: &mut Context<Self>) {
-        if self.picker != guid {
-            self.picker = guid;
+    /// Opens the quick reactions, or every emoji, over a message that can take one.
+    pub fn open_reactions(&mut self, guid: &str, page: Page, cx: &mut Context<Self>) {
+        let Some((data, props)) = self.shown(guid) else { return };
+        if message::can_react(&data.message, &props.capabilities) {
+            self.open_popup(&data, &props, page, None, Vec::new(), cx);
+        }
+    }
+
+    pub fn open_menu(&mut self, menu: &OpenMessageMenu, cx: &mut Context<Self>) {
+        let Some((data, props)) = self.shown(&menu.at.message) else { return };
+        let attachment =
+            menu.attachment.as_ref().and_then(|guid| data.message.attachments.iter().find(|a| a.guid == *guid));
+        let items = message::menu_of(ContextMenu::default(), &data, &props, attachment, cx).items;
+        self.open_popup(&data, &props, Page::Menu, Some((menu.x, menu.y)), items, cx);
+    }
+
+    fn open_popup(
+        &mut self,
+        data: &MessageRowData,
+        props: &RowProps,
+        page: Page,
+        at: Option<(f32, f32)>,
+        items: Vec<MenuItem>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = bridge::store(cx) else { return };
+        let (mine, any_emoji) = (reactions::mine(&data.message), props.capabilities.emoji_reactions);
+        let counts = store.state().reaction_counts.clone();
+        let offer = Offer {
+            at: message::at(data),
+            quick: quick_reactions(&counts, any_emoji, mine.as_deref()),
+            mine,
+            any_emoji,
+            items,
+            frequent: reactions::by_use(&counts),
+        };
+        self.popups += 1;
+        let view = cx.new(|cx| MessagePopup::new(offer, page, cx));
+        self.popup = Some(Popup { message: data.message.guid.clone(), at, view, serial: self.popups });
+        cx.notify();
+    }
+
+    pub fn close_popup(&mut self, cx: &mut Context<Self>) {
+        if self.popup.take().is_some() {
             cx.notify();
         }
+    }
+
+    /// The row a message shows in.
+    fn shown(&self, guid: &str) -> Option<(MessageRowData, RowProps)> {
+        self.slots.borrow().values().find_map(|slot| match slot {
+            Slot::Message { data, props } if data.message.guid == guid => Some((data.clone(), props.clone())),
+            _ => None,
+        })
+    }
+
+    /// Follows the fingers with the message, and lets it spring back when they lift. True when
+    /// that replies to it: nd reports only whether its own, longer swipe was completed, so the
+    /// distance decides here.
+    pub fn swiped(&mut self, key: &str, event: &SwipePageEvent, cx: &mut Context<Self>) -> bool {
+        let before = self.pull.take().filter(|pull| pull.key == key && pull.held);
+        let held = matches!(event.phase, GesturePhase::Began | GesturePhase::Changed);
+        let travel = if held { travel_of(event, self.width.unwrap_or(0.)) } else { 0. };
+        self.pull = Some(Pull { key: key.to_owned(), travel, held });
+        self.list.invalidate(&key.to_owned(), cx);
+        !held && before.is_some_and(|pull| pull.travel >= REPLY_AT)
     }
 
     pub fn open_reply_thread(&mut self, guid: &str, cx: &mut Context<Self>) {
@@ -841,14 +955,74 @@ impl Thread {
                     None => false,
                 };
                 let hover_key = key.clone();
+                let popup = self.popup.as_ref().filter(|popup| popup.message == data.message.guid).map(|popup| {
+                    let overlay = popover(format!("popup-{}", popup.serial))
+                        .placement(if popup.at.is_some() { Placement::Below } else { Placement::Above })
+                        .on_dismiss(|_, window, cx| ui::dispatch(window, cx, CloseTapbacks))
+                        .child(popup.view.clone())
+                        .into_any_element();
+                    message::Popup { at: popup.at, overlay }
+                });
+                let swipes = !reactions::PLATFORM_MENU && message::can_reply(&data.message, &props.capabilities);
+                let content = message::render(&data, &props, &self.media, popup, &theme);
+                let content = if swipes { self.pulled(&key, &data, content, &theme, cx) } else { content };
                 div()
                     .w_full()
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.hover_row(&hover_key, *hovered, cx)))
                     .when(entering, |row| row.animate(Animation::ease_out(ENTER)).enter_from(|pose| pose.opacity(0.)))
-                    .child(message::render(&data, &props, &self.media, &theme))
+                    .child(content)
                     .into_any_element()
             }
         }
+    }
+
+    /// A message that follows a two-finger swipe to the right, over the arrow that says letting go
+    /// replies.
+    fn pulled(
+        &self,
+        key: &str,
+        data: &MessageRowData,
+        content: AnyElement,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pull_now = self.pull.as_ref().filter(|pull| pull.key == key);
+        let travel = pull_now.map_or(0., |pull| pull.travel);
+        let motion =
+            pull_now.map(|now| if now.held { Animation::linear(Duration::ZERO) } else { Animation::spring(0.3, 0.85) });
+        let arrow = motion.map(|motion| {
+            let ink = if travel >= REPLY_AT { theme.accent } else { theme.text.secondary };
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(18.))
+                .flex()
+                .items_center()
+                .opacity((travel / REPLY_AT).min(1.))
+                .animate(motion)
+                .child(icon(Icon::Reply, 20.).text_color(ink))
+        });
+        let (thread, row, reply) = (cx.weak_entity(), key.to_owned(), Reply(message::at(data)));
+        div()
+            .id(format!("swipe-{key}"))
+            .relative()
+            .w_full()
+            .on_swipe_page(move |event, window, cx| {
+                if thread.update(cx, |thread, cx| thread.swiped(&row, event, cx)) == Some(true) {
+                    ui::dispatch(window, cx, reply.clone());
+                }
+            })
+            .children(arrow)
+            .child(
+                div()
+                    .id(format!("pull-{key}"))
+                    .w_full()
+                    .offset(px(pull(travel)), px(0.))
+                    .when_some(motion, |row, motion| row.animate(motion))
+                    .child(content),
+            )
+            .into_any_element()
     }
 
     fn hover_row(&mut self, key: &str, hovered: bool, cx: &mut Context<Self>) {
@@ -909,6 +1083,7 @@ struct PropsInput {
     is_group: bool,
     capabilities: messages_core::Capabilities,
     assistant: bool,
+    width: Option<f32>,
 }
 
 /// The rows of a reply thread: the root message, then every reply, each standing alone.
@@ -934,11 +1109,11 @@ fn reply_rows(messages: &[Arc<Message>], root: &str, is_group: bool) -> Vec<Row>
         .collect()
 }
 
-/// Swiping a message right replies to it, as in Messages: the table's leading row action, run
-/// by a full swipe, drawn as a bare arrow with no fill.
+/// Swiping a message right replies to it, as in Messages: on macOS the table's leading row action,
+/// run by a full swipe, drawn as a bare arrow with no fill. Elsewhere `Thread::pulled`.
 fn reply_action(slots: &HashMap<String, Slot>, key: &str) -> RowActions {
     match slots.get(key) {
-        Some(Slot::Message { data, props }) if props.capabilities.replies && !message::failed(&data.message) => {
+        Some(Slot::Message { data, props }) if message::can_reply(&data.message, &props.capabilities) => {
             RowActions::new()
                 .leading(
                     row_action("Reply").icon("reply").tint(gpui::transparent_black()).dispatch(Reply(message::at(data))),
@@ -960,7 +1135,7 @@ fn version(slot: &Slot, media: &Media) -> u64 {
             (Arc::as_ptr(&data.message) as usize).hash(&mut h);
             (format!("{:?}", data.position), data.show_sender, data.notify, data.show_quote).hash(&mut h);
             data.receipt.as_ref().map(|r| (&r.text, r.failed)).hash(&mut h);
-            (&props.quote, &props.replies, props.highlighted, &props.translation, props.assistant, props.picker)
+            (&props.quote, &props.replies, props.highlighted, &props.translation, props.assistant, props.popup)
                 .hash(&mut h);
             (props.hovered, message::sized_by_width(&data.message).then_some(props.max_width)).hash(&mut h);
             format!("{:?}", props.capabilities).hash(&mut h);
@@ -1032,7 +1207,9 @@ impl Render for Thread {
             let slots = self.slots.clone();
             list("thread", &self.list, cx.processor(Self::row))
                 .estimated_row_height(px(44.))
-                .row_actions(move |key: String, _| reply_action(&slots.borrow(), &key))
+                .when(reactions::PLATFORM_MENU, |list| {
+                    list.row_actions(move |key: String, _| reply_action(&slots.borrow(), &key))
+                })
                 .on_near_start({
                     let weak = cx.weak_entity();
                     move |_, cx| {
@@ -1045,18 +1222,19 @@ impl Render for Thread {
         let lightbox = self.lightbox.as_ref().map(|lightbox| lightbox.element(cx));
         v_flex()
             .id("thread-view")
-            .when(ui::look(cx) == ui::Look::Adwaita, |view| {
+            .on_resize({
                 let thread = cx.weak_entity();
-                view.on_resize(move |size, _, cx| {
+                move |size, _, cx| {
+                    let adwaita = ui::look(cx) == ui::Look::Adwaita;
                     thread.update(cx, |this, cx| {
                         if size.width > 0. {
-                            let before = this.adwaita_width.replace(size.width);
-                            if message::media_resized(before, size.width) {
+                            let before = this.width.replace(size.width);
+                            if adwaita && message::media_resized(before, size.width) {
                                 cx.notify();
                             }
                         }
                     });
-                })
+                }
             })
             .size_full()
             .children(header)
@@ -1068,6 +1246,14 @@ impl Render for Thread {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_follows_the_fingers_until_letting_go_replies() {
+        assert_eq!(pull(-30.), 0.);
+        assert_eq!(pull(40.), 40.);
+        assert_eq!(pull(REPLY_AT), REPLY_AT);
+        assert_eq!(pull(REPLY_AT + 100.), REPLY_AT + 20.);
+    }
 
     #[test]
     fn a_new_width_versions_only_the_rows_it_resizes() {
@@ -1093,7 +1279,7 @@ mod tests {
                     replies: None,
                     highlighted: false,
                     translation: None,
-                    picker: false,
+                    popup: 0,
                     hovered: false,
                 };
                 version(&Slot::Message { data, props }, &Media::default())

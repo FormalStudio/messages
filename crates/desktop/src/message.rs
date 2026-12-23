@@ -11,14 +11,16 @@ use messages_core::format::{format_bytes, format_time, is_emoji_only};
 use messages_core::image::{ImageSize, fit_inside};
 use messages_core::open::{TextSegment, split_links};
 use messages_core::{
-    Attachment, Capabilities, DeliveryState, Message, MessagePart, RichRun, Service, TextEffect, delivery_state,
-    handle_name,
+    Attachment, Capabilities, DeliveryState, Message, MessagePart, RichRun, Service, TextEffect, can_answer,
+    delivery_state, handle_name, quick_reactions,
 };
+use nd::components::ContextMenuRequested;
 use nd::components::media::{BUBBLE, bubble_corners};
 use nd::prelude::*;
 use nd::theme::{FillRole, Preset};
 
 use crate::actions::*;
+use crate::reactions;
 use crate::rows::{MessageRowData, TapbackGroup, UNSEND_WINDOW_MS, can_edit, effect_name, tapback_groups};
 use crate::ui;
 
@@ -70,8 +72,8 @@ pub struct RowProps {
     pub replies: Option<String>,
     pub highlighted: bool,
     pub translation: Option<Translation>,
-    /// The tapback picker is open on this message.
-    pub picker: bool,
+    /// Numbers what is open over this message (`Thread::popup`); 0 is nothing.
+    pub popup: u32,
     /// The pointer is over the row: its time shows beside the bubble.
     pub hovered: bool,
 }
@@ -386,40 +388,115 @@ pub(crate) fn retry_label(message: &Message) -> &'static str {
     if message.unconfirmed { "Send Again" } else { "Try Again" }
 }
 
-/// The message's context menu: tapbacks, retry, reply, copy, translate, links, the first
+/// What sits over a message: the overlay, and the point of the row it hangs from, or `None` for
+/// the bubble.
+pub struct Popup {
+    pub at: Option<(f32, f32)>,
+    pub overlay: AnyElement,
+}
+
+/// Gives `el` the message's menu: ours with the quick reactions on top, or nd's on macOS and for a
+/// message that takes no reaction.
+fn on_menu<E: SubtreeOverrides>(el: E, data: &MessageRowData, props: &RowProps, attachment: Option<&Attachment>) -> E {
+    if reactions::PLATFORM_MENU || !can_react(&data.message, &props.capabilities) {
+        let (data, props, attachment) = (data.clone(), props.clone(), attachment.cloned());
+        return el.context_menu(move |menu, _, cx| menu_of(menu, &data, &props, attachment.as_ref(), cx));
+    }
+    let (at, attachment, row) = (at(data), attachment.map(|a| a.guid.clone()), format!("row-{}", data.key));
+    el.update_scope(|scope| scope.context_menu = true).on_native(move |e: &ContextMenuRequested, window, _| {
+        let (id, row) = (window.id(), row.clone());
+        let mut menu = OpenMessageMenu { at: at.clone(), attachment: attachment.clone(), x: e.x, y: e.y };
+        // The window tree is borrowed while an event is handled.
+        nd::system::spawn(async {}, move |(), cx| {
+            let tree = cx.semantic_window(id);
+            let origin = |key: &str| {
+                let node = tree.as_ref()?.root.iter().find(|node| node.test_id.as_deref() == Some(key))?;
+                node.bounds.map(|bounds| bounds.origin)
+            };
+            // The point is the clicked element's, and the menu hangs in the row.
+            if let Some(guid) = &menu.attachment
+                && let (Some(from), Some(to)) = (origin(&format!("att-{guid}")), origin(&row))
+            {
+                menu.x += from.x - to.x;
+                menu.y += from.y - to.y;
+            }
+            cx.dispatch_action(id, &menu);
+        });
+    })
+}
+
+pub fn can_react(message: &Message, capabilities: &Capabilities) -> bool {
+    capabilities.reactions && can_answer(message)
+}
+
+pub fn can_reply(message: &Message, capabilities: &Capabilities) -> bool {
+    capabilities.replies && can_answer(message)
+}
+
+/// The menu of the message, or of one attachment of it.
+pub fn menu_of(
+    menu: ContextMenu,
+    data: &MessageRowData,
+    props: &RowProps,
+    attachment: Option<&Attachment>,
+    cx: &App,
+) -> ContextMenu {
+    let menu = if reactions::PLATFORM_MENU { react_submenu(menu, data, props, cx) } else { menu };
+    let Some(attachment) = attachment else { return message_menu(menu, data, props) };
+    let reference = AttachmentRef { at: at(data), attachment: attachment.guid.clone() };
+    let menu = if can_reply(&data.message, &props.capabilities) {
+        menu.item("Reply", Reply(at(data))).separator()
+    } else {
+        menu
+    };
+    menu.item("Open", OpenAttachment(reference.clone()))
+        .item("Save As\u{2026}", SaveAttachment(reference.clone()))
+        .item("Copy", CopyAttachment(reference.clone()))
+        .item("Copy File Name", CopyAttachmentName(reference))
+}
+
+/// React for a platform's own menu, which holds rows only.
+fn react_submenu(menu: ContextMenu, data: &MessageRowData, props: &RowProps, cx: &App) -> ContextMenu {
+    if !can_react(&data.message, &props.capabilities) {
+        return menu;
+    }
+    let Some(store) = crate::bridge::store(cx) else { return menu };
+    let (at, mine) = (at(data), reactions::mine(&data.message));
+    let any = props.capabilities.emoji_reactions;
+    let mut react = Menu::new("React");
+    for glyph in quick_reactions(&store.state().reaction_counts, any, mine.as_deref()) {
+        let item = MenuItem::action(format!("{glyph}  {}", reactions::name_of(&glyph)), reactions::react(&at, &glyph));
+        react = react.item(item.checked(mine.as_ref() == Some(&glyph)));
+    }
+    if any {
+        react = react.item(MenuItem::separator()).item(MenuItem::action("Other Emoji\u{2026}", OpenEmoji(at)));
+    }
+    menu.submenu(react).separator()
+}
+
+/// The message's own commands: who reacted, retry, reply, copy, translate, links, the first
 /// attachment, edit and undo send, each where the server and the message allow it.
 pub fn message_menu(menu: ContextMenu, data: &MessageRowData, props: &RowProps) -> ContextMenu {
     let message = &data.message;
     let caps = props.capabilities;
     let failed = failed(message);
+    let can_answer = can_answer(message);
     let age = ui::now_ms() - message.date;
     let mut menu = menu;
-    if caps.reactions && !failed {
-        let mine = message.tapbacks.iter().find(|t| t.from_me).map(|t| t.kind);
-        let mut react = Menu::new("React");
-        for kind in messages_core::TapbackKind::NAMED {
-            let glyph = messages_core::tapback_glyph(kind, None);
-            let item = MenuItem::action(format!("{glyph}  {}", tapback_name(kind)), React { at: at(data), kind })
-                .checked(mine == Some(kind));
-            react = react.item(item);
-        }
-        menu = menu.submenu(react);
-        let groups = tapback_groups(&message.tapbacks);
-        if !groups.is_empty() {
-            let mut who = Menu::new("Reactions");
-            for group in groups {
-                for name in group.who {
-                    who = who.item(MenuItem::action(format!("{}  {name}", group.glyph), CloseTapbacks).enabled(false));
-                }
+    let groups = tapback_groups(&message.tapbacks);
+    if !groups.is_empty() {
+        let mut who = Menu::new("Reactions");
+        for group in groups {
+            for name in group.who {
+                who = who.item(MenuItem::action(format!("{}  {name}", group.glyph), CloseTapbacks).enabled(false));
             }
-            menu = menu.submenu(who);
         }
-        menu = menu.separator();
+        menu = menu.submenu(who).separator();
     }
     if failed {
         menu = menu.item(retry_label(message), Retry(at(data)));
     }
-    if caps.replies && !failed {
+    if caps.replies && can_answer {
         menu = menu.item("Reply", Reply(at(data)));
     }
     if !message.text.is_empty() {
@@ -473,7 +550,7 @@ pub fn tapback_name(kind: messages_core::TapbackKind) -> &'static str {
     }
 }
 
-fn reactions(groups: &[TapbackGroup]) -> Vec<Reaction> {
+fn pills_of(groups: &[TapbackGroup]) -> Vec<Reaction> {
     groups.iter().map(|g| Reaction { glyph: g.glyph.clone().into(), count: g.count as u32, mine: g.mine }).collect()
 }
 
@@ -620,8 +697,8 @@ fn attachment_tile(attachment: Option<&Attachment>, media: &Media, max_width: u3
 fn attachment_block(
     data: &MessageRowData,
     attachment: &Attachment,
+    props: &RowProps,
     media: &Media,
-    assistant: bool,
     max_width: u32,
     tail: Option<BubbleSide>,
     theme: &Theme,
@@ -629,13 +706,6 @@ fn attachment_block(
     let message = &data.message;
     let reference = AttachmentRef { at: at(data), attachment: attachment.guid.clone() };
     let id = format!("att-{}", attachment.guid);
-    let menu_ref = reference.clone();
-    let menu = move |menu: ContextMenu, _: &mut Window, _: &mut App| {
-        menu.item("Open", OpenAttachment(menu_ref.clone()))
-            .item("Save As\u{2026}", SaveAttachment(menu_ref.clone()))
-            .item("Copy", CopyAttachment(menu_ref.clone()))
-            .item("Copy File Name", CopyAttachmentName(menu_ref.clone()))
-    };
     let failed = media.failed.contains(&attachment.guid);
     let fetching = media.fetching.contains(&attachment.guid);
     let kind = kind_of(message, attachment);
@@ -644,7 +714,7 @@ fn attachment_block(
         let tile = attachment_tile(Some(attachment), media, max_width, theme)
             .id(id)
             .on_tap(move |_, window, cx| crate::ui::dispatch(window, cx, open.clone()))
-            .context_menu(menu)
+            .map(|el| on_menu(el, data, props, Some(attachment)))
             .into_any_element();
         return match tail {
             Some(side) => with_tail(tile, side, theme.surface.raised_hover),
@@ -702,7 +772,7 @@ fn attachment_block(
                         crate::ui::dispatch(window, cx, double.clone())
                     })
                 })
-                .context_menu(menu)
+                .map(|el| on_menu(el, data, props, Some(attachment)))
                 .child(picture)
                 .into_any_element()
         }
@@ -730,7 +800,7 @@ fn attachment_block(
                 .items_center()
                 .justify_center()
                 .on_tap(move |_, window, cx| crate::ui::dispatch(window, cx, show.clone()))
-                .context_menu(menu)
+                .map(|el| on_menu(el, data, props, Some(attachment)))
                 .when_some(poster, |el, poster| {
                     el.child(
                         image(poster)
@@ -793,7 +863,7 @@ fn attachment_block(
                 .px_3()
                 .rounded_full()
                 .bg(fill)
-                .context_menu(menu)
+                .map(|el| on_menu(el, data, props, Some(attachment)))
                 .child(
                     icon_button(format!("play-{}", attachment.guid), if playing { Icon::Pause } else { Icon::Play })
                         .tooltip(if playing { "Stop" } else { "Play" })
@@ -819,7 +889,7 @@ fn attachment_block(
                 .when(message.from_me, |col| col.items_end())
                 .when(!message.from_me, |col| col.items_start())
                 .child(pill)
-                .when(assistant && transcript.is_none(), |col| {
+                .when(props.assistant && transcript.is_none(), |col| {
                     col.child(
                         link(format!("transcribe-{}", attachment.guid), "Transcribe")
                             .keep_internal()
@@ -846,7 +916,7 @@ fn attachment_block(
                 .rounded_xl()
                 .bg(theme.surface.raised_hover)
                 .on_tap(move |_, window, cx| crate::ui::dispatch(window, cx, open.clone()))
-                .context_menu(menu)
+                .map(|el| on_menu(el, data, props, Some(attachment)))
                 .child(icon(Icon::File, 20.).text_color(theme.text.secondary))
                 .child(
                     v_flex()
@@ -973,7 +1043,13 @@ fn link_card(
 
 /// The whole row: the sender's name and avatar in a group, the quoted message, the blocks with
 /// the tail on the last one at a run's end, reactions, translation, replies and the receipt.
-pub fn render(data: &MessageRowData, props: &RowProps, media: &Media, theme: &Theme) -> AnyElement {
+pub fn render(
+    data: &MessageRowData,
+    props: &RowProps,
+    media: &Media,
+    popup: Option<Popup>,
+    theme: &Theme,
+) -> AnyElement {
     let message = &data.message;
     let from_me = message.from_me;
     let side = if from_me { BubbleSide::Sent } else { BubbleSide::Received };
@@ -988,10 +1064,6 @@ pub fn render(data: &MessageRowData, props: &RowProps, media: &Media, theme: &Th
     let last_block = blocks.len().saturating_sub(1);
     let tails = theme.preset != Preset::Adwaita;
     let tail_here = |index: usize| tails && index == last_block && data.position.ends_run();
-
-    let menu_data = data.clone();
-    let menu_props = props.clone();
-    let row_menu = move |menu: ContextMenu, _: &mut Window, _: &mut App| message_menu(menu, &menu_data, &menu_props);
 
     let mut column: Vec<AnyElement> = Vec::new();
     if let Some(quote) = props.quote.as_ref().filter(|_| data.show_quote) {
@@ -1028,7 +1100,7 @@ pub fn render(data: &MessageRowData, props: &RowProps, media: &Media, theme: &Th
         column.push(
             chat_bubble(message.text.trim().to_owned(), side)
                 .id(format!("bubble-{}", data.key))
-                .reactions(reactions(&groups))
+                .reactions(pills_of(&groups))
                 .time(time.clone())
                 .into_any_element(),
         );
@@ -1084,14 +1156,14 @@ pub fn render(data: &MessageRowData, props: &RowProps, media: &Media, theme: &Th
                             BubbleSide::Sent => FillRole::Accent,
                             BubbleSide::Received => FillRole::Neutral,
                         };
-                        let pills = if Some(index) == first_text { reactions(&groups) } else { Vec::new() };
+                        let pills = if Some(index) == first_text { pills_of(&groups) } else { Vec::new() };
                         column.push(plain_bubble(rich, id, position, role, &pills, time.clone(), theme));
                         continue;
                     }
                     let mut bubble =
                         chat_bubble(String::new(), side).rich(rich).id(id).position(position).time(time.clone());
                     if Some(index) == first_text {
-                        bubble = bubble.reactions(reactions(&groups));
+                        bubble = bubble.reactions(pills_of(&groups));
                     }
                     if sms {
                         bubble = bubble.role(FillRole::Success);
@@ -1109,15 +1181,9 @@ pub fn render(data: &MessageRowData, props: &RowProps, media: &Media, theme: &Th
                 // The grid's corner is a picture, not a fill, so a coloured lobe would not continue
                 // it; it stays without a tail.
                 Block::Photos(photos) => photo_grid(data, photos, media, theme, max_width),
-                Block::Attachment(attachment) => attachment_block(
-                    data,
-                    attachment,
-                    media,
-                    props.assistant,
-                    max_width,
-                    tail_here(index).then_some(side),
-                    theme,
-                ),
+                Block::Attachment(attachment) => {
+                    attachment_block(data, attachment, props, media, max_width, tail_here(index).then_some(side), theme)
+                }
                 Block::Link { href, host, matches } => {
                     let card = link_card(
                         href,
@@ -1212,27 +1278,15 @@ pub fn render(data: &MessageRowData, props: &RowProps, media: &Media, theme: &Th
     // The bubble hangs its reaction pills `reaction_lift` above its top edge; the list clips a
     // row to its bounds, so the row makes room for them.
     let lift = if groups.is_empty() { 0. } else { BUBBLE.reaction_lift };
-    let can_react = props.capabilities.reactions && !failed;
+    let can_react = can_react(message, &props.capabilities);
     let open_picker = OpenTapbacks(at(data));
-    let mine = message.tapbacks.iter().find(|t| t.from_me).map(|t| t.kind);
-    let picker = (props.picker && can_react).then(|| {
-        let buttons = messages_core::TapbackKind::NAMED.into_iter().map(|kind| {
-            let react = React { at: at(data), kind };
-            let glyph = messages_core::tapback_glyph(kind, None);
-            button(format!("tapback-{}", kind.as_str()), glyph)
-                .tooltip(tapback_name(kind))
-                .when(mine == Some(kind), |b| b.primary())
-                .on_click(move |_, window, cx| {
-                    crate::ui::dispatch(window, cx, react.clone());
-                    crate::ui::dispatch(window, cx, CloseTapbacks);
-                })
-        });
-        popover(format!("tapbacks-{}", data.key))
-            .placement(Placement::Above)
-            .p_1()
-            .on_dismiss(|_, window, cx| crate::ui::dispatch(window, cx, CloseTapbacks))
-            .child(h_flex().gap_1().children(buttons))
-    });
+    let (over_row, over_bubble) = match popup {
+        Some(Popup { at: Some((x, y)), overlay }) => {
+            (Some(div().absolute().left(px(x)).top(px(y)).child(overlay)), None)
+        }
+        Some(Popup { at: None, overlay }) => (None, Some(overlay)),
+        None => (None, None),
+    };
     v_flex()
         .id(format!("row-{}", data.key))
         .w_full()
@@ -1240,13 +1294,14 @@ pub fn render(data: &MessageRowData, props: &RowProps, media: &Media, theme: &Th
         .pt(px(gap + lift))
         .when(from_me, |col| col.items_end())
         .when(props.highlighted, |col| col.bg(theme.selection))
-        .context_menu(row_menu)
+        .relative()
+        .map(|row| on_menu(row, data, props, None))
         .when(can_react, |col| {
             col.on_double_tap(move |_: &DoubleTapEvent, window, cx| {
                 crate::ui::dispatch(window, cx, open_picker.clone())
             })
         })
-        .children(picker)
+        .children(over_row)
         .children(sender)
         .child(
             h_flex()
@@ -1263,7 +1318,8 @@ pub fn render(data: &MessageRowData, props: &RowProps, media: &Media, theme: &Th
                         .gap_1()
                         .when(from_me, |col| col.items_end())
                         .when(!from_me, |col| col.items_start())
-                        .children(column),
+                        .children(column)
+                        .children(over_bubble),
                 )
                 .when(!from_me, |row| row.child(time_column(&time, false, props.hovered, theme))),
         )

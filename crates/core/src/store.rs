@@ -39,7 +39,7 @@ use crate::gifs::{Gif, GifFavorite, merge_gif_favorites};
 use crate::locks::{InnerMutex, InnerRwLock, Outer};
 use crate::model::{
     Attachment, Capabilities, Chat, Contact, FocusStatus, Handle, Message, Millis, ScheduledMessage, ServerInfo, ServerMarks, Service, Tapback,
-    TapbackKind, capabilities_for, handle_name,
+    TapbackKind, capabilities_for, handle_name, tapback_glyph,
 };
 use crate::transport::{
     AttachmentPathOptions, Cleared, ConnectionStatus, EditOptions, FaceTimeStatus, ListChatsOptions, LoadMessagesOptions, Page, ReactOptions, RowCursor,
@@ -118,6 +118,8 @@ pub struct AppState {
     pub exporting_chat: Option<String>,
     /// Keyed by gif id, synced through the Mac agent like chat prefs.
     pub gif_favorites: HashMap<String, GifFavorite>,
+    /// How often each emoji was reacted with, by glyph.
+    pub reaction_counts: HashMap<String, u32>,
     /// Who is on a Focus, keyed by `focus_key`.
     pub focus: HashMap<String, FocusStatus>,
     /// Recomputed whenever `chats` or `contacts` change.
@@ -170,6 +172,7 @@ impl AppState {
             find_my: FindMyState::Off,
             exporting_chat: None,
             gif_favorites,
+            reaction_counts: HashMap::new(),
             focus: HashMap::new(),
             grouping: Grouping::default(),
         }
@@ -250,6 +253,7 @@ impl StoreEvent {
 
 pub type PrefsCallback = Arc<dyn Fn(&HashMap<String, ChatPrefs>) + Send + Sync>;
 pub type GifFavoritesCallback = Arc<dyn Fn(&HashMap<String, GifFavorite>) + Send + Sync>;
+pub type ReactionCountsCallback = Arc<dyn Fn(&HashMap<String, u32>) + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct StoreOptions {
@@ -258,6 +262,8 @@ pub struct StoreOptions {
     pub on_prefs_change: Option<PrefsCallback>,
     pub gif_favorites: HashMap<String, GifFavorite>,
     pub on_gif_favorites_change: Option<GifFavoritesCallback>,
+    pub reaction_counts: HashMap<String, u32>,
+    pub on_reaction_counts_change: Option<ReactionCountsCallback>,
     /// Default 50.
     pub page_size: Option<u32>,
     /// Default 30 000. 0 turns the reconcile timer and the Focus poll off.
@@ -943,7 +949,7 @@ impl MessagesStore {
     pub fn new(transport: Arc<dyn Transport>, mut options: StoreOptions, runtime: tokio::runtime::Handle) -> Self {
         let agent = options.agent.take().map(|config| MacAgentClient::new(config, reqwest::Client::new()));
         let after = options.after.take();
-        let state = AppState::new(options.gif_favorites.clone());
+        let state = AppState { reaction_counts: std::mem::take(&mut options.reaction_counts), ..AppState::new(options.gif_favorites.clone()) };
         let private = Private { prefs: options.prefs.clone(), ..Private::default() };
         let (events, _) = broadcast::channel(1024);
         let inner = Arc::new_cyclic(|me| Inner {
@@ -2998,7 +3004,8 @@ impl MessagesStore {
         });
     }
 
-    /// Port of `react`. Toggles my tapback optimistically, rolls back on failure.
+    /// Port of `react`. Toggles my tapback optimistically, rolls back on failure. One that was
+    /// sent counts towards the quick row; one that was taken back does not.
     pub async fn react(&self, chat_guid: &str, message_guid: &str, kind: TapbackKind, emoji: Option<&str>) {
         let Some(target) = self.find_message(chat_guid, message_guid) else { return };
         let mine = target.tapbacks.iter().find(|item| item.from_me);
@@ -3011,6 +3018,19 @@ impl MessagesStore {
         let options = ReactOptions { emoji: emoji.map(str::to_owned), remove, part_index: None };
         if let Err(error) = async { self.inner.transport.react(self.clear().await?, &target.chat_guid, message_guid, kind, options).await }.await {
             self.roll_back(target, error);
+        } else if !remove {
+            self.count_reaction(tapback_glyph(kind, emoji));
+        }
+    }
+
+    fn count_reaction(&self, glyph: &str) {
+        let counts = self.inner.update(|state, _| {
+            let count = state.reaction_counts.entry(glyph.to_owned()).or_default();
+            *count = count.saturating_add(1);
+            state.reaction_counts.clone()
+        });
+        if let Some(callback) = self.inner.options.on_reaction_counts_change.clone() {
+            self.spawn(async move { callback(&counts) });
         }
     }
 
@@ -6416,6 +6436,8 @@ mod tests {
             /// What it says about itself that is not looked at.
             host: Option<String>,
             private_api: bool,
+            /// Which generations of its API it speaks.
+            api_versions: Vec<u32>,
             /// What it says to a deletion, instead of that it worked.
             deletion: Option<fn() -> Response>,
             /// Takes what it has no answer to and says nothing.
@@ -6490,9 +6512,10 @@ mod tests {
                         let account = (account != "nobody").then_some(account);
                         let imessage = shared.lock().imessage.clone();
                         let private_api = shared.lock().private_api;
+                        let api_versions = shared.lock().api_versions.clone();
                         let data = json!({
                             "computer_id": host, "server_version": host, "detected_icloud": account, "detected_imessage": imessage,
-                            "private_api": private_api, "helper_connected": private_api,
+                            "private_api": private_api, "helper_connected": private_api, "api_versions": api_versions, "os_version": "15.6",
                         });
                         Response::json(200, json!({ "status": 200, "data": data }))
                     }
@@ -6500,6 +6523,16 @@ mod tests {
                         let guid = shared.lock().first.clone().unwrap_or_else(|| "first".into());
                         let row = json!({ "originalROWID": 1, "guid": guid, "dateCreated": 1, "isFromMe": false });
                         Response::json(200, json!({ "status": 200, "data": [row], "metadata": { "total": 1 } }))
+                    }
+                    "/api/v1/message/react" if shared.lock().private_api => {
+                        let body = request.json();
+                        let name = body["reaction"].as_str().unwrap_or_default().trim_start_matches('-').to_owned();
+                        let any = shared.lock().api_versions.contains(&2) && name == "emoji" && body["emoji"].is_string();
+                        if any || TapbackKind::NAMED.iter().any(|kind| kind.as_str() == name) {
+                            Response::json(200, json!({ "status": 200, "message": "Reaction sent!", "data": {} }))
+                        } else {
+                            Response::json(400, json!({ "status": 400, "message": "Bad Request", "error": { "message": "The selected reaction is invalid." } }))
+                        }
                     }
                     path if path.starts_with("/api/v1/chat/") && request.method == "DELETE" => {
                         let refusal = shared.lock().deletion;
@@ -7006,6 +7039,55 @@ mod tests {
                 assert_eq!(asked, usize::from(same), "{change}, same server: {same}");
                 store.stop().await;
             }
+        }
+
+        /// What each request to react asked for.
+        fn reactions(fixture: &Fixture) -> Vec<Value> {
+            let requests = fixture.server.requests.lock();
+            let mut bodies: Vec<Value> = requests.iter().filter(|request| request.path() == "/api/v1/message/react").map(Request::json).collect();
+            for body in &mut bodies {
+                assert_eq!((body["chatGuid"].take(), body["selectedMessageGuid"].take()), (json!("a"), json!("theirs")));
+            }
+            bodies
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_reaction_goes_out_and_choosing_it_again_takes_it_back() {
+            let fixture = Fixture::new([]).await;
+            (fixture.mac.lock().private_api, fixture.mac.lock().api_versions) = (true, vec![1, 2]);
+            let store = fixture.store().await;
+            assert!(store.state().capabilities.emoji_reactions);
+            store.handle(TransportEvent::Chat(chat("a", 1000)));
+            store.handle(TransportEvent::Message(Message { guid: "theirs".into(), ..message("a", "hi", 1000, false) }));
+            let mine = || store.state().find_message("a", "theirs").unwrap().tapbacks.iter().map(|item| (item.kind, item.emoji.clone())).collect::<Vec<_>>();
+
+            store.react("a", "theirs", TapbackKind::Like, None).await;
+            assert_eq!(mine(), [(TapbackKind::Like, None)]);
+            store.react("a", "theirs", TapbackKind::Emoji, Some("🔥")).await;
+            assert_eq!(mine(), [(TapbackKind::Emoji, Some("🔥".into()))]);
+            store.react("a", "theirs", TapbackKind::Emoji, Some("🔥")).await;
+            assert_eq!(mine(), []);
+
+            let blank = |reaction: &str| json!({ "chatGuid": null, "selectedMessageGuid": null, "reaction": reaction });
+            let with = |reaction: &str| json!({ "chatGuid": null, "selectedMessageGuid": null, "reaction": reaction, "emoji": "🔥" });
+            assert_eq!(reactions(&fixture), [blank("like"), with("emoji"), with("-emoji")]);
+            assert_eq!(store.state().error, None);
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn an_emoji_an_older_server_refuses_is_put_back_and_not_counted() {
+            let fixture = Fixture::new([]).await;
+            fixture.mac.lock().private_api = true;
+            let store = fixture.store().await;
+            assert!(store.state().capabilities.reactions && !store.state().capabilities.emoji_reactions);
+            store.handle(TransportEvent::Chat(chat("a", 1000)));
+            store.handle(TransportEvent::Message(Message { guid: "theirs".into(), ..message("a", "hi", 1000, false) }));
+            store.react("a", "theirs", TapbackKind::Emoji, Some("🔥")).await;
+            assert!(store.state().find_message("a", "theirs").unwrap().tapbacks.is_empty());
+            assert!(store.state().error.is_some());
+            assert!(store.state().reaction_counts.is_empty());
+            store.stop().await;
         }
 
         #[tokio::test(start_paused = true)]
@@ -9016,6 +9098,27 @@ mod tests {
 
     mod tapbacks {
         use super::*;
+
+        #[tokio::test(start_paused = true)]
+        async fn counts_what_was_reacted_with_and_not_what_was_taken_back() {
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            let targets = [message("a", "one", 900, false), message("a", "two", 910, false)];
+            transport.lock().messages.extend(targets.clone());
+            let saved: Arc<Mutex<HashMap<String, u32>>> = Arc::default();
+            let sink = saved.clone();
+            let on_change: ReactionCountsCallback = Arc::new(move |counts| *sink.lock() = counts.clone());
+            let before = HashMap::from([("🔥".to_owned(), 2)]);
+            let store = started(&transport, StoreOptions { reaction_counts: before, on_reaction_counts_change: Some(on_change), ..options() }).await;
+            settle(&store).await;
+            store.react("a", &targets[0].guid, TapbackKind::Like, None).await;
+            store.react("a", &targets[1].guid, TapbackKind::Emoji, Some("🔥")).await;
+            store.react("a", &targets[1].guid, TapbackKind::Emoji, Some("🔥")).await;
+            settle(&store).await;
+            let counts = HashMap::from([("🔥".to_owned(), 3), ("👍".to_owned(), 1)]);
+            assert_eq!(*saved.lock(), counts);
+            assert_eq!(store.state().reaction_counts, counts);
+            store.stop().await;
+        }
 
         #[tokio::test(start_paused = true)]
         async fn counts_a_reaction_the_server_sends_twice_once_without_its_handle_as_one() {

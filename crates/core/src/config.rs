@@ -53,6 +53,9 @@ pub struct Config {
     pub klipy: Option<KlipyConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gif_favorites: Option<HashMap<String, GifFavorite>>,
+    /// How often each emoji was reacted with, which orders the quick row.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub reaction_counts: HashMap<String, u32>,
     /// Unset hides the summarize, translate and transcribe buttons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canaryllm: Option<CanaryLlmConfig>,
@@ -63,6 +66,16 @@ pub struct Config {
 
 fn yes() -> bool {
     true
+}
+
+impl Config {
+    /// Takes `counts` over. They only ever grow, so of two saves that cross the higher one is right.
+    pub fn keep_reaction_counts(&mut self, counts: HashMap<String, u32>) {
+        for (glyph, count) in counts {
+            let kept = self.reaction_counts.entry(glyph).or_default();
+            *kept = count.max(*kept);
+        }
+    }
 }
 
 impl Default for Config {
@@ -76,6 +89,7 @@ impl Default for Config {
             agent: None,
             klipy: None,
             gif_favorites: None,
+            reaction_counts: HashMap::new(),
             canaryllm: None,
             extra: serde_json::Map::new(),
         }
@@ -171,6 +185,9 @@ pub async fn load_config() -> Config {
 /// Applies `update` to what is on disk (never to the env-merged config, so
 /// overrides are never written back) and writes it with mode 0600 in a 0700 dir.
 pub async fn save_config(update: impl FnOnce(&mut Config) + Send) -> anyhow::Result<Config> {
+    // Each save reads the file first, so two at once would lose the earlier one's change.
+    static SAVING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _saving = SAVING.lock().await;
     save_config_at(&config_file(), update).await
 }
 
@@ -231,6 +248,17 @@ mod tests {
         assert!(config.demo);
         assert_eq!(config.canaryllm.as_ref().map(|c| (c.api_key.as_str(), c.model.as_deref())), Some(("key", Some("m"))));
         assert!(config.agent.is_none());
+    }
+
+    #[tokio::test]
+    async fn reaction_counts_are_there_after_a_restart_and_never_go_down() {
+        let dir = std::env::temp_dir().join(format!("messages-reactions-{}-{}", std::process::id(), fastrand::u64(..)));
+        let file = dir.join("config.json");
+        let counts = |likes: u32, fires: u32| HashMap::from([("👍".to_owned(), likes), ("🔥".to_owned(), fires)]);
+        save_config_at(&file, |config| config.keep_reaction_counts(counts(3, 1))).await.unwrap();
+        save_config_at(&file, |config| config.keep_reaction_counts(counts(2, 2))).await.unwrap();
+        assert_eq!(read_stored_config(&file).await.reaction_counts, counts(3, 2));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]

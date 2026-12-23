@@ -48,6 +48,7 @@ On Linux with the Adwaita look, and on Windows:
 | Scheduled sends, notifications, Markdown export | yes | yes |
 | Pin, mute, draft sync between clients | yes | yes |
 | Tapbacks | receive | yes |
+| Tapbacks with any emoji | receive | BlueBubbles 2.0 on macOS 15 or later |
 | Typing indicators, read receipts, replies, unsend, effects | no | yes |
 | Rename groups, add and remove people | no | yes |
 
@@ -58,8 +59,7 @@ through a [CanaryLLM](https://canaryllm.canarycoders.es) gateway.
 Not working: FaceTime (upstream
 [helper#38](https://github.com/BlueBubblesApp/bluebubbles-helper/issues/38),
 [server#776](https://github.com/BlueBubblesApp/bluebubbles-server/issues/776)),
-sending custom emoji tapbacks, and editing on macOS 26 (hidden until the
-helper is fixed).
+and editing on macOS 26 (hidden until the helper is fixed).
 
 ## Install
 

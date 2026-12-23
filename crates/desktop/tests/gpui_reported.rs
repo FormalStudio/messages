@@ -49,30 +49,22 @@ fn alex() -> common::Running {
     open_alex(LaunchOptions::new(env!("CARGO_BIN_EXE_messages")))
 }
 
-/// React in a message's menu opens a submenu of the tapbacks beside it, and picking one puts it
-/// on the bubble.
+/// A message's menu has the reactions on top, and picking one puts it on the bubble.
 #[test]
-fn real_the_message_menu_reacts_through_its_submenu() {
+fn real_the_message_menu_reacts() {
     if !real_allowed() {
         return;
     }
     let app = alex();
     let bubble = app.get_by_test_id("bubble-demo-msg-0012-0");
     expect(&bubble).to_be_visible().unwrap();
-    let b = bubble.bounding_box().unwrap().expect("the bubble is laid out");
-    // The menu opens at the press, the bubble's centre.
-    let (x, y) = (b.x + b.width / 2., b.y + b.height / 2.);
     bubble.right_click().unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-    // React is the first row: 5 px of inset and border, then a 28 px row.
-    let react = (x + 40., y + 5. + 14.);
-    app.mouse().move_to(react.0, react.1).unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-    shot(&app, "menu-react-submenu");
-    // The submenu hangs off the menu's trailing edge, its first row (Love) level with React.
-    // Across the React row to the right, past the menu's 180 px minimum.
-    app.mouse().move_to(react.0 + 150., react.1).unwrap();
-    app.mouse().click(react.0 + 200., react.1).unwrap();
+    let love = app.get_by_test_id("tapback-love");
+    expect(&love).to_be_visible().unwrap();
+    expect(&app.get_by_test_id("menu-reply")).to_be_visible().unwrap();
+    shot(&app, "menu-react");
+    let at = love.bounding_box().unwrap().expect("the reaction is laid out");
+    app.mouse().click(at.x + at.width / 2., at.y + at.height / 2.).unwrap();
     std::thread::sleep(Duration::from_millis(400));
     let value = bubble.value().unwrap().unwrap_or_default();
     assert!(value.contains('\u{2764}'), "the bubble shows the Love tapback: {value}");

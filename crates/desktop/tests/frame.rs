@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use nd_backend_gpui::{GpuiBackend, GpuiChrome, GpuiHost};
-use nd_gpui::gpui::{HeadlessAppContext, px, size};
+use nd_gpui::gpui::{HeadlessAppContext, InputEvent, ScrollDelta, ScrollEvent, TouchPhase, point, px, size};
 use nd_theme::{OsTheme, Preset, Scheme, ThemeRegistry};
 use nd_ui::semantics::{MouseButton, PointerPhase, SyntheticInput};
 use nd_ui::{Point, Rect, WindowId};
@@ -32,6 +32,12 @@ enum Scene {
     Details,
     /// Five pinned conversations, Alex's open among them and an unread one.
     Pins,
+    /// A message's menu with the quick reactions on top.
+    MessageMenu,
+    /// The picker of every emoji, from that menu.
+    EmojiPicker,
+    /// A message pulled to the right to reply to it.
+    Pull,
 }
 
 const ADWAITA_SCENES: [(&str, Scene, (f32, f32)); 6] = [
@@ -43,7 +49,7 @@ const ADWAITA_SCENES: [(&str, Scene, (f32, f32)); 6] = [
     ("narrow-details", Scene::Details, (760., 620.)),
 ];
 
-const SCENES: [(&str, Scene, (f32, f32)); 11] = [
+const SCENES: [(&str, Scene, (f32, f32)); 14] = [
     ("wide", Scene::Chat, messages::DEFAULT_SIZE),
     ("pending", Scene::Pending, (960., 760.)),
     ("narrow", Scene::Chat, (760., 620.)),
@@ -55,6 +61,9 @@ const SCENES: [(&str, Scene, (f32, f32)); 11] = [
     ("details", Scene::Details, messages::DEFAULT_SIZE),
     ("pins", Scene::Pins, messages::DEFAULT_SIZE),
     ("narrow-pins", Scene::Pins, (760., 620.)),
+    ("message-menu", Scene::MessageMenu, messages::DEFAULT_SIZE),
+    ("emoji-picker", Scene::EmojiPicker, messages::DEFAULT_SIZE),
+    ("pull", Scene::Pull, messages::DEFAULT_SIZE),
 ];
 
 /// Pinned on top of the demo's own pin. The store saves pins to the config file, which the
@@ -106,6 +115,232 @@ fn click(cx: &mut HeadlessAppContext, host: &GpuiHost, window: WindowId, at: Poi
         })
     });
     settle(cx, host);
+}
+
+fn right_click(cx: &mut HeadlessAppContext, host: &GpuiHost, window: WindowId, at: Point) {
+    cx.update(|gcx| {
+        host.update(gcx, |app| {
+            for phase in [PointerPhase::Down, PointerPhase::Up] {
+                let input = SyntheticInput::Pointer { phase, at, button: MouseButton::Right, click_count: 1 };
+                app.synthesize(window, &input).expect("posted");
+            }
+        })
+    });
+    settle(cx, host);
+}
+
+fn press(cx: &mut HeadlessAppContext, host: &GpuiHost, window: WindowId, keys: &'static str) {
+    for key in keys.split(' ') {
+        let mut keystroke = nd_ui::Keystroke::parse(key).unwrap();
+        if key.chars().count() == 1 {
+            keystroke.key_char = Some(key.to_owned());
+        }
+        cx.update(|gcx| host.update(gcx, |app| app.synthesize(window, &SyntheticInput::Key(keystroke)).unwrap()));
+        settle(cx, host);
+    }
+}
+
+/// Two fingers on the trackpad, moved to the right by `dx` at `at`; they stay down.
+fn drag_two_fingers(cx: &mut HeadlessAppContext, host: &GpuiHost, window: WindowId, at: Point, dx: f32) {
+    two_fingers(cx, host, window, at, (0., 0.), TouchPhase::Started);
+    for _ in 0..8 {
+        two_fingers(cx, host, window, at, (dx / 8., 0.), TouchPhase::Moved);
+    }
+}
+
+fn two_fingers(
+    cx: &mut HeadlessAppContext,
+    host: &GpuiHost,
+    window: WindowId,
+    at: Point,
+    (dx, dy): (f32, f32),
+    touch_phase: TouchPhase,
+) {
+    let event = ScrollEvent {
+        position: point(px(at.x), px(at.y)),
+        delta: ScrollDelta::Pixels(point(px(dx), px(dy))),
+        touch_phase,
+        ..Default::default()
+    };
+    cx.update(|gcx| {
+        host.window_handle(window)
+            .unwrap()
+            .update(gcx, |_, window, cx| window.dispatch_event(event.to_platform_input(), cx))
+            .unwrap();
+    });
+    settle(cx, host);
+}
+
+/// The last message Alex sent: its guid, and a point on its bubble.
+fn from_alex(host: &GpuiHost, window: WindowId) -> (String, Point) {
+    host.read(|app| {
+        let store = messages::bridge::store(app).unwrap();
+        let state = store.state();
+        let text =
+            state.messages[ALEX].iter().rev().find(|m| !m.from_me && !m.text.is_empty() && m.attachments.is_empty());
+        let guid = text.unwrap().guid.clone();
+        let at = centre(host, window, &format!("bubble-{guid}-0")).expect("the bubble is laid out");
+        (guid, at)
+    })
+}
+
+/// Puts a reaction on Alex's last message, so the quick row has one that is used most.
+fn react(cx: &mut HeadlessAppContext, host: &GpuiHost, guid: &str, glyph: &str) {
+    let store = host.read(|app| messages::bridge::store(app).unwrap());
+    let (kind, emoji) = messages_core::TapbackKind::for_emoji(glyph);
+    messages::rt::handle().block_on(store.react(ALEX, guid, kind, emoji.as_deref()));
+    refresh(cx, host);
+}
+
+/// The pump that carries store events to the views does not run headless.
+fn refresh(cx: &mut HeadlessAppContext, host: &GpuiHost) {
+    let event = messages_core::StoreEvent::Thread(ALEX.into());
+    cx.update(|gcx| host.update(gcx, |app| messages::bridge::Bridge::deliver(app, Ok(event))));
+    settle(cx, host);
+}
+
+/// Reacting through the menu, by pointer and by keys, taking the reaction back, and replying from
+/// the menu and with two fingers.
+fn react_and_reply() {
+    let time = std::rc::Rc::new(std::cell::Cell::new(1000.));
+    let text = nd_gpui::gpui_platform::current_platform(true).text_system();
+    let mut cx =
+        HeadlessAppContext::with_platform(text, Arc::new(()), nd_gpui::gpui_platform::current_headless_renderer);
+    let cx = &mut cx;
+    let mut window = None;
+    let host = cx.update(|cx| {
+        GpuiHost::builder().hooks(Display(time.clone())).quit_when_empty(false).start(cx, |app| {
+            let backend = app.backend_as::<GpuiBackend>().unwrap().clone();
+            app.set_global(nd::components::Chrome(GpuiChrome::new(backend)));
+            window = Some(messages::open_demo_with(app, messages::DEFAULT_SIZE, Some(ALEX)).id());
+        })
+    });
+    let (host, window) = (&host, window.unwrap());
+    settle(cx, host);
+    let store = host.read(|app| messages::bridge::store(app).unwrap());
+    let (guid, bubble) = from_alex(host, window);
+    let expect = |cx: &mut HeadlessAppContext, glyph: Option<&str>| {
+        let mine = || {
+            let state = store.state();
+            let message = state.find_message(ALEX, &guid).unwrap();
+            messages::reactions::mine(message)
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while mine().as_deref() != glyph {
+            assert!(std::time::Instant::now() < deadline, "{:?}, not {glyph:?}", mine());
+            draw(cx, host);
+        }
+        // The request that put it there is counted once the server has answered.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        refresh(cx, host);
+        assert!(centre(host, window, "message-popup").is_none(), "picking closes the menu");
+    };
+    let quick = || {
+        host.read(|app| {
+            let tree = app.semantic_window(window).unwrap();
+            let ids = tree.root.iter().filter_map(|n| n.test_id.as_ref()).filter(|id| id.starts_with("tapback-"));
+            ids.map(|id| id.to_string()).collect::<Vec<_>>()
+        })
+    };
+    let named = ["love", "like", "dislike", "laugh", "emphasize", "question", "more"].map(|id| format!("tapback-{id}"));
+
+    right_click(cx, host, window, bubble);
+    assert_eq!(quick(), named);
+    let laugh = centre(host, window, "tapback-laugh").unwrap();
+    click(cx, host, window, laugh);
+    expect(cx, Some("\u{1F602}"));
+    right_click(cx, host, window, bubble);
+    assert_eq!(quick()[0], "tapback-laugh", "what is used most comes first");
+    let laugh = centre(host, window, "tapback-laugh").unwrap();
+    click(cx, host, window, laugh);
+    expect(cx, None);
+
+    // The keys: to the button for the rest, a search, and Return takes the first match.
+    right_click(cx, host, window, bubble);
+    press(cx, host, window, "left enter");
+    assert!(centre(host, window, "emoji-search").is_some(), "more opens the picker");
+    press(cx, host, window, "f i r e enter");
+    expect(cx, Some("\u{1F525}"));
+    right_click(cx, host, window, bubble);
+    assert!(quick().contains(&"tapback-\u{1F525}".to_owned()));
+    press(cx, host, window, "escape");
+    assert!(centre(host, window, "message-popup").is_none());
+
+    // A double click brings the reactions alone, a picture's menu its own commands under them.
+    for _ in 0..2 {
+        click(cx, host, window, bubble);
+    }
+    assert_eq!(quick().len(), 7);
+    assert!(centre(host, window, "menu-reply").is_none());
+    press(cx, host, window, "escape");
+    let video = centre(host, window, "att-demo-video-1").unwrap();
+    right_click(cx, host, window, video);
+    assert_eq!(quick().len(), 7);
+    for id in ["menu-reply", "menu-open", "menu-save-as", "menu-copy"] {
+        assert!(centre(host, window, id).is_some(), "{id}");
+    }
+    let menu = bounds(host, window, "message-popup").unwrap().origin;
+    assert!((menu.x - video.x).abs() < 8. && menu.y < video.y + 8., "{menu:?} for a click at {video:?}");
+    press(cx, host, window, "escape");
+
+    let replying = || store.state().replying_to.get(ALEX).cloned();
+    right_click(cx, host, window, bubble);
+    let reply = centre(host, window, "menu-reply").unwrap();
+    click(cx, host, window, reply);
+    assert_eq!(replying().as_deref(), Some(guid.as_str()));
+    let mut events = store.events();
+    store.set_replying_to(ALEX, None);
+    while let Ok(event) = events.try_recv() {
+        cx.update(|gcx| host.update(gcx, |app| messages::bridge::Bridge::deliver(app, Ok(event))));
+    }
+    settle(cx, host);
+    assert_eq!(from_alex(host, window).1, bubble, "the conversation is back where it was");
+
+    // Where the bubble's fill starts in the picture: its reported bounds leave the pull out.
+    let left = |cx: &mut HeadlessAppContext| {
+        let image = cx.capture_screenshot(host.window_handle(window).unwrap()).unwrap();
+        let scale = image.width() as f32 / messages::DEFAULT_SIZE.0;
+        let from = (bounds(host, window, "thread").unwrap().origin.x + 4.) * scale;
+        let at = |x: u32| image.get_pixel(x, (bubble.y * scale) as u32).0;
+        let start = (from as u32..image.width()).find(|x| at(*x) != at(from as u32)).unwrap();
+        (start as f32 / scale).round()
+    };
+    // The conversation has faded in by now.
+    time.set(time.get() + 1.);
+    settle(cx, host);
+    let rest = left(cx);
+    drag_two_fingers(cx, host, window, bubble, 40.);
+    assert_eq!(left(cx), rest + 40., "the message follows the fingers");
+    two_fingers(cx, host, window, bubble, (0., 0.), TouchPhase::Ended);
+    assert_eq!(replying(), None, "too short a swipe does not reply");
+    let spring_back = |cx: &mut HeadlessAppContext| {
+        time.set(time.get() + 0.05);
+        settle(cx, host);
+        let part = left(cx);
+        time.set(time.get() + 2.);
+        settle(cx, host);
+        assert_eq!(left(cx), rest);
+        part
+    };
+    let part = spring_back(cx);
+    assert!(part > rest && part < rest + 40., "it springs back: {part} from {rest}");
+    drag_two_fingers(cx, host, window, bubble, -90.);
+    assert_eq!(left(cx), rest, "nothing is to the left");
+    two_fingers(cx, host, window, bubble, (0., 0.), TouchPhase::Ended);
+    assert_eq!(replying(), None);
+    drag_two_fingers(cx, host, window, bubble, 90.);
+    two_fingers(cx, host, window, bubble, (0., 0.), TouchPhase::Ended);
+    assert_eq!(replying().as_deref(), Some(guid.as_str()));
+    spring_back(cx);
+
+    store.set_replying_to(ALEX, None);
+    two_fingers(cx, host, window, bubble, (0., 0.), TouchPhase::Started);
+    for _ in 0..4 {
+        two_fingers(cx, host, window, bubble, (20., -40.), TouchPhase::Moved);
+    }
+    assert_eq!(left(cx), rest, "a scroll that drifts sideways stays a scroll");
+    two_fingers(cx, host, window, bubble, (0., 0.), TouchPhase::Ended);
+    assert_eq!(replying(), None);
 }
 
 fn resize(cx: &mut HeadlessAppContext, host: &GpuiHost, window: WindowId, width: f32) {
@@ -312,12 +547,16 @@ fn main() {
         }
         return;
     };
+    react_and_reply();
     if preset == Preset::Adwaita {
         sidebar_selection();
     }
     for scheme in [Scheme::Light, Scheme::Dark] {
-        for (label, scene, size) in
-            SCENES.into_iter().chain(ADWAITA_SCENES.into_iter().filter(|_| preset == Preset::Adwaita))
+        let wanted = std::env::var("FRAME_SCENES").unwrap_or_default();
+        for (label, scene, size) in SCENES
+            .into_iter()
+            .chain(ADWAITA_SCENES.into_iter().filter(|_| preset == Preset::Adwaita))
+            .filter(|(label, ..)| wanted.is_empty() || wanted.split(',').any(|name| name == *label))
         {
             let text = nd_gpui::gpui_platform::current_platform(true).text_system();
             let mut cx = HeadlessAppContext::with_platform(
@@ -414,6 +653,21 @@ fn main() {
                     click(&mut cx, &host, window, at);
                     assert!(host.backend().menu_open(window), "the plus opened its menu");
                 }
+                Scene::MessageMenu | Scene::EmojiPicker => {
+                    let (guid, at) = from_alex(&host, window);
+                    react(&mut cx, &host, &guid, "\u{1F525}");
+                    right_click(&mut cx, &host, window, at);
+                    if matches!(scene, Scene::EmojiPicker) {
+                        let more = centre(&host, window, "tapback-more").expect("the button for the rest");
+                        click(&mut cx, &host, window, more);
+                        let animals = centre(&host, window, "emoji-tab-3").expect("the tabs are laid out");
+                        click(&mut cx, &host, window, animals);
+                    }
+                }
+                Scene::Pull => {
+                    let (_, at) = from_alex(&host, window);
+                    drag_two_fingers(&mut cx, &host, window, at, 80.);
+                }
                 Scene::Details => {
                     let title = if preset == Preset::MacOs { "chat-title" } else { "thread-identity" };
                     let at = centre(&host, window, title).expect("the title is laid out");
@@ -434,6 +688,8 @@ fn main() {
             // The video poster comes from ffmpeg on tokio, then decodes on the image workers.
             for _ in 0..10 {
                 std::thread::sleep(std::time::Duration::from_millis(100));
+                // GPUI's own animations, a Windows popover's entrance, go by its clock.
+                cx.advance_clock(std::time::Duration::from_millis(100));
                 draw(&mut cx, &host);
             }
             let capture = host.job(|app| app.capture(window)).expect("capture");

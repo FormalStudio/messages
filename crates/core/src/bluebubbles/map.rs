@@ -204,6 +204,9 @@ pub struct RawMessage {
     /// any other 2xxx/3xxx a macOS 15+ custom emoji tapback the server never decodes.
     #[serde(default, deserialize_with = "string_or_number")]
     pub associated_message_type: Option<String>,
+    /// The emoji of a custom tapback, which only a v2 server names.
+    #[serde(default, deserialize_with = "opt_string")]
+    pub associated_message_emoji: Option<String>,
     #[serde(default, deserialize_with = "opt_string")]
     pub expressive_send_style_id: Option<String>,
     #[serde(default, deserialize_with = "opt_string")]
@@ -243,6 +246,8 @@ pub struct RawServerInfo {
     pub private_api: bool,
     #[serde(default, deserialize_with = "bool_or_false")]
     pub helper_connected: bool,
+    #[serde(default, deserialize_with = "or_default")]
+    pub api_versions: Vec<u32>,
     #[serde(default, deserialize_with = "opt_string")]
     pub detected_icloud: Option<String>,
     #[serde(default, deserialize_with = "opt_string")]
@@ -473,12 +478,13 @@ fn parse_associated_message(raw: &RawMessage) -> (Option<Reaction>, Option<Strin
     };
     let offset = numeric - base;
     let named = (offset.fract() == 0.0).then(|| TapbackKind::NAMED.get(offset as usize).copied()).flatten();
+    let emoji = raw.associated_message_emoji.as_deref().filter(|emoji| !emoji.is_empty());
     let reaction = match named {
         Some(kind) => Reaction { target_guid, kind, emoji: None, removed },
         None => Reaction {
             target_guid,
             kind: TapbackKind::Emoji,
-            emoji: Some(extract_emoji(raw.text.as_deref().unwrap_or("")).unwrap_or("\u{2764}\u{FE0F}").to_owned()),
+            emoji: Some(emoji.or_else(|| extract_emoji(raw.text.as_deref()?)).unwrap_or("\u{2764}\u{FE0F}").to_owned()),
             removed,
         },
     };
@@ -951,6 +957,7 @@ pub fn to_server_info(raw: &RawServerInfo) -> ServerInfo {
         macos_version: Some(raw.os_version.clone()),
         private_api: raw.private_api,
         helper_connected: raw.helper_connected,
+        api_versions: raw.api_versions.clone(),
         icloud_account: raw.detected_icloud.clone().filter(|account| !account.is_empty()),
         imessage_account: raw.detected_imessage.clone().filter(|account| !account.is_empty()),
     }
@@ -1241,6 +1248,7 @@ mod tests {
                 macos_version: Some("14.5".into()),
                 private_api: true,
                 helper_connected: true,
+                api_versions: Vec::new(),
                 icloud_account: Some("user@icloud.com".into()),
                 imessage_account: None,
             }
@@ -1489,6 +1497,15 @@ mod tests {
     }
 
     // stickers
+
+    #[test]
+    fn a_named_emoji_wins_over_the_one_in_the_text() {
+        let raw = raw_message(json!({
+            "text": "Reacted to a message", "associatedMessageGuid": "p:0/message-guid-1", "associatedMessageType": "2006", "associatedMessageEmoji": "\u{1F9D1}\u{200D}\u{1F680}"
+        }));
+        let reaction = message(&raw, Some(DM_GUID)).reaction.unwrap();
+        assert_eq!((reaction.kind, reaction.emoji.as_deref()), (TapbackKind::Emoji, Some("\u{1F9D1}\u{200D}\u{1F680}")));
+    }
 
     #[test]
     fn maps_a_sticker_as_sticker_for_not_a_reaction_keeping_its_attachment() {
