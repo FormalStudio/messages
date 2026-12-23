@@ -44,6 +44,14 @@ fn or_default<'de, D: serde::Deserializer<'de>, T: Deserialize<'de> + Default>(d
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// The whole numbers of a list, without whatever else is in it.
+fn u32s<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<u32>, D::Error> {
+    Ok(match Option::<Value>::deserialize(deserializer)? {
+        Some(Value::Array(items)) => items.iter().filter_map(|item| u32::try_from(item.as_u64()?).ok()).collect(),
+        _ => Vec::new(),
+    })
+}
+
 /// A string field some builds send as something else; anything but a string reads as absent.
 fn opt_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
     Ok(match Option::<Value>::deserialize(deserializer)? {
@@ -246,7 +254,7 @@ pub struct RawServerInfo {
     pub private_api: bool,
     #[serde(default, deserialize_with = "bool_or_false")]
     pub helper_connected: bool,
-    #[serde(default, deserialize_with = "or_default")]
+    #[serde(default, deserialize_with = "u32s")]
     pub api_versions: Vec<u32>,
     #[serde(default, deserialize_with = "opt_string")]
     pub detected_icloud: Option<String>,
@@ -415,14 +423,17 @@ fn chat_service(chat_guid: &str, participants: Option<&[RawHandle]>) -> Service 
 }
 
 /// chat.db stores reaction and reply targets as `p:<part>/<guid>` or `bp:<guid>`.
-fn strip_guid_prefix(guid: &str) -> &str {
-    if let Some(rest) = guid.strip_prefix("p:") {
-        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-        if digits > 0 && rest.as_bytes().get(digits) == Some(&b'/') {
-            return &rest[digits + 1..];
-        }
+fn split_target(target: &str) -> (u32, &str) {
+    if let Some((part, guid)) = target.strip_prefix("p:").and_then(|rest| rest.split_once('/'))
+        && let Ok(part) = part.parse()
+    {
+        return (part, guid);
     }
-    guid.strip_prefix("bp:").unwrap_or(guid)
+    (0, target.strip_prefix("bp:").unwrap_or(target))
+}
+
+fn strip_guid_prefix(guid: &str) -> &str {
+    split_target(guid).1
 }
 
 fn named_reaction(name: &str) -> Option<TapbackKind> {
@@ -457,14 +468,15 @@ fn parse_associated_message(raw: &RawMessage) -> (Option<Reaction>, Option<Strin
     if kind.is_empty() || target.is_empty() {
         return (None, None);
     }
-    let target_guid = strip_guid_prefix(target).to_owned();
+    let (part, target_guid) = split_target(target);
+    let target_guid = target_guid.to_owned();
     if kind == "sticker" || kind == "1000" {
         return (None, Some(target_guid));
     }
     let removed = kind.starts_with('-');
     let name = if removed { &kind[1..] } else { kind };
     if let Some(named) = named_reaction(name) {
-        return (Some(Reaction { target_guid, kind: named, emoji: None, removed }), None);
+        return (Some(Reaction { target_guid, kind: named, emoji: None, removed, part }), None);
     }
     let Some(numeric) = js_number(name) else {
         return (None, None);
@@ -480,12 +492,13 @@ fn parse_associated_message(raw: &RawMessage) -> (Option<Reaction>, Option<Strin
     let named = (offset.fract() == 0.0).then(|| TapbackKind::NAMED.get(offset as usize).copied()).flatten();
     let emoji = raw.associated_message_emoji.as_deref().filter(|emoji| !emoji.is_empty());
     let reaction = match named {
-        Some(kind) => Reaction { target_guid, kind, emoji: None, removed },
+        Some(kind) => Reaction { target_guid, kind, emoji: None, removed, part },
         None => Reaction {
             target_guid,
             kind: TapbackKind::Emoji,
             emoji: Some(emoji.or_else(|| extract_emoji(raw.text.as_deref()?)).unwrap_or("\u{2764}\u{FE0F}").to_owned()),
             removed,
+            part,
         },
     };
     (Some(reaction), None)
@@ -749,7 +762,8 @@ pub fn to_parts(attributed_body: &Value, attachments: &[RawAttachment]) -> Optio
                 continue;
             }
             flush(&mut pending, &mut pending_part, &mut parts);
-            parts.push(MessagePart::Attachment { guid: transfer.to_owned() });
+            let part = attributes.get("__kIMMessagePartAttributeName").and_then(Value::as_u64).and_then(|part| u32::try_from(part).ok());
+            parts.push(MessagePart::Attachment { guid: transfer.to_owned(), part: part.unwrap_or(0) });
             continue;
         }
 
@@ -1079,7 +1093,7 @@ mod tests {
         let raw = raw_message(json!({ "guid": "reaction-guid-1", "text": "", "associatedMessageGuid": "p:0/message-guid-1", "associatedMessageType": "love" }));
         assert_eq!(
             message(&raw, Some(DM_GUID)).reaction,
-            Some(Reaction { target_guid: "message-guid-1".into(), kind: TapbackKind::Love, emoji: None, removed: false })
+            Some(Reaction { target_guid: "message-guid-1".into(), kind: TapbackKind::Love, emoji: None, removed: false, part: 0 })
         );
     }
 
@@ -1088,7 +1102,7 @@ mod tests {
         let raw = raw_message(json!({ "guid": "reaction-guid-2", "text": "", "associatedMessageGuid": "bp:message-guid-1", "associatedMessageType": "-love" }));
         assert_eq!(
             message(&raw, Some(DM_GUID)).reaction,
-            Some(Reaction { target_guid: "message-guid-1".into(), kind: TapbackKind::Love, emoji: None, removed: true })
+            Some(Reaction { target_guid: "message-guid-1".into(), kind: TapbackKind::Love, emoji: None, removed: true, part: 0 })
         );
     }
 
@@ -1233,6 +1247,27 @@ mod tests {
     }
 
     // toServerInfo
+
+    #[test]
+    fn an_api_version_that_is_no_number_is_left_out() {
+        for (sent, read) in [(json!([1, "beta", null, 2.5, -1, 2]), vec![1, 2]), (json!("2"), vec![]), (Value::Null, vec![])] {
+            let raw: RawServerInfo = serde_json::from_value(json!({ "server_version": "2.0.0", "private_api": true, "api_versions": sent })).unwrap();
+            let info = to_server_info(&raw);
+            assert_eq!((info.version.as_str(), info.private_api, info.api_versions), ("2.0.0", true, read));
+        }
+    }
+
+    #[test]
+    fn a_reaction_names_the_part_it_is_on() {
+        let part = |target: &str| {
+            let raw = raw_message(json!({ "associatedMessageGuid": target, "associatedMessageType": "love" }));
+            let reaction = message(&raw, None).reaction.unwrap();
+            (reaction.part, reaction.target_guid)
+        };
+        assert_eq!(part("p:2/m"), (2, "m".into()));
+        assert_eq!(part("bp:m"), (0, "m".into()));
+        assert_eq!(part("m"), (0, "m".into()));
+    }
 
     #[test]
     fn maps_the_server_metadata_response() {
@@ -1538,7 +1573,7 @@ mod tests {
         let raw = raw_message(json!({ "associatedMessageGuid": "p:0/message-guid-1", "associatedMessageType": "2003" }));
         assert_eq!(
             message(&raw, Some(DM_GUID)).reaction,
-            Some(Reaction { target_guid: "message-guid-1".into(), kind: TapbackKind::Laugh, emoji: None, removed: false })
+            Some(Reaction { target_guid: "message-guid-1".into(), kind: TapbackKind::Laugh, emoji: None, removed: false, part: 0 })
         );
     }
 
@@ -1547,7 +1582,7 @@ mod tests {
         let raw = raw_message(json!({ "text": "Reacted 🔥 to “hello there”", "associatedMessageGuid": "p:0/message-guid-1", "associatedMessageType": "2006" }));
         assert_eq!(
             message(&raw, Some(DM_GUID)).reaction,
-            Some(Reaction { target_guid: "message-guid-1".into(), kind: TapbackKind::Emoji, emoji: Some("🔥".into()), removed: false })
+            Some(Reaction { target_guid: "message-guid-1".into(), kind: TapbackKind::Emoji, emoji: Some("🔥".into()), removed: false, part: 0 })
         );
     }
 
@@ -1556,7 +1591,7 @@ mod tests {
         let raw = raw_message(json!({ "text": "Removed a 🔥 reaction from “hello there”", "associatedMessageGuid": "p:0/message-guid-1", "associatedMessageType": "3006" }));
         assert_eq!(
             message(&raw, Some(DM_GUID)).reaction,
-            Some(Reaction { target_guid: "message-guid-1".into(), kind: TapbackKind::Emoji, emoji: Some("🔥".into()), removed: true })
+            Some(Reaction { target_guid: "message-guid-1".into(), kind: TapbackKind::Emoji, emoji: Some("🔥".into()), removed: true, part: 0 })
         );
     }
 
@@ -1784,7 +1819,7 @@ mod tests {
         );
         assert_eq!(
             parts,
-            Some(vec![text_part(vec![run("before")]), MessagePart::Attachment { guid: "att-1".into() }, text_part(vec![run("after")])])
+            Some(vec![text_part(vec![run("before")]), MessagePart::Attachment { guid: "att-1".into(), part: 1 }, text_part(vec![run("after")])])
         );
     }
 

@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use messages_core::transport::ReactOptions;
 use nd_backend_gpui::{GpuiBackend, GpuiChrome, GpuiHost};
 use nd_gpui::gpui::{HeadlessAppContext, InputEvent, ScrollDelta, ScrollEvent, TouchPhase, point, px, size};
 use nd_theme::{OsTheme, Preset, Scheme, ThemeRegistry};
@@ -188,7 +189,7 @@ fn from_alex(host: &GpuiHost, window: WindowId) -> (String, Point) {
 fn react(cx: &mut HeadlessAppContext, host: &GpuiHost, guid: &str, glyph: &str) {
     let store = host.read(|app| messages::bridge::store(app).unwrap());
     let (kind, emoji) = messages_core::TapbackKind::for_emoji(glyph);
-    messages::rt::handle().block_on(store.react(ALEX, guid, kind, emoji.as_deref()));
+    messages::rt::handle().block_on(store.react(ALEX, guid, kind, ReactOptions { emoji, ..Default::default() }));
     refresh(cx, host);
 }
 
@@ -217,13 +218,15 @@ fn react_and_reply() {
     });
     let (host, window) = (&host, window.unwrap());
     settle(cx, host);
+    time.set(time.get() + 1.);
+    refresh(cx, host);
     let store = host.read(|app| messages::bridge::store(app).unwrap());
     let (guid, bubble) = from_alex(host, window);
     let expect = |cx: &mut HeadlessAppContext, glyph: Option<&str>| {
         let mine = || {
             let state = store.state();
             let message = state.find_message(ALEX, &guid).unwrap();
-            messages::reactions::mine(message)
+            messages::reactions::mine(message, 0)
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while mine().as_deref() != glyph {
@@ -256,15 +259,110 @@ fn react_and_reply() {
     expect(cx, None);
 
     // The keys: to the button for the rest, a search, and Return takes the first match.
+    let node = |id: &str| {
+        host.read(|app| {
+            let tree = app.semantic_window(window).unwrap();
+            tree.root.iter().find(|n| n.test_id.as_deref() == Some(id)).cloned()
+        })
+    };
+    let focused = || {
+        host.read(|app| {
+            let tree = app.semantic_window(window).unwrap();
+            tree.root.iter().find(|n| n.focused).and_then(|n| n.test_id.as_ref()).map(|id| id.to_string())
+        })
+        .unwrap_or_default()
+    };
     right_click(cx, host, window, bubble);
-    press(cx, host, window, "left enter");
+    press(cx, host, window, "left");
+    assert_eq!(focused(), "tapback-more", "the keys move the focus itself");
+    press(cx, host, window, "enter");
     assert!(centre(host, window, "emoji-search").is_some(), "more opens the picker");
     press(cx, host, window, "f i r e enter");
     expect(cx, Some("\u{1F525}"));
     right_click(cx, host, window, bubble);
-    assert!(quick().contains(&"tapback-\u{1F525}".to_owned()));
+    let fire = node("tapback-\u{1F525}").expect("the reaction of mine is in the quick row");
+    assert_eq!((fire.checked, node("tapback-love").unwrap().checked), (Some(true), Some(false)));
+    let menu_down = ["tapback-laugh", "menu-reactions", "menu-reply"];
+    for id in menu_down {
+        press(cx, host, window, "down");
+        assert_eq!(focused(), id);
+    }
     press(cx, host, window, "escape");
     assert!(centre(host, window, "message-popup").is_none());
+
+    // Every part of the picker is reached by Tab, and what is reached has the focus.
+    right_click(cx, host, window, bubble);
+    press(cx, host, window, "left enter");
+    let adwaita = std::env::var("ND_PRESET").unwrap() == "adwaita";
+    let (tab, other) = ("emoji-tab-0", "emoji-tab-1");
+    let grid = node("emoji-grid")
+        .unwrap()
+        .iter()
+        .filter_map(|n| n.test_id.as_ref())
+        .find(|id| *id != "emoji-grid")
+        .unwrap()
+        .to_string();
+    let order = if adwaita { [grid.as_str(), tab, "emoji-search"] } else { [tab, grid.as_str(), "emoji-search"] };
+    for id in order {
+        press(cx, host, window, "tab");
+        assert_eq!(focused(), id);
+    }
+    for id in order.iter().rev().skip(1).chain(["emoji-search"].iter()) {
+        press(cx, host, window, "shift-tab");
+        assert_eq!(focused(), *id);
+    }
+    press(cx, host, window, if adwaita { "shift-tab" } else { "tab" });
+    assert_eq!((focused().as_str(), node(tab).unwrap().selected), (tab, Some(true)));
+    press(cx, host, window, "right");
+    assert_eq!(
+        (focused().as_str(), node(tab).unwrap().selected, node(other).unwrap().selected),
+        (other, Some(false), Some(true))
+    );
+    // Far enough down for the cell to be drawn only once the grid has scrolled to it.
+    press(cx, host, window, if adwaita { "shift-tab" } else { "tab" });
+    press(cx, host, window, "down down down down down down down down down down down down right");
+    let far = node(&focused()).expect("a cell out of view takes the focus once it is there");
+    let (cell, body) = (far.bounds.unwrap(), bounds(host, window, "emoji-grid").unwrap());
+    assert!(
+        cell.origin.y >= body.origin.y - 1.
+            && cell.origin.y + cell.size.height <= body.origin.y + body.size.height + 1.,
+        "{cell:?} in {body:?}"
+    );
+    let glyph = far.test_id.unwrap().trim_start_matches("emoji-").to_owned();
+    press(cx, host, window, "space");
+    expect(cx, Some(&glyph));
+
+    // A space belongs to the search, and Down goes from it to the first match.
+    right_click(cx, host, window, bubble);
+    press(cx, host, window, "left enter");
+    press(cx, host, window, "u p space t h u m b s down");
+    assert_eq!(focused(), "emoji-\u{1F44D}");
+    press(cx, host, window, "up");
+    assert_eq!(focused(), "emoji-search");
+    press(cx, host, window, "escape");
+
+    // An open menu does what it shows, whatever has changed under it.
+    let like = |cx: &mut HeadlessAppContext| react(cx, host, &guid, "\u{1F44D}");
+    right_click(cx, host, window, bubble);
+    assert_eq!(node("tapback-like").unwrap().checked, Some(false));
+    let at = centre(host, window, "tapback-like").unwrap();
+    like(cx);
+    click(cx, host, window, at);
+    expect(cx, Some("\u{1F44D}"));
+
+    // It closes with the message it is about.
+    right_click(cx, host, window, bubble);
+    let sent = (**store.state().find_message(ALEX, &guid).unwrap()).clone();
+    let unsent = messages_core::Message { date_retracted: Some(messages::ui::now_ms()), ..sent.clone() };
+    let becomes = |cx: &mut HeadlessAppContext, message| {
+        store.apply_message(message, messages_core::store::Arrival::CatchUp);
+        refresh(cx, host);
+        time.set(time.get() + 1.);
+        settle(cx, host);
+    };
+    becomes(cx, unsent);
+    assert!(centre(host, window, "message-popup").is_none(), "an unsent message takes no reaction");
+    becomes(cx, sent);
 
     // A double click brings the reactions alone, a picture's menu its own commands under them.
     for _ in 0..2 {
@@ -284,17 +382,27 @@ fn react_and_reply() {
     press(cx, host, window, "escape");
 
     let replying = || store.state().replying_to.get(ALEX).cloned();
-    right_click(cx, host, window, bubble);
-    let reply = centre(host, window, "menu-reply").unwrap();
-    click(cx, host, window, reply);
-    assert_eq!(replying().as_deref(), Some(guid.as_str()));
-    let mut events = store.events();
-    store.set_replying_to(ALEX, None);
-    while let Ok(event) = events.try_recv() {
-        cx.update(|gcx| host.update(gcx, |app| messages::bridge::Bridge::deliver(app, Ok(event))));
+    for by_keys in [false, true] {
+        right_click(cx, host, window, bubble);
+        let reply = centre(host, window, "menu-reply").unwrap();
+        if by_keys {
+            while focused() != "menu-reply" {
+                press(cx, host, window, "down");
+            }
+            press(cx, host, window, "enter");
+        } else {
+            click(cx, host, window, reply);
+        }
+        assert_eq!(replying().as_deref(), Some(guid.as_str()), "by keys: {by_keys}");
+        let mut events = store.events();
+        store.set_replying_to(ALEX, None);
+        while let Ok(event) = events.try_recv() {
+            cx.update(|gcx| host.update(gcx, |app| messages::bridge::Bridge::deliver(app, Ok(event))));
+        }
+        time.set(time.get() + 1.);
+        settle(cx, host);
+        assert_eq!(from_alex(host, window).1, bubble, "the conversation is back where it was, by keys: {by_keys}");
     }
-    settle(cx, host);
-    assert_eq!(from_alex(host, window).1, bubble, "the conversation is back where it was");
 
     // Where the bubble's fill starts in the picture: its reported bounds leave the pull out.
     let left = |cx: &mut HeadlessAppContext| {
@@ -309,8 +417,11 @@ fn react_and_reply() {
     time.set(time.get() + 1.);
     settle(cx, host);
     let rest = left(cx);
+    // Longer than nd takes a lift for a fling after the last move.
+    let hold = || std::thread::sleep(std::time::Duration::from_millis(60));
     drag_two_fingers(cx, host, window, bubble, 40.);
     assert_eq!(left(cx), rest + 40., "the message follows the fingers");
+    hold();
     two_fingers(cx, host, window, bubble, (0., 0.), TouchPhase::Ended);
     assert_eq!(replying(), None, "too short a swipe does not reply");
     let spring_back = |cx: &mut HeadlessAppContext| {
@@ -326,9 +437,15 @@ fn react_and_reply() {
     assert!(part > rest && part < rest + 40., "it springs back: {part} from {rest}");
     drag_two_fingers(cx, host, window, bubble, -90.);
     assert_eq!(left(cx), rest, "nothing is to the left");
+    hold();
     two_fingers(cx, host, window, bubble, (0., 0.), TouchPhase::Ended);
     assert_eq!(replying(), None);
-    drag_two_fingers(cx, host, window, bubble, 90.);
+    drag_two_fingers(cx, host, window, bubble, 240.);
+    two_fingers(cx, host, window, bubble, (0., 0.), TouchPhase::Cancelled);
+    assert_eq!(replying(), None, "an interrupted swipe does not reply, however long");
+    spring_back(cx);
+    drag_two_fingers(cx, host, window, bubble, 240.);
+    hold();
     two_fingers(cx, host, window, bubble, (0., 0.), TouchPhase::Ended);
     assert_eq!(replying().as_deref(), Some(guid.as_str()));
     spring_back(cx);

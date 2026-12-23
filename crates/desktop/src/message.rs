@@ -12,7 +12,7 @@ use messages_core::image::{ImageSize, fit_inside};
 use messages_core::open::{TextSegment, split_links};
 use messages_core::{
     Attachment, Capabilities, DeliveryState, Message, MessagePart, RichRun, Service, TextEffect, can_answer,
-    delivery_state, handle_name, quick_reactions,
+    delivery_state, handle_name, quick_reactions, reaction_part,
 };
 use nd::components::ContextMenuRequested;
 use nd::components::media::{BUBBLE, bubble_corners};
@@ -277,7 +277,7 @@ pub fn blocks_of(message: &Message) -> Vec<Block> {
     let placed: HashSet<&str> = parts
         .iter()
         .filter_map(|part| match part {
-            MessagePart::Attachment { guid } => Some(guid.as_str()),
+            MessagePart::Attachment { guid, .. } => Some(guid.as_str()),
             MessagePart::Text { .. } => None,
         })
         .collect();
@@ -328,7 +328,7 @@ pub fn blocks_of(message: &Message) -> Vec<Block> {
     if !parts.is_empty() {
         for part in parts {
             match part {
-                MessagePart::Attachment { guid } => {
+                MessagePart::Attachment { guid, .. } => {
                     if in_grid(guid) {
                         continue;
                     }
@@ -441,7 +441,7 @@ pub fn menu_of(
     attachment: Option<&Attachment>,
     cx: &App,
 ) -> ContextMenu {
-    let menu = if reactions::PLATFORM_MENU { react_submenu(menu, data, props, cx) } else { menu };
+    let menu = if reactions::PLATFORM_MENU { react_submenu(menu, data, props, attachment, cx) } else { menu };
     let Some(attachment) = attachment else { return message_menu(menu, data, props) };
     let reference = AttachmentRef { at: at(data), attachment: attachment.guid.clone() };
     let menu = if can_reply(&data.message, &props.capabilities) {
@@ -456,20 +456,28 @@ pub fn menu_of(
 }
 
 /// React for a platform's own menu, which holds rows only.
-fn react_submenu(menu: ContextMenu, data: &MessageRowData, props: &RowProps, cx: &App) -> ContextMenu {
+fn react_submenu(
+    menu: ContextMenu,
+    data: &MessageRowData,
+    props: &RowProps,
+    attachment: Option<&Attachment>,
+    cx: &App,
+) -> ContextMenu {
     if !can_react(&data.message, &props.capabilities) {
         return menu;
     }
     let Some(store) = crate::bridge::store(cx) else { return menu };
-    let (at, mine) = (at(data), reactions::mine(&data.message));
+    let (at, part) = (at(data), reaction_part(&data.message, attachment.map(|a| a.guid.as_str())));
+    let mine = reactions::mine(&data.message, part);
     let any = props.capabilities.emoji_reactions;
     let mut react = Menu::new("React");
     for glyph in quick_reactions(&store.state().reaction_counts, any, mine.as_deref()) {
-        let item = MenuItem::action(format!("{glyph}  {}", reactions::name_of(&glyph)), reactions::react(&at, &glyph));
-        react = react.item(item.checked(mine.as_ref() == Some(&glyph)));
+        let action = reactions::react(&at, part, mine.as_deref(), &glyph);
+        let item = MenuItem::action(format!("{glyph}  {}", reactions::name_of(&glyph)), action.clone());
+        react = react.item(item.checked(action.remove));
     }
     if any {
-        react = react.item(MenuItem::separator()).item(MenuItem::action("Other Emoji\u{2026}", OpenEmoji(at)));
+        react = react.item(MenuItem::separator()).item(MenuItem::action("Other Emoji\u{2026}", OpenEmoji { at, part }));
     }
     menu.submenu(react).separator()
 }

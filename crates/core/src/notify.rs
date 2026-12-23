@@ -105,14 +105,14 @@ mod tests {
     #[test]
     fn a_removed_tapback_produces_no_notification() {
         let mut m = message("");
-        m.reaction = Some(Reaction { target_guid: "t1".to_owned(), kind: TapbackKind::Love, emoji: None, removed: true });
+        m.reaction = Some(Reaction { target_guid: "t1".to_owned(), kind: TapbackKind::Love, emoji: None, removed: true, part: 0 });
         assert_eq!(notification_body(&chat(false), &m, None), None);
     }
 
     #[test]
     fn a_tapback_quotes_the_target_message() {
         let mut m = message("");
-        m.reaction = Some(Reaction { target_guid: "t1".to_owned(), kind: TapbackKind::Love, emoji: None, removed: false });
+        m.reaction = Some(Reaction { target_guid: "t1".to_owned(), kind: TapbackKind::Love, emoji: None, removed: false, part: 0 });
         let target = message("Still on for Friday?");
         let body = notification_body(&chat(false), &m, Some(&target)).unwrap();
         assert!(body.contains("Alex reacted"));
@@ -133,7 +133,7 @@ mod tests {
         let body = notification_body(&chat(true), &pending, None).unwrap();
         assert!(body.ends_with(": Sent an attachment"), "{body}");
         let reaction = Message {
-            reaction: Some(Reaction { target_guid: "m1".to_owned(), kind: TapbackKind::Love, emoji: None, removed: false }),
+            reaction: Some(Reaction { target_guid: "m1".to_owned(), kind: TapbackKind::Love, emoji: None, removed: false, part: 0 }),
             ..message("")
         };
         assert!(notification_body(&chat(false), &reaction, Some(&pending)).unwrap().ends_with("to an attachment"));

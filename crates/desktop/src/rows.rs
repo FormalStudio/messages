@@ -510,7 +510,8 @@ mod tests {
     #[test]
     fn tapbacks_group_by_glyph_and_cap_at_three() {
         use messages_core::TapbackKind;
-        let tapback = |kind, from_me| Tapback { guid: String::new(), kind, emoji: None, from_me, sender: None };
+        let tapback =
+            |kind, from_me| Tapback { guid: String::new(), kind, emoji: None, from_me, sender: None, part: 0 };
         let groups = tapback_groups(&[
             tapback(TapbackKind::Love, false),
             tapback(TapbackKind::Love, true),

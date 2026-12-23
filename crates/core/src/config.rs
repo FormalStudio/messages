@@ -134,19 +134,17 @@ pub fn theme_file() -> PathBuf {
     config_dir().join("theme.json")
 }
 
-/// What is on disk, and nothing else.
-async fn read_stored_config(file: &Path) -> Config {
+/// What is on disk, and nothing else: the defaults where there is no file, and an error for one
+/// that is there and cannot be read.
+async fn read_stored_config(file: &Path) -> anyhow::Result<Config> {
     let bytes = match tokio::fs::read(file).await {
         Ok(bytes) => bytes,
-        Err(_) => return Config::default(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+        Err(error) => anyhow::bail!("cannot read {}: {error}", file.display()),
     };
-    match serde_json::from_slice(&bytes) {
-        Ok(config) => config,
-        Err(error) => {
-            tracing::warn!("config: cannot parse {}: {error}", file.display());
-            Config::default()
-        }
-    }
+    // serde's own message can quote the value it stumbled on, and the password is one.
+    serde_json::from_slice(&bytes)
+        .map_err(|error| anyhow::anyhow!("cannot parse {}, line {} column {}", file.display(), error.line(), error.column()))
 }
 
 fn apply_env(config: &mut Config, env: impl Fn(&str) -> Option<String>) {
@@ -175,15 +173,19 @@ fn apply_env(config: &mut Config, env: impl Fn(&str) -> Option<String>) {
 
 /// The file merged with the environment: MESSAGES_SERVER_URL + MESSAGES_SERVER_PASSWORD,
 /// MESSAGES_FONT, MESSAGES_DEMO=1, MESSAGES_AGENT_URL + MESSAGES_AGENT_TOKEN,
-/// MESSAGES_KLIPY_KEY, MESSAGES_CANARYLLM_KEY. An unparsable file logs and loads defaults.
+/// MESSAGES_KLIPY_KEY, MESSAGES_CANARYLLM_KEY. An unreadable file logs and loads defaults.
 pub async fn load_config() -> Config {
-    let mut config = read_stored_config(&config_file()).await;
+    let mut config = read_stored_config(&config_file()).await.unwrap_or_else(|error| {
+        tracing::warn!("config: {error}");
+        Config::default()
+    });
     apply_env(&mut config, env_value);
     config
 }
 
 /// Applies `update` to what is on disk (never to the env-merged config, so
-/// overrides are never written back) and writes it with mode 0600 in a 0700 dir.
+/// overrides are never written back) and writes it with mode 0600 in a 0700 dir. A file that
+/// cannot be read stays as it is, and the save fails.
 pub async fn save_config(update: impl FnOnce(&mut Config) + Send) -> anyhow::Result<Config> {
     // Each save reads the file first, so two at once would lose the earlier one's change.
     static SAVING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -192,7 +194,7 @@ pub async fn save_config(update: impl FnOnce(&mut Config) + Send) -> anyhow::Res
 }
 
 async fn save_config_at(file: &Path, update: impl FnOnce(&mut Config) + Send) -> anyhow::Result<Config> {
-    let mut config = read_stored_config(file).await;
+    let mut config = read_stored_config(file).await?;
     update(&mut config);
     let mut bytes = serde_json::to_vec_pretty(&config)?;
     bytes.push(b'\n');
@@ -257,7 +259,7 @@ mod tests {
         let counts = |likes: u32, fires: u32| HashMap::from([("👍".to_owned(), likes), ("🔥".to_owned(), fires)]);
         save_config_at(&file, |config| config.keep_reaction_counts(counts(3, 1))).await.unwrap();
         save_config_at(&file, |config| config.keep_reaction_counts(counts(2, 2))).await.unwrap();
-        assert_eq!(read_stored_config(&file).await.reaction_counts, counts(3, 2));
+        assert_eq!(read_stored_config(&file).await.unwrap().reaction_counts, counts(3, 2));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -279,8 +281,25 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
         }
-        std::fs::write(&file, b"{ broken").unwrap();
-        assert_eq!(read_stored_config(&file).await, Config::default());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cannot_be_read_is_never_written_over() {
+        let dir = std::env::temp_dir().join(format!("messages-broken-{}-{}", std::process::id(), fastrand::u64(..)));
+        let file = dir.join("config.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        for broken in [&br#"{"server":{"url":"u","password":"hunter2"},"#[..], br#"{"server":"hunter2"}"#, b""] {
+            std::fs::write(&file, broken).unwrap();
+            let error = save_config_at(&file, |config| config.font = Some("Inter".into())).await.unwrap_err().to_string();
+            assert!(error.contains("config.json") && !error.contains("hunter2"), "{error}");
+            assert_eq!(std::fs::read(&file).unwrap(), broken);
+        }
+        // Not a file at all, so reading it fails for another reason than that there is none.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(save_config_at(&file, |_| {}).await.is_err());
+        assert!(file.is_dir());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

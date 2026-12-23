@@ -79,8 +79,7 @@ message_actions!(
     NotifyAnyway,
     OpenThread,
     JumpTo,
-    OpenTapbacks,
-    OpenEmoji
+    OpenTapbacks
 );
 
 actions!(
@@ -91,6 +90,8 @@ actions!(
         PopupDown,
         PopupLeft,
         PopupRight,
+        PopupNext,
+        PopupPrevious,
         PopupPick,
         LightboxPrev,
         LightboxNext,
@@ -107,6 +108,18 @@ pub struct React {
     pub at: MessageRef,
     pub kind: TapbackKind,
     pub emoji: Option<String>,
+    /// The part of the message it goes on.
+    pub part: u32,
+    /// What the control showed it would do, however the message has changed since.
+    pub remove: bool,
+}
+
+/// Every emoji, to react with on that part of the message.
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = messages, no_json)]
+pub struct OpenEmoji {
+    pub at: MessageRef,
+    pub part: u32,
 }
 
 /// A message's context menu, at a point of its row.
@@ -228,7 +241,10 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("down", PopupDown, Some("MessagePopup")),
         KeyBinding::new("left", PopupLeft, Some("MessagePopup")),
         KeyBinding::new("right", PopupRight, Some("MessagePopup")),
+        KeyBinding::new("tab", PopupNext, Some("MessagePopup")),
+        KeyBinding::new("shift-tab", PopupPrevious, Some("MessagePopup")),
         KeyBinding::new("enter", PopupPick, Some("MessagePopup")),
+        KeyBinding::new("space", PopupPick, Some("MessagePopup")),
         KeyBinding::new("backspace", RemoveLastRecipient, Some("NewChatTo")),
     ]);
     cx.bind_keys(bindings);

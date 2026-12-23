@@ -16,7 +16,8 @@ use messages_core::conversations::{
     conversation_messages, conversation_typing,
 };
 use messages_core::{
-    Chat, ConnectionStatus, FocusStatus, Handle, Message, MessagesStore, Service, handle_name, quick_reactions,
+    Capabilities, Chat, ConnectionStatus, FocusStatus, Handle, Message, MessagesStore, Service, handle_name,
+    quick_reactions, reaction_part,
 };
 use nd::prelude::*;
 
@@ -39,28 +40,28 @@ const ENTER_SLACK_MS: i64 = 5000;
 /// How long after its first render a new row still mounts with the fade.
 const ENTER_WINDOW: f64 = 0.4;
 const ENTER: Duration = Duration::from_millis(180);
-/// How far a message is pulled before letting go of it replies.
-const REPLY_AT: f32 = 64.;
+/// The share of nd's page swipe past which it completes when the fingers lift, which replies.
+const REPLY_AT: f32 = 0.5;
+/// How far a pulled message stays under the fingers.
+const FOLLOW: f32 = 64.;
 /// How much of the pull past that still moves the message.
 const RESIST: f32 = 0.2;
 
-/// Where a message pulled `travel` to the right shows: under the fingers until letting go
-/// replies, held back after that.
+/// Where a message pulled `travel` to the right shows.
 fn pull(travel: f32) -> f32 {
-    travel.clamp(0., REPLY_AT) + (travel - REPLY_AT).max(0.) * RESIST
+    travel.clamp(0., FOLLOW) + (travel - FOLLOW).max(0.) * RESIST
 }
 
-/// How far the fingers went to the right, in a row `width` wide. nd reports it as a share of the
-/// row's width, on Linux of 400 at most.
-fn travel_of(event: &SwipePageEvent, width: f32) -> f32 {
-    let whole = if cfg!(target_os = "linux") { width.min(400.) } else { width };
-    if event.direction == SwipeDirection::Back { event.progress * whole } else { 0. }
+/// Whether what opened over a message under `opened` still says what can be done with it.
+fn still_offered(opened: &Capabilities, now: &Capabilities, message: Option<&Message>) -> bool {
+    opened == now && message.is_some_and(|m| message::can_react(m, now))
 }
 
 /// A message being pulled to reply to it, or springing back.
 struct Pull {
     key: String,
-    travel: f32,
+    /// How far of nd's page swipe the fingers are, to the right.
+    progress: f32,
     held: bool,
 }
 
@@ -70,6 +71,8 @@ struct Popup {
     /// The point of the row it hangs from; `None` for the bubble.
     at: Option<(f32, f32)>,
     view: Entity<MessagePopup>,
+    /// What the server took when it opened.
+    capabilities: Capabilities,
     /// Tells one from the next, so the row renders again.
     serial: u32,
 }
@@ -289,6 +292,11 @@ impl Thread {
         self.is_group = is_group;
         self.typing_who = chat.as_ref().and_then(|chat| chat.participants.first().cloned());
         self.fetch_media(&store, &messages, cx);
+        // What it offers may be gone by now: the message was unsent, or the server lost the means.
+        self.popup.take_if(|popup| {
+            let message = messages.iter().find(|m| m.guid == popup.message);
+            !still_offered(&popup.capabilities, &capabilities, message.map(|m| &**m))
+        });
         let props = PropsInput {
             primary: guid.clone(),
             is_group,
@@ -805,10 +813,11 @@ impl Thread {
     }
 
     /// Opens the quick reactions, or every emoji, over a message that can take one.
-    pub fn open_reactions(&mut self, guid: &str, page: Page, cx: &mut Context<Self>) {
+    pub fn open_reactions(&mut self, guid: &str, part: Option<u32>, page: Page, cx: &mut Context<Self>) {
         let Some((data, props)) = self.shown(guid) else { return };
         if message::can_react(&data.message, &props.capabilities) {
-            self.open_popup(&data, &props, page, None, Vec::new(), cx);
+            let part = part.unwrap_or_else(|| reaction_part(&data.message, None));
+            self.open_popup(&data, &props, part, page, None, Vec::new(), cx);
         }
     }
 
@@ -817,23 +826,27 @@ impl Thread {
         let attachment =
             menu.attachment.as_ref().and_then(|guid| data.message.attachments.iter().find(|a| a.guid == *guid));
         let items = message::menu_of(ContextMenu::default(), &data, &props, attachment, cx).items;
-        self.open_popup(&data, &props, Page::Menu, Some((menu.x, menu.y)), items, cx);
+        let part = reaction_part(&data.message, menu.attachment.as_deref());
+        self.open_popup(&data, &props, part, Page::Menu, Some((menu.x, menu.y)), items, cx);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_popup(
         &mut self,
         data: &MessageRowData,
         props: &RowProps,
+        part: u32,
         page: Page,
         at: Option<(f32, f32)>,
         items: Vec<MenuItem>,
         cx: &mut Context<Self>,
     ) {
         let Some(store) = bridge::store(cx) else { return };
-        let (mine, any_emoji) = (reactions::mine(&data.message), props.capabilities.emoji_reactions);
+        let (mine, any_emoji) = (reactions::mine(&data.message, part), props.capabilities.emoji_reactions);
         let counts = store.state().reaction_counts.clone();
         let offer = Offer {
             at: message::at(data),
+            part,
             quick: quick_reactions(&counts, any_emoji, mine.as_deref()),
             mine,
             any_emoji,
@@ -842,7 +855,13 @@ impl Thread {
         };
         self.popups += 1;
         let view = cx.new(|cx| MessagePopup::new(offer, page, cx));
-        self.popup = Some(Popup { message: data.message.guid.clone(), at, view, serial: self.popups });
+        self.popup = Some(Popup {
+            message: data.message.guid.clone(),
+            at,
+            view,
+            capabilities: props.capabilities,
+            serial: self.popups,
+        });
         cx.notify();
     }
 
@@ -861,15 +880,14 @@ impl Thread {
     }
 
     /// Follows the fingers with the message, and lets it spring back when they lift. True when
-    /// that replies to it: nd reports only whether its own, longer swipe was completed, so the
-    /// distance decides here.
+    /// that completed the swipe, which replies. nd says `Cancelled` for a swipe let go too early
+    /// and for one that was interrupted, so neither does.
     pub fn swiped(&mut self, key: &str, event: &SwipePageEvent, cx: &mut Context<Self>) -> bool {
-        let before = self.pull.take().filter(|pull| pull.key == key && pull.held);
         let held = matches!(event.phase, GesturePhase::Began | GesturePhase::Changed);
-        let travel = if held { travel_of(event, self.width.unwrap_or(0.)) } else { 0. };
-        self.pull = Some(Pull { key: key.to_owned(), travel, held });
+        let back = event.direction == SwipeDirection::Back;
+        self.pull = Some(Pull { key: key.to_owned(), progress: if held && back { event.progress } else { 0. }, held });
         self.list.invalidate(&key.to_owned(), cx);
-        !held && before.is_some_and(|pull| pull.travel >= REPLY_AT)
+        back && event.phase == GesturePhase::Ended
     }
 
     pub fn open_reply_thread(&mut self, guid: &str, cx: &mut Context<Self>) {
@@ -987,11 +1005,14 @@ impl Thread {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pull_now = self.pull.as_ref().filter(|pull| pull.key == key);
-        let travel = pull_now.map_or(0., |pull| pull.travel);
+        let progress = pull_now.map_or(0., |pull| pull.progress);
+        // nd's swipe is as long as the row is wide, on Linux 400 at most.
+        let width = self.width.unwrap_or(0.);
+        let travel = progress * if cfg!(target_os = "linux") { width.min(400.) } else { width };
         let motion =
             pull_now.map(|now| if now.held { Animation::linear(Duration::ZERO) } else { Animation::spring(0.3, 0.85) });
         let arrow = motion.map(|motion| {
-            let ink = if travel >= REPLY_AT { theme.accent } else { theme.text.secondary };
+            let ink = if progress > REPLY_AT { theme.accent } else { theme.text.secondary };
             div()
                 .absolute()
                 .top_0()
@@ -999,7 +1020,7 @@ impl Thread {
                 .left(px(18.))
                 .flex()
                 .items_center()
-                .opacity((travel / REPLY_AT).min(1.))
+                .opacity((progress / REPLY_AT).min(1.))
                 .animate(motion)
                 .child(icon(Icon::Reply, 20.).text_color(ink))
         });
@@ -1251,8 +1272,21 @@ mod tests {
     fn a_message_follows_the_fingers_until_letting_go_replies() {
         assert_eq!(pull(-30.), 0.);
         assert_eq!(pull(40.), 40.);
-        assert_eq!(pull(REPLY_AT), REPLY_AT);
-        assert_eq!(pull(REPLY_AT + 100.), REPLY_AT + 20.);
+        assert_eq!(pull(FOLLOW), FOLLOW);
+        assert_eq!(pull(FOLLOW + 100.), FOLLOW + 20.);
+    }
+
+    #[test]
+    fn what_is_open_over_a_message_closes_when_it_no_longer_holds() {
+        let named = Capabilities { reactions: true, ..Capabilities::default() };
+        let any = Capabilities { emoji_reactions: true, ..named };
+        let message = Message::default();
+        assert!(still_offered(&any, &any, Some(&message)));
+        assert!(!still_offered(&any, &named, Some(&message)), "the server no longer takes every emoji");
+        assert!(!still_offered(&any, &Capabilities::default(), Some(&message)));
+        assert!(!still_offered(&any, &any, None), "the message is gone");
+        let unsent = Message { date_retracted: Some(1), ..Message::default() };
+        assert!(!still_offered(&any, &any, Some(&unsent)));
     }
 
     #[test]

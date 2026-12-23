@@ -308,7 +308,7 @@ struct Seed {
 }
 
 fn tapback(guid: &str, kind: TapbackKind, sender: Option<&Handle>) -> Tapback {
-    Tapback { guid: guid.into(), kind, emoji: None, from_me: sender.is_none(), sender: sender.cloned() }
+    Tapback { guid: guid.into(), kind, emoji: None, from_me: sender.is_none(), sender: sender.cloned(), part: 0 }
 }
 
 fn seeds(p: &People, now: Millis) -> Vec<Seed> {
@@ -495,7 +495,7 @@ fn seeds(p: &People, now: Millis) -> Vec<Seed> {
                     m.attachments = vec![attachment("demo-att-4", "IMG_1042.HEIC", 1200, 800)];
                     m.parts = Some(vec![
                         MessagePart::Text { runs: vec![run("The roof terrace at sunset")] },
-                        MessagePart::Attachment { guid: "demo-att-4".into() },
+                        MessagePart::Attachment { guid: "demo-att-4".into(), part: 1 },
                         MessagePart::Text { runs: vec![run("And the same spot at 7am, nobody about")] },
                     ]);
                 }),
@@ -1103,7 +1103,7 @@ impl Transport for DemoTransport {
             from_me: true,
             date: now_ms(),
             service: chat.service,
-            reaction: Some(Reaction { target_guid: message_guid.into(), kind, emoji: options.emoji, removed: options.remove }),
+            reaction: Some(Reaction { target_guid: message_guid.into(), kind, emoji: options.emoji, removed: options.remove, part: options.part_index.unwrap_or(0) }),
             ..Message::default()
         };
         self.inner.later(250, move |inner| inner.push(reaction, false));

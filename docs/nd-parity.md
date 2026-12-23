@@ -74,7 +74,7 @@ The GPUI build stays the default until they close.
 - [x] Rows newer than open fade in (t3 `parity::real_a_new_row_fades_in`, frames); late tapbacks fade in (nd tier 2 `msg_gaps`)
 - [x] Timestamp column on hover (t3 `shots::real_hover_and_lightbox_video_are_captured`, shot)
 - [x] Swipe right to reply: the thread's leading row action with a full swipe, drawn as a bare arrow (t3 `shots::real_swipe_to_reply_and_back_is_captured`, a two-finger swipe posted at the HID tap, captured open, closing and after a full swipe that runs Reply)
-- [x] The same swipe on Linux and Windows: the message follows two fingers, letting go past 64 px replies, and it springs back (`Thread::pulled`; tier 2 `frame`, `react_and_reply`). nd's drawn row action commits only past half the row and parks open short of it
+- [x] The same swipe on Linux and Windows: the message follows two fingers, a completed page swipe replies (200 px of travel, half of a row narrower than 400, or a flick), and a cancelled one springs back (`Thread::swiped`; tier 2 `frame`, `react_and_reply`). nd reports a short release and a cancel alike, so neither replies, and an X11 driver that sends no scroll stop always ends in a cancel
 - [x] The action slides back whole: nd draws the row swipe in the table's row view instead of NSTableViewRowAction (which narrows the button as the row closes), so the arrow and its label slide with the row (recorded in the same t3, `shot-swipe-back.mov`)
 - [x] A click on a bubble leaves its row unhighlighted: the transcript has no selection (t3 shot `shot-swipe-clicked.png`)
 

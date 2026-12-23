@@ -39,7 +39,7 @@ use crate::gifs::{Gif, GifFavorite, merge_gif_favorites};
 use crate::locks::{InnerMutex, InnerRwLock, Outer};
 use crate::model::{
     Attachment, Capabilities, Chat, Contact, FocusStatus, Handle, Message, Millis, ScheduledMessage, ServerInfo, ServerMarks, Service, Tapback,
-    TapbackKind, capabilities_for, handle_name, tapback_glyph,
+    TapbackKind, capabilities_for, handle_name, takes_reaction, tapback_glyph,
 };
 use crate::transport::{
     AttachmentPathOptions, Cleared, ConnectionStatus, EditOptions, FaceTimeStatus, ListChatsOptions, LoadMessagesOptions, Page, ReactOptions, RowCursor,
@@ -544,7 +544,7 @@ fn merge_attachments(existing: &[Attachment], incoming: &[Attachment]) -> Vec<At
         .collect()
 }
 
-/// One person holds one tapback per message. A reaction replaces the author's
+/// One person holds one tapback per part of a message. A reaction replaces the author's
 /// earlier one, and a copy the server sends again replaces itself by guid,
 /// keeping the sender the first copy carried when the new one has none. Two
 /// senders the server left blank are never the same person.
@@ -564,7 +564,7 @@ fn merge_tapback(existing: &[Tapback], entry: Tapback, removed: bool) -> Vec<Tap
             }
         }
     };
-    let same = |item: &Tapback| item.guid == tapback.guid || same_author(item);
+    let same = |item: &Tapback| item.guid == tapback.guid || (item.part == tapback.part && same_author(item));
     if removed {
         return existing.iter().filter(|item| !(same(item) && item.kind == tapback.kind && item.emoji == tapback.emoji)).cloned().collect();
     }
@@ -581,6 +581,7 @@ struct PendingReaction {
     removed: bool,
     from_me: bool,
     sender: Option<Handle>,
+    part: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2995,31 +2996,55 @@ impl MessagesStore {
         self.inner.update(|state, events| self.inner.replace_message(state, events, message));
     }
 
-    /// Puts `target` back and reports `error`: the rollback every optimistic message action shares.
-    fn roll_back(&self, target: Arc<Message>, error: TransportError) {
+    /// Undoes an optimistic change and reports `error`. The message can have changed since, so
+    /// `undo` takes back only what the action itself did to it.
+    fn roll_back(&self, target: &Message, error: TransportError, undo: impl FnOnce(&mut Message)) {
         self.inner.update(|state, events| {
-            self.inner.replace_message(state, events, (*target).clone());
+            if let Some(current) = state.find_message(&target.chat_guid, &target.guid).cloned() {
+                let mut message = Arc::unwrap_or_clone(current);
+                undo(&mut message);
+                self.inner.replace_message(state, events, message);
+            }
             state.error = Some(error.to_string());
             push_event(events, StoreEvent::Error);
         });
     }
 
-    /// Port of `react`. Toggles my tapback optimistically, rolls back on failure. One that was
-    /// sent counts towards the quick row; one that was taken back does not.
-    pub async fn react(&self, chat_guid: &str, message_guid: &str, kind: TapbackKind, emoji: Option<&str>) {
+    /// Port of `react`. Puts my tapback on a part of the message or takes it off, at once, and
+    /// rolls back on failure. Nothing is sent when that is how it is already, or when the message
+    /// or the server no longer takes it. One that was sent counts towards the quick row; one that
+    /// was taken back does not.
+    pub async fn react(&self, chat_guid: &str, message_guid: &str, kind: TapbackKind, options: ReactOptions) {
         let Some(target) = self.find_message(chat_guid, message_guid) else { return };
-        let mine = target.tapbacks.iter().find(|item| item.from_me);
-        let remove = mine.is_some_and(|mine| mine.kind == kind && mine.emoji.as_deref() == emoji);
-        let mut tapbacks: Vec<Tapback> = target.tapbacks.iter().filter(|item| !item.from_me).cloned().collect();
+        let (remove, part, emoji) = (options.remove, options.part_index.unwrap_or(0), options.emoji.clone());
+        let is_mine = move |item: &Tapback| item.from_me && item.part == part;
+        let before = target.tapbacks.iter().position(is_mine);
+        let there = before.is_some_and(|at| target.tapbacks[at].kind == kind && target.tapbacks[at].emoji == emoji);
+        if there != remove || !takes_reaction(&target, kind, &self.inner.state.read().capabilities) {
+            return;
+        }
+        let placed = format!("temp-tapback-{}", next_temp_guid());
+        let mut tapbacks: Vec<Tapback> = target.tapbacks.iter().filter(|item| !is_mine(item)).cloned().collect();
         if !remove {
-            tapbacks.push(Tapback { guid: format!("temp-tapback-{}", now_ms()), kind, emoji: emoji.map(str::to_owned), from_me: true, sender: None });
+            tapbacks.push(Tapback { guid: placed.clone(), kind, emoji: emoji.clone(), from_me: true, sender: None, part });
         }
         self.replace_message(Message { tapbacks, ..(*target).clone() });
-        let options = ReactOptions { emoji: emoji.map(str::to_owned), remove, part_index: None };
         if let Err(error) = async { self.inner.transport.react(self.clear().await?, &target.chat_guid, message_guid, kind, options).await }.await {
-            self.roll_back(target, error);
+            self.roll_back(&target, error, |message| {
+                // Whatever took the place of this change since is newer than it.
+                let now = message.tapbacks.iter().position(is_mine);
+                if now.map(|at| message.tapbacks[at].guid.as_str()) != (!remove).then_some(placed.as_str()) {
+                    return;
+                }
+                if let Some(at) = now {
+                    message.tapbacks.remove(at);
+                }
+                if let Some(at) = before {
+                    message.tapbacks.insert(at.min(message.tapbacks.len()), target.tapbacks[at].clone());
+                }
+            });
         } else if !remove {
-            self.count_reaction(tapback_glyph(kind, emoji));
+            self.count_reaction(tapback_glyph(kind, emoji.as_deref()));
         }
     }
 
@@ -3037,20 +3062,26 @@ impl MessagesStore {
     /// Port of `edit`. backwardsCompatText is `Edited to “<text>”`.
     pub async fn edit(&self, chat_guid: &str, message_guid: &str, text: &str) {
         let Some(target) = self.find_message(chat_guid, message_guid) else { return };
-        self.replace_message(Message { text: text.to_owned(), date_edited: Some(now_ms()), ..(*target).clone() });
+        let edited = Some(now_ms());
+        self.replace_message(Message { text: text.to_owned(), date_edited: edited, ..(*target).clone() });
         let options = EditOptions { part_index: None, backwards_compat_text: Some(format!("Edited to \u{201C}{text}\u{201D}")) };
         match async { self.inner.transport.edit_message(self.clear().await?, &target.chat_guid, message_guid, text, options).await }.await {
             Ok(updated) => self.apply_message(updated, Arrival::Local),
-            Err(error) => self.roll_back(target, error),
+            Err(error) => self.roll_back(&target, error, |message| {
+                if message.text == text && message.date_edited == edited {
+                    (message.text, message.date_edited) = (target.text.clone(), target.date_edited);
+                }
+            }),
         }
     }
 
     /// Port of `unsend`.
     pub async fn unsend(&self, chat_guid: &str, message_guid: &str) {
         let Some(target) = self.find_message(chat_guid, message_guid) else { return };
-        self.replace_message(Message { date_retracted: Some(now_ms()), ..(*target).clone() });
+        let retracted = Some(now_ms());
+        self.replace_message(Message { date_retracted: retracted, ..(*target).clone() });
         if let Err(error) = async { self.inner.transport.unsend_message(self.clear().await?, &target.chat_guid, message_guid, None).await }.await {
-            self.roll_back(target, error);
+            self.roll_back(&target, error, |message| message.date_retracted = message.date_retracted.filter(|at| Some(*at) != retracted));
         }
     }
 
@@ -3059,7 +3090,7 @@ impl MessagesStore {
         let Some(target) = self.find_message(chat_guid, message_guid) else { return };
         self.replace_message(Message { notified: Some(true), ..(*target).clone() });
         if let Err(error) = async { self.inner.transport.notify_silenced(self.clear().await?, &target.chat_guid, message_guid).await }.await {
-            self.roll_back(target, error);
+            self.roll_back(&target, error, |message| message.notified = target.notified);
         }
     }
 
@@ -4100,7 +4131,7 @@ impl Inner {
         }
         match target {
             Some(target) => {
-                let tapback = Tapback { guid: message.guid.clone(), kind: reaction.kind, emoji: reaction.emoji.clone(), from_me: message.from_me, sender };
+                let tapback = Tapback { guid: message.guid.clone(), kind: reaction.kind, emoji: reaction.emoji.clone(), from_me: message.from_me, sender, part: reaction.part };
                 let tapbacks = merge_tapback(&target.tapbacks, tapback, reaction.removed);
                 self.replace_message(state, events, Message { tapbacks, ..(*target).clone() });
             }
@@ -4116,6 +4147,7 @@ impl Inner {
                     removed: reaction.removed,
                     from_me: message.from_me,
                     sender,
+                    part: reaction.part,
                 });
             }
         }
@@ -4327,7 +4359,7 @@ impl Inner {
                 let pending = self.private.lock().pending_reactions.remove(&incoming.guid);
                 let mut incoming = incoming;
                 for entry in pending.unwrap_or_default() {
-                    let tapback = Tapback { guid: entry.guid, kind: entry.kind, emoji: entry.emoji, from_me: entry.from_me, sender: entry.sender };
+                    let tapback = Tapback { guid: entry.guid, kind: entry.kind, emoji: entry.emoji, from_me: entry.from_me, sender: entry.sender, part: entry.part };
                     incoming.tapbacks = merge_tapback(&incoming.tapbacks, tapback, entry.removed);
                 }
                 let message = Arc::new(incoming);
@@ -4486,6 +4518,8 @@ mod tests {
         focus: FocusStatus,
         notify_calls: Vec<String>,
         notify_failure: Option<TransportError>,
+        react_calls: Vec<(TapbackKind, ReactOptions)>,
+        react_failure: Option<TransportError>,
         scheduled: Vec<ScheduledMessage>,
         scheduled_seq: u32,
         server_info: ServerInfo,
@@ -4571,6 +4605,8 @@ mod tests {
                 focus: FocusStatus::None,
                 notify_calls: Vec::new(),
                 notify_failure: None,
+                react_calls: Vec::new(),
+                react_failure: None,
                 scheduled: Vec::new(),
                 scheduled_seq: 0,
                 server_info: info(),
@@ -4848,8 +4884,10 @@ mod tests {
             Ok(())
         }
 
-        async fn react(&self, _: Cleared, _chat_guid: &str, _message_guid: &str, _kind: TapbackKind, _options: ReactOptions) -> TransportResult<()> {
-            Ok(())
+        async fn react(&self, _: Cleared, _chat_guid: &str, _message_guid: &str, kind: TapbackKind, options: ReactOptions) -> TransportResult<()> {
+            self.lock().react_calls.push((kind, options));
+            self.delay().await;
+            self.lock().react_failure.clone().map_or(Ok(()), Err)
         }
 
         async fn set_typing(&self, _chat_guid: &str, _typing: bool) -> TransportResult<()> {
@@ -7023,7 +7061,7 @@ mod tests {
                         assert_eq!(store.state().drafts["a"], "later");
                     }
                     "its end" => store.cancel_scheduled("1").await,
-                    "a tapback" => store.react("a", "mine", TapbackKind::Love, None).await,
+                    "a tapback" => store.react("a", "mine", TapbackKind::Love, ReactOptions::default()).await,
                     "an edit" => store.edit("a", "mine", "else").await,
                     "an unsend" => store.unsend("a", "mine").await,
                     "a notification" => store.notify_silenced("a", "mine").await,
@@ -7052,7 +7090,7 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
-        async fn a_reaction_goes_out_and_choosing_it_again_takes_it_back() {
+        async fn a_reaction_goes_out_and_comes_back_and_never_does_the_opposite() {
             let fixture = Fixture::new([]).await;
             (fixture.mac.lock().private_api, fixture.mac.lock().api_versions) = (true, vec![1, 2]);
             let store = fixture.store().await;
@@ -7061,12 +7099,17 @@ mod tests {
             store.handle(TransportEvent::Message(Message { guid: "theirs".into(), ..message("a", "hi", 1000, false) }));
             let mine = || store.state().find_message("a", "theirs").unwrap().tapbacks.iter().map(|item| (item.kind, item.emoji.clone())).collect::<Vec<_>>();
 
-            store.react("a", "theirs", TapbackKind::Like, None).await;
+            let fire = |remove| ReactOptions { emoji: Some("🔥".into()), remove, part_index: None };
+            store.react("a", "theirs", TapbackKind::Like, ReactOptions::default()).await;
             assert_eq!(mine(), [(TapbackKind::Like, None)]);
-            store.react("a", "theirs", TapbackKind::Emoji, Some("🔥")).await;
-            assert_eq!(mine(), [(TapbackKind::Emoji, Some("🔥".into()))]);
-            store.react("a", "theirs", TapbackKind::Emoji, Some("🔥")).await;
-            assert_eq!(mine(), []);
+            for _ in 0..2 {
+                store.react("a", "theirs", TapbackKind::Emoji, fire(false)).await;
+                assert_eq!(mine(), [(TapbackKind::Emoji, Some("🔥".into()))]);
+            }
+            for _ in 0..2 {
+                store.react("a", "theirs", TapbackKind::Emoji, fire(true)).await;
+                assert_eq!(mine(), []);
+            }
 
             let blank = |reaction: &str| json!({ "chatGuid": null, "selectedMessageGuid": null, "reaction": reaction });
             let with = |reaction: &str| json!({ "chatGuid": null, "selectedMessageGuid": null, "reaction": reaction, "emoji": "🔥" });
@@ -7076,16 +7119,16 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
-        async fn an_emoji_an_older_server_refuses_is_put_back_and_not_counted() {
+        async fn an_emoji_an_older_server_refuses_is_not_asked_of_it() {
             let fixture = Fixture::new([]).await;
             fixture.mac.lock().private_api = true;
             let store = fixture.store().await;
             assert!(store.state().capabilities.reactions && !store.state().capabilities.emoji_reactions);
             store.handle(TransportEvent::Chat(chat("a", 1000)));
             store.handle(TransportEvent::Message(Message { guid: "theirs".into(), ..message("a", "hi", 1000, false) }));
-            store.react("a", "theirs", TapbackKind::Emoji, Some("🔥")).await;
+            store.react("a", "theirs", TapbackKind::Emoji, ReactOptions { emoji: Some("🔥".into()), ..ReactOptions::default() }).await;
             assert!(store.state().find_message("a", "theirs").unwrap().tapbacks.is_empty());
-            assert!(store.state().error.is_some());
+            assert!(reactions(&fixture).is_empty());
             assert!(store.state().reaction_counts.is_empty());
             store.stop().await;
         }
@@ -8321,7 +8364,7 @@ mod tests {
             let store = paged(&transport).await;
             let mut events = store.events();
             let edited = Message { text: "edited".into(), date_edited: Some(now_ms()), ..history.clone() };
-            let reaction = Reaction { target_guid: history.guid.clone(), kind: TapbackKind::Love, emoji: None, removed: false };
+            let reaction = Reaction { target_guid: history.guid.clone(), kind: TapbackKind::Love, emoji: None, removed: false, part: 0 };
             let tapback = Message { reaction: Some(reaction), ..message("b", "loved", now_ms(), false) };
             let unseen = message("b", "stored a while ago", now_ms() - 30_000, false);
             for changed in [edited, tapback, unseen] {
@@ -8629,7 +8672,7 @@ mod tests {
             let mut events = store.events();
             let reaction = Message {
                 guid: "reaction-1".into(),
-                reaction: Some(Reaction { target_guid: target.guid.clone(), kind: TapbackKind::Love, emoji: None, removed: false }),
+                reaction: Some(Reaction { target_guid: target.guid.clone(), kind: TapbackKind::Love, emoji: None, removed: false, part: 0 }),
                 ..message("a", "", 950, true)
             };
             transport.emit(TransportEvent::Message(reaction));
@@ -8651,7 +8694,7 @@ mod tests {
             let group = Chat { is_group: true, participants: vec![handle("+15555550100"), handle("+15555550199")], ..chat("g", 1000) };
             let transport = FakeTransport::new(vec![group]);
             let said = Message { sender: Some(handle("+15555550100")), ..message("g", "hi", 10, false) };
-            let liked = Message { tapbacks: vec![Tapback { guid: "t".into(), kind: TapbackKind::Love, emoji: None, from_me: false, sender: Some(handle("+15555550100")) }], ..message("g", "ok", 20, true) };
+            let liked = Message { tapbacks: vec![Tapback { guid: "t".into(), kind: TapbackKind::Love, emoji: None, from_me: false, sender: Some(handle("+15555550100")), part: 0 }], ..message("g", "ok", 20, true) };
             transport.lock().messages.extend([said, liked]);
             let store = started(&transport, StoreOptions { warm_chats: Some(0), ..options() }).await;
             settle(&store).await;
@@ -9102,6 +9145,7 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn counts_what_was_reacted_with_and_not_what_was_taken_back() {
             let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            transport.lock().server_info = ServerInfo { api_versions: vec![1, 2], ..private_api() };
             let targets = [message("a", "one", 900, false), message("a", "two", 910, false)];
             transport.lock().messages.extend(targets.clone());
             let saved: Arc<Mutex<HashMap<String, u32>>> = Arc::default();
@@ -9110,13 +9154,94 @@ mod tests {
             let before = HashMap::from([("🔥".to_owned(), 2)]);
             let store = started(&transport, StoreOptions { reaction_counts: before, on_reaction_counts_change: Some(on_change), ..options() }).await;
             settle(&store).await;
-            store.react("a", &targets[0].guid, TapbackKind::Like, None).await;
-            store.react("a", &targets[1].guid, TapbackKind::Emoji, Some("🔥")).await;
-            store.react("a", &targets[1].guid, TapbackKind::Emoji, Some("🔥")).await;
+            store.react("a", &targets[0].guid, TapbackKind::Like, ReactOptions::default()).await;
+            for remove in [false, true] {
+                store.react("a", &targets[1].guid, TapbackKind::Emoji, ReactOptions { emoji: Some("🔥".into()), remove, part_index: None }).await;
+            }
             settle(&store).await;
             let counts = HashMap::from([("🔥".to_owned(), 3), ("👍".to_owned(), 1)]);
             assert_eq!(*saved.lock(), counts);
             assert_eq!(store.state().reaction_counts, counts);
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_failed_reaction_takes_back_only_itself() {
+            let transport = FakeTransport::new(vec![Chat { is_group: true, participants: vec![handle("x"), handle("y")], ..chat("a", 1000) }]);
+            transport.lock().server_info = private_api();
+            let target = message("a", "one", 900, false);
+            transport.lock().messages.push(target.clone());
+            let store = started(&transport, options()).await;
+            settle(&store).await;
+            let arrives = |guid: &str, kind: TapbackKind, from_me: bool| {
+                let reaction = Reaction { target_guid: target.guid.clone(), kind, emoji: None, removed: false, part: 0 };
+                let sender = (!from_me).then(|| handle(guid));
+                transport.emit(TransportEvent::Message(Message { guid: guid.into(), reaction: Some(reaction), sender, ..message("a", "", 950, from_me) }));
+            };
+            let now = || store.state().find_message("a", &target.guid).unwrap().tapbacks.iter().map(|item| (item.kind, item.from_me)).collect::<Vec<_>>();
+            store.react("a", &target.guid, TapbackKind::Like, ReactOptions::default()).await;
+            {
+                let mut fake = transport.lock();
+                (fake.action_delay_ms, fake.react_failure) = (500, Some(TransportError::Network("helper is gone".into())));
+            }
+            let during = |guid: &'static str, kind, from_me| {
+                let arrives = &arrives;
+                async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    arrives(guid, kind, from_me);
+                }
+            };
+
+            // Someone else reacts while mine is on its way, both when it goes on and when it comes off.
+            tokio::join!(store.react("a", &target.guid, TapbackKind::Love, ReactOptions::default()), during("x", TapbackKind::Laugh, false));
+            assert_eq!(now(), [(TapbackKind::Like, true), (TapbackKind::Laugh, false)]);
+            assert_eq!(store.state().error.as_deref(), Some("helper is gone"));
+            tokio::join!(store.react("a", &target.guid, TapbackKind::Like, ReactOptions { remove: true, ..ReactOptions::default() }), during("y", TapbackKind::Question, false));
+            assert_eq!(now(), [(TapbackKind::Like, true), (TapbackKind::Laugh, false), (TapbackKind::Question, false)]);
+
+            // The server has it after all: what it says outlives the answer that got lost.
+            tokio::join!(store.react("a", &target.guid, TapbackKind::Love, ReactOptions::default()), during("mine", TapbackKind::Love, true));
+            assert_eq!(now(), [(TapbackKind::Laugh, false), (TapbackKind::Question, false), (TapbackKind::Love, true)]);
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn nothing_is_sent_for_an_unsent_message_or_without_the_capability() {
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            transport.lock().server_info = private_api();
+            let target = message("a", "one", 900, false);
+            transport.lock().messages.push(target.clone());
+            let store = started(&transport, options()).await;
+            settle(&store).await;
+            transport.emit(TransportEvent::Server(info()));
+            settle(&store).await;
+            store.react("a", &target.guid, TapbackKind::Like, ReactOptions::default()).await;
+            transport.emit(TransportEvent::Server(private_api()));
+            transport.emit(TransportEvent::Message(Message { date_retracted: Some(960), ..target.clone() }));
+            settle(&store).await;
+            store.react("a", &target.guid, TapbackKind::Like, ReactOptions::default()).await;
+            assert!(transport.lock().react_calls.is_empty());
+            assert!(store.state().find_message("a", &target.guid).unwrap().tapbacks.is_empty());
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn each_part_of_a_message_holds_a_reaction_of_its_own() {
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            transport.lock().server_info = private_api();
+            let target = message("a", "one", 900, false);
+            transport.lock().messages.push(target.clone());
+            let store = started(&transport, options()).await;
+            settle(&store).await;
+            let on = |part, remove| ReactOptions { emoji: None, remove, part_index: Some(part) };
+            store.react("a", &target.guid, TapbackKind::Love, on(0, false)).await;
+            store.react("a", &target.guid, TapbackKind::Love, on(2, false)).await;
+            store.react("a", &target.guid, TapbackKind::Love, on(1, true)).await;
+            store.react("a", &target.guid, TapbackKind::Love, on(2, true)).await;
+            let sent: Vec<_> = transport.lock().react_calls.iter().map(|(_, options)| (options.part_index, options.remove)).collect();
+            assert_eq!(sent, [(Some(0), false), (Some(2), false), (Some(2), true)]);
+            let parts: Vec<u32> = store.state().find_message("a", &target.guid).unwrap().tapbacks.iter().map(|item| item.part).collect();
+            assert_eq!(parts, [0]);
             store.stop().await;
         }
 
@@ -9130,7 +9255,7 @@ mod tests {
 
             let reaction = Message {
                 guid: "reaction-1".into(),
-                reaction: Some(Reaction { target_guid: target.guid.clone(), kind: TapbackKind::Emoji, emoji: Some("🔥".into()), removed: false }),
+                reaction: Some(Reaction { target_guid: target.guid.clone(), kind: TapbackKind::Emoji, emoji: Some("🔥".into()), removed: false, part: 0 }),
                 ..message("a", "", 950, false)
             };
             transport.emit(TransportEvent::Message(Message { sender: None, ..reaction.clone() }));
@@ -9141,7 +9266,7 @@ mod tests {
             let tapbacks = store.state().find_message("a", &target.guid).unwrap().tapbacks.clone();
             assert_eq!(
                 tapbacks,
-                [Tapback { guid: "reaction-1".into(), kind: TapbackKind::Emoji, emoji: Some("🔥".into()), from_me: false, sender: Some(handle("a")) }]
+                [Tapback { guid: "reaction-1".into(), kind: TapbackKind::Emoji, emoji: Some("🔥".into()), from_me: false, sender: Some(handle("a")), part: 0 }]
             );
             store.stop().await;
         }
@@ -9155,7 +9280,7 @@ mod tests {
             let store = started(&transport, options()).await;
             settle(&store).await;
 
-            let detail = Reaction { target_guid: target.guid.clone(), kind: TapbackKind::Love, emoji: None, removed: false };
+            let detail = Reaction { target_guid: target.guid.clone(), kind: TapbackKind::Love, emoji: None, removed: false, part: 0 };
             let reaction = |guid: &str, date: Millis, sender: Option<&str>, removed: bool| Message {
                 guid: guid.into(),
                 reaction: Some(Reaction { removed, ..detail.clone() }),
@@ -9180,7 +9305,7 @@ mod tests {
             let target = message("a", "late", 900, false);
             let early = Message {
                 guid: "reaction-early".into(),
-                reaction: Some(Reaction { target_guid: target.guid.clone(), kind: TapbackKind::Like, emoji: None, removed: false }),
+                reaction: Some(Reaction { target_guid: target.guid.clone(), kind: TapbackKind::Like, emoji: None, removed: false, part: 0 }),
                 ..message("a", "", 950, false)
             };
             transport.emit(TransportEvent::Message(early));

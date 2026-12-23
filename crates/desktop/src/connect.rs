@@ -80,7 +80,12 @@ pub fn connect(url: String, password: String, demo: bool, cx: &mut App) {
                 config.demo = false;
             }
         }),
-        |_, cx| crate::root::settings_changed(cx),
+        |saved, cx| {
+            if let Err(error) = saved {
+                crate::root::with_root(cx, |root, cx| root.report(format!("Not saved: {error}"), cx));
+            }
+            crate::root::settings_changed(cx);
+        },
     );
 }
 

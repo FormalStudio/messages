@@ -120,6 +120,9 @@ pub struct Tapback {
     pub from_me: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender: Option<Handle>,
+    /// The part of the message it is on.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub part: u32,
 }
 
 /// What an attachment the server gave no type for is called. Every consumer reads `mime` as a string.
@@ -131,6 +134,10 @@ fn unknown_mime() -> String {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -202,7 +209,12 @@ pub struct RichRun {
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum MessagePart {
     Text { runs: Vec<RichRun> },
-    Attachment { guid: String },
+    Attachment {
+        guid: String,
+        /// Its index on the server, which counts parts that are not shown here too.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        part: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -252,6 +264,8 @@ pub struct Reaction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emoji: Option<String>,
     pub removed: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub part: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -539,6 +553,24 @@ pub fn can_answer(message: &Message) -> bool {
         && !matches!(delivery_state(message), DeliveryState::Failed | DeliveryState::Sending)
 }
 
+/// Whether `kind` can be put on the message, or taken off it.
+pub fn takes_reaction(message: &Message, kind: TapbackKind, capabilities: &Capabilities) -> bool {
+    capabilities.reactions && (kind != TapbackKind::Emoji || capabilities.emoji_reactions) && can_answer(message)
+}
+
+/// The part of the message a reaction goes on: the attachment's, or for the message as a whole
+/// the one that already has a reaction of mine, else the first.
+pub fn reaction_part(message: &Message, attachment: Option<&str>) -> u32 {
+    match attachment {
+        Some(wanted) => message.parts.iter().flatten().find_map(|part| match part {
+            MessagePart::Attachment { guid, part } if guid == wanted => Some(*part),
+            _ => None,
+        }),
+        None => message.tapbacks.iter().find(|item| item.from_me).map(|item| item.part),
+    }
+    .unwrap_or(0)
+}
+
 pub fn is_visible_message(message: &Message) -> bool {
     message.reaction.is_none()
 }
@@ -607,6 +639,15 @@ mod tests {
         ] {
             assert!(!can_answer(&message), "{message:?}");
         }
+    }
+
+    #[test]
+    fn a_reaction_goes_on_the_attachments_part_or_where_mine_is_already() {
+        let photo = |guid: &str, part| MessagePart::Attachment { guid: guid.into(), part };
+        let mut message = Message { parts: Some(vec![photo("one", 1), photo("two", 3)]), ..Message::default() };
+        assert_eq!((reaction_part(&message, Some("two")), reaction_part(&message, Some("gone")), reaction_part(&message, None)), (3, 0, 0));
+        message.tapbacks = vec![Tapback { guid: "t".into(), kind: TapbackKind::Love, emoji: None, from_me: true, sender: None, part: 1 }];
+        assert_eq!((reaction_part(&message, Some("two")), reaction_part(&message, None)), (3, 1));
     }
 
     #[test]

@@ -257,9 +257,9 @@ mod tests {
     fn renders_tapbacks_as_a_trailing_count_list() {
         let mut m = message("shipped");
         m.tapbacks = vec![
-            Tapback { guid: "t1".to_owned(), kind: TapbackKind::Love, emoji: None, from_me: true, sender: None },
-            Tapback { guid: "t2".to_owned(), kind: TapbackKind::Love, emoji: None, from_me: false, sender: Some(ben()) },
-            Tapback { guid: "t3".to_owned(), kind: TapbackKind::Like, emoji: None, from_me: false, sender: Some(ben()) },
+            Tapback { guid: "t1".to_owned(), kind: TapbackKind::Love, emoji: None, from_me: true, sender: None, part: 0 },
+            Tapback { guid: "t2".to_owned(), kind: TapbackKind::Love, emoji: None, from_me: false, sender: Some(ben()), part: 0 },
+            Tapback { guid: "t3".to_owned(), kind: TapbackKind::Like, emoji: None, from_me: false, sender: Some(ben()), part: 0 },
         ];
         let markdown = format_conversation_markdown(&chat(false, None), &[alex()], &[Arc::new(m)]);
         assert!(markdown.contains("**Alex Rivera** 09:15  shipped (\u{2764}\u{FE0F} 2, \u{1F44D} 1)"));

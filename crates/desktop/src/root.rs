@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use messages_core::config::Config;
 use messages_core::conversations::{conversation_chats, conversation_messages};
-use messages_core::transport::{ConnectionStatus, TransportKind};
-use messages_core::{MessagesStore, StoreOptions, can_answer, chat_title};
+use messages_core::transport::{ConnectionStatus, ReactOptions, TransportKind};
+use messages_core::{MessagesStore, StoreOptions, can_answer, chat_title, reaction_part};
 use nd::prelude::*;
 
 use crate::actions::*;
@@ -304,11 +304,7 @@ impl Root {
             return;
         }
         let Some(chat) = self.selected() else {
-            match self.store() {
-                Some(store) => store.report(NO_CONVERSATION.to_owned()),
-                None => self.show_toast(NO_CONVERSATION.to_owned(), cx),
-            }
-            cx.notify();
+            self.report(NO_CONVERSATION.to_owned(), cx);
             return;
         };
         self.composer.update(cx, |composer, cx| composer.stage_files_in(&chat, paths, cx));
@@ -356,10 +352,15 @@ impl Root {
                 .into_iter()
                 .rev()
                 .find(|m| !m.from_me && m.group_event.is_none() && can_answer(m))
-                .map(|m| (m.chat_guid.clone(), m.guid.clone()))
+                .map(|m| {
+                    let part = reaction_part(&m, None);
+                    let remove = m.tapbacks.iter().any(|t| t.from_me && t.part == part && t.kind == kind);
+                    let options = ReactOptions { emoji: None, remove, part_index: (part > 0).then_some(part) };
+                    (m.chat_guid.clone(), m.guid.clone(), options)
+                })
         };
-        if let Some((chat, message)) = target {
-            crate::rt::detach(async move { store.react(&chat, &message, kind, None).await });
+        if let Some((chat, message, options)) = target {
+            crate::rt::detach(async move { store.react(&chat, &message, kind, options).await });
         }
     }
 
@@ -367,8 +368,10 @@ impl Root {
     fn sync_toast(&mut self, cx: &mut Context<Self>) {
         let error = self.store().and_then(|store| store.state().error.clone());
         let Some(raw) = error else {
-            // Shown without a store too, so no store has it as its error.
-            self.toast.take_if(|(shown, _)| shown != NO_CONVERSATION);
+            // What is shown without a store is no store's error, and goes by itself.
+            if self.store().is_some() {
+                self.toast = None;
+            }
             return;
         };
         if self.toast.as_ref().is_some_and(|(shown, _)| *shown == raw) {
@@ -376,6 +379,15 @@ impl Root {
         }
         tracing::warn!("transport: {raw}");
         self.show_toast(raw, cx);
+    }
+
+    /// Shows `raw` as the store's error, or without a store on its own.
+    pub fn report(&mut self, raw: String, cx: &mut Context<Self>) {
+        match self.store() {
+            Some(store) => store.report(raw),
+            None => self.show_toast(raw, cx),
+        }
+        cx.notify();
     }
 
     fn show_toast(&mut self, raw: String, cx: &mut Context<Self>) {
@@ -477,11 +489,11 @@ impl Root {
         }))
         .on_action(cx.listener(|this, OpenTapbacks(at): &OpenTapbacks, _, cx| {
             let guid = at.message.clone();
-            this.thread.update(cx, |thread, cx| thread.open_reactions(&guid, Page::Quick, cx));
+            this.thread.update(cx, |thread, cx| thread.open_reactions(&guid, None, Page::Quick, cx));
         }))
-        .on_action(cx.listener(|this, OpenEmoji(at): &OpenEmoji, _, cx| {
-            let guid = at.message.clone();
-            this.thread.update(cx, |thread, cx| thread.open_reactions(&guid, Page::Emoji, cx));
+        .on_action(cx.listener(|this, OpenEmoji { at, part }: &OpenEmoji, _, cx| {
+            let (guid, part) = (at.message.clone(), Some(*part));
+            this.thread.update(cx, |thread, cx| thread.open_reactions(&guid, part, Page::Emoji, cx));
         }))
         .on_action(cx.listener(|this, menu: &OpenMessageMenu, _, cx| {
             let menu = menu.clone();
@@ -496,8 +508,9 @@ impl Root {
         }))
         .on_action(cx.listener(|this, action: &React, _, _| {
             if let Some(store) = this.store().cloned() {
-                let React { at, kind, emoji } = action.clone();
-                crate::rt::detach(async move { store.react(&at.chat, &at.message, kind, emoji.as_deref()).await });
+                let React { at, kind, emoji, part, remove } = action.clone();
+                let options = ReactOptions { emoji, remove, part_index: (part > 0).then_some(part) };
+                crate::rt::detach(async move { store.react(&at.chat, &at.message, kind, options).await });
             }
         }))
         .on_action(cx.listener(|this, OpenAttachment(r): &OpenAttachment, _, cx| {
@@ -706,6 +719,15 @@ impl Root {
     }
 }
 
+/// Saves in the background what the store hands over.
+fn save(update: impl FnOnce(&mut Config) + Send + 'static) {
+    tokio::spawn(async move {
+        if let Err(error) = messages_core::config::save_config(update).await {
+            tracing::warn!("config: not saved: {error}");
+        }
+    });
+}
+
 /// `after` is the store the new one replaces: both have the one outbox and the one cache file.
 pub fn build_store(config: &Config, runtime: tokio::runtime::Handle, after: Option<MessagesStore>) -> MessagesStore {
     let http = reqwest::Client::new();
@@ -731,17 +753,17 @@ pub fn build_store(config: &Config, runtime: tokio::runtime::Handle, after: Opti
     let on_prefs_change: Option<messages_core::store::PrefsCallback> =
         Some(std::sync::Arc::new(|chats: &std::collections::HashMap<String, messages_core::agent::ChatPrefs>| {
             let chats = chats.clone();
-            tokio::spawn(messages_core::config::save_config(move |config| config.chats = chats));
+            save(move |config| config.chats = chats);
         }));
     let on_gif_favorites_change: Option<messages_core::store::GifFavoritesCallback> =
         Some(std::sync::Arc::new(|favorites: &std::collections::HashMap<String, messages_core::gifs::GifFavorite>| {
             let favorites = favorites.clone();
-            tokio::spawn(messages_core::config::save_config(move |config| config.gif_favorites = Some(favorites)));
+            save(move |config| config.gif_favorites = Some(favorites));
         }));
     let on_reaction_counts_change: Option<messages_core::store::ReactionCountsCallback> = (!config.demo).then(|| {
         std::sync::Arc::new(|counts: &std::collections::HashMap<String, u32>| {
             let counts = counts.clone();
-            tokio::spawn(messages_core::config::save_config(move |config| config.keep_reaction_counts(counts)));
+            save(move |config| config.keep_reaction_counts(counts));
         }) as _
     });
     let options = StoreOptions {
