@@ -192,6 +192,9 @@ impl Composer {
     }
 
     fn change(&mut self, event: &ComposerEvent, cx: &mut Context<Self>) {
+        if matches!(event, ComposerEvent::Files(_) | ComposerEvent::Images(_)) && !self.takes_files(cx) {
+            return;
+        }
         self.draft.apply(event);
         if let ComposerEvent::Images(_) = event {
             self.save_pasted(cx);
@@ -206,6 +209,18 @@ impl Composer {
         cx.notify();
     }
 
+    /// Whether the server sends files. Says why when it does not.
+    fn takes_files(&self, cx: &App) -> bool {
+        let Some(store) = bridge::store(cx) else { return true };
+        let refused = {
+            let state = store.state();
+            (!state.capabilities.send_files).then(|| state.off_message("Sending files"))
+        };
+        let takes = refused.is_none();
+        refused.into_iter().for_each(|why| store.report(why));
+        takes
+    }
+
     fn stage_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         self.draft.apply(&ComposerEvent::Files(paths));
         cx.notify();
@@ -215,6 +230,9 @@ impl Composer {
     /// open one any more.
     pub fn stage_files_in(&mut self, chat: &str, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let Some(store) = bridge::store(cx) else { return };
+        if !self.takes_files(cx) {
+            return;
+        }
         let conversation = |chat: &str| conversation_guid(&store.state().grouping, chat).to_owned();
         let chat = conversation(chat);
         if self.chat.as_deref().map(conversation).as_ref() == Some(&chat) {
@@ -263,6 +281,14 @@ impl Composer {
         let (Some(store), Some(chat)) = (bridge::store(cx), self.chat.clone()) else { return };
         let editing = store.state().editing.get(&chat).cloned();
         if editing.is_none() && !self.all_saved() {
+            return;
+        }
+        let refused = {
+            let state = store.state();
+            (editing.is_none() && !state.capabilities.send_text).then(|| state.off_message("Sending messages"))
+        };
+        if let Some(why) = refused {
+            store.report(why);
             return;
         }
         let Some(out) = self.draft.apply(&ComposerEvent::Send) else { return };
@@ -375,7 +401,7 @@ impl Composer {
     }
 
     fn paste_attachments(&mut self, cx: &mut Context<Self>) {
-        let Some(chat) = self.chat.clone() else { return };
+        let Some(chat) = self.chat.clone().filter(|_| self.takes_files(cx)) else { return };
         let id = self.await_files(cx);
         let pasted = messages_core::clipboard::clipboard_attachments(self.dir.clone());
         crate::rt::spawn_for(cx.weak_entity(), pasted, move |this, pasted, cx| {
@@ -635,7 +661,7 @@ impl Composer {
     }
 
     fn choose_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(chat) = self.chat.clone() else { return };
+        let Some(chat) = self.chat.clone().filter(|_| self.takes_files(cx)) else { return };
         let id = self.await_files(cx);
         let dialog = OpenDialog::file().multiple().title("Attach Files");
         let weak = cx.weak_entity();
@@ -658,7 +684,11 @@ impl Composer {
         let state = store.state();
         let sms = self.chat.as_deref().and_then(|c| state.chat(c)).is_some_and(|c| c.service != Service::IMessage);
         let editing = self.chat.as_ref().is_some_and(|c| state.editing.contains_key(c));
-        (self.klipy.is_some(), state.capabilities.effects && !sms && !editing, can_schedule)
+        (
+            self.klipy.is_some() && state.capabilities.send_files,
+            state.capabilities.effects && !sms && !editing,
+            can_schedule,
+        )
     }
 
     /// The "+": a menu over the button, one row per thing to add, each opening its panel beside the
@@ -666,10 +696,15 @@ impl Composer {
     /// MenuFlyout, libadwaita's popover menu).
     fn plus_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (klipy, effects, can_schedule) = self.plus_offers(cx);
-        let mut menu = ContextMenu::default()
-            .above()
-            .show_icons()
-            .entry(MenuItem::action("Photos and Files\u{2026}", ChooseFiles).icon(Icon::Image));
+        let files = bridge::store(cx).is_none_or(|store| store.state().capabilities.send_files);
+        if !files && !effects && !can_schedule {
+            self.takes_files(cx);
+            return;
+        }
+        let mut menu = ContextMenu::default().above().show_icons();
+        if files {
+            menu = menu.entry(MenuItem::action("Photos and Files\u{2026}", ChooseFiles).icon(Icon::Image));
+        }
         if klipy {
             menu = menu.entry(MenuItem::action("GIFs", ShowGifs).icon(Icon::Smile));
         }
@@ -680,8 +715,10 @@ impl Composer {
             let label = if self.effect.is_some() { "Message Effects \u{2022}" } else { "Message Effects" };
             menu = menu.entry(MenuItem::action(label, ShowEffects).icon(Icon::Star));
         }
-        let menu =
-            menu.separator().entry(MenuItem::action("Attach by Path\u{2026}", AttachByPath).icon(Icon::FileText));
+        if files {
+            menu =
+                menu.separator().entry(MenuItem::action("Attach by Path\u{2026}", AttachByPath).icon(Icon::FileText));
+        }
         let window = window.id();
         if ui::look(cx) != ui::Look::Mac {
             // The drawn menu hangs off the button itself, above it.

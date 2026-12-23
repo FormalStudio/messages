@@ -3,6 +3,7 @@
 
 pub mod agent;
 pub mod assistant;
+mod attachments;
 pub mod audio;
 pub mod bluebubbles;
 pub mod cache;
@@ -23,6 +24,7 @@ pub mod media;
 pub mod model;
 pub mod notify;
 pub mod open;
+pub mod petrel;
 pub mod process;
 pub mod search;
 pub mod store;

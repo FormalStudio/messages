@@ -789,10 +789,38 @@ impl DemoInner {
     }
 }
 
+/// The fixtures reach the store as events, so the table behind them never moves.
+#[async_trait]
+impl MessageTable for DemoTransport {
+    async fn latest_row(&self) -> TransportResult<RowCursor> {
+        Ok(RowCursor { row: 0, guid: self.guid_at(0).await? })
+    }
+
+    async fn guid_at(&self, _row: i64) -> TransportResult<Option<String>> {
+        Ok(Some("demo".into()))
+    }
+
+    async fn rows_since(&self, _cursor: &RowCursor) -> TransportResult<Option<u64>> {
+        Ok(Some(0))
+    }
+
+    async fn load_rows(&self, _after: i64, _through: i64) -> TransportResult<Vec<StoredMessage>> {
+        Ok(Vec::new())
+    }
+
+    async fn changed_messages(&self, _since: Millis, _until: Option<Millis>, _limit: u32, _offset: u32) -> TransportResult<Page<Message>> {
+        Ok(Page { items: Vec::new(), has_more: false })
+    }
+}
+
 #[async_trait]
 impl Transport for DemoTransport {
     fn kind(&self) -> TransportKind {
         TransportKind::Demo
+    }
+
+    fn table(&self) -> Option<&dyn MessageTable> {
+        Some(self)
     }
 
     async fn connect(&self) -> TransportResult<ServerInfo> {
@@ -813,6 +841,7 @@ impl Transport for DemoTransport {
             api_versions: vec![1, 2],
             icloud_account: Some("you@icloud.com".into()),
             imessage_account: None,
+            features: None,
         })
     }
 
@@ -852,27 +881,6 @@ impl Transport for DemoTransport {
         let start = end.saturating_sub(options.limit as usize);
         let items: Vec<Message> = all[start..end].iter().map(|message| (*message).clone()).collect();
         Ok(Page { has_more: start > 0, items })
-    }
-
-    // The fixtures reach the store as events, so the table behind them never moves.
-    async fn latest_row(&self) -> TransportResult<RowCursor> {
-        Ok(RowCursor { row: 0, guid: self.guid_at(0).await? })
-    }
-
-    async fn guid_at(&self, _row: i64) -> TransportResult<Option<String>> {
-        Ok(Some("demo".into()))
-    }
-
-    async fn rows_since(&self, _cursor: &RowCursor) -> TransportResult<Option<u64>> {
-        Ok(Some(0))
-    }
-
-    async fn load_rows(&self, _after: i64, _through: i64) -> TransportResult<Vec<StoredMessage>> {
-        Ok(Vec::new())
-    }
-
-    async fn changed_messages(&self, _since: Millis, _until: Option<Millis>, _limit: u32, _offset: u32) -> TransportResult<Page<Message>> {
-        Ok(Page { items: Vec::new(), has_more: false })
     }
 
     async fn messages_by_guid(&self, _guids: &[String]) -> TransportResult<Vec<Message>> {

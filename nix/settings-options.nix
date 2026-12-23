@@ -11,7 +11,7 @@ let
     };
 in
 {
-  server_url = opt t.str "The BlueBubbles server on your Mac, for example `http://192.168.1.20:1234`. Its password\ncomes from `config.json` or `MESSAGES_SERVER_PASSWORD`.\n\nThe app's default is `\"\"`; leave unset to keep it.";
+  server_url = opt t.str "The BlueBubbles server on your Mac, for example `http://192.168.1.20:1234`, or a Petrel\none, for example `petrel://192.168.1.20:7337`. The password, or the part of the pairing\nlink after `/#`, comes from `config.json` or `MESSAGES_SERVER_PASSWORD`.\n\nThe app's default is `\"\"`; leave unset to keep it.";
   notifications = opt t.bool "Show a notification for messages that arrive while Messages is in the background.\n\nThe app's default is `true`; leave unset to keep it.";
   tray = opt t.bool "Keep an item in the menu bar or tray with the unread count.\n\nThe app's default is `true`; leave unset to keep it.";
   demo = opt t.bool "Run on the built-in fixtures instead of a server.\n\nThe app's default is `false`; leave unset to keep it.";

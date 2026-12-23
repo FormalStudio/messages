@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use messages_core::config::Config;
 use messages_core::conversations::{conversation_chats, conversation_messages};
+use messages_core::petrel;
 use messages_core::transport::{ConnectionStatus, ReactOptions, TransportKind};
 use messages_core::{MessagesStore, StoreOptions, can_answer, chat_title, reaction_part};
 use nd::prelude::*;
@@ -169,6 +170,9 @@ impl Root {
     /// `config.json` with the environment, then the settings over it.
     pub fn reload_config(&mut self, cx: &mut Context<Self>) {
         let settings = crate::settings::get(cx);
+        if let Some(server) = petrel::split_link(&settings.server_url) {
+            connect::keep_link(server, cx);
+        }
         crate::rt::spawn_for(cx.weak_entity(), messages_core::config::load_config(), move |this, config, cx| {
             let (config, problem) = settings.apply_to(config);
             if crate::settings::agent_problem(cx) != problem {
@@ -222,6 +226,14 @@ impl Root {
             let _guard = runtime.enter();
             build_store(&self.config, runtime.clone(), self.stopping.take())
         };
+        let store = match store {
+            Ok(store) => store,
+            Err(error) => {
+                self.store = StoreStatus::Unconfigured;
+                cx.set_global(StoreHandle(None));
+                return self.report(format!("Not connected: {error}"), cx);
+            }
+        };
         Bridge::drain(cx, store.clone());
         let starting = store.clone();
         store.spawn(async move { starting.start().await });
@@ -259,6 +271,13 @@ impl Root {
     pub fn start_new_chat(&mut self, cx: &mut Context<Self>) {
         if crate::ui::look(cx) == Look::Adwaita && (self.new_chat.is_some() || self.store().is_none()) {
             return;
+        }
+        let refused = self.store().and_then(|store| {
+            let state = store.state();
+            (!state.capabilities.new_chat).then(|| state.off_message("New conversations"))
+        });
+        if let Some(why) = refused {
+            return self.report(why, cx);
         }
         self.set_info(false, cx);
         let root = cx.weak_entity();
@@ -729,10 +748,19 @@ fn save(update: impl FnOnce(&mut Config) + Send + 'static) {
 }
 
 /// `after` is the store the new one replaces: both have the one outbox and the one cache file.
-pub fn build_store(config: &Config, runtime: tokio::runtime::Handle, after: Option<MessagesStore>) -> MessagesStore {
+/// The error is for a pairing link that cannot be used.
+pub fn build_store(
+    config: &Config,
+    runtime: tokio::runtime::Handle,
+    after: Option<MessagesStore>,
+) -> Result<MessagesStore, String> {
     let http = reqwest::Client::new();
     let transport: std::sync::Arc<dyn messages_core::Transport> = if config.demo {
         std::sync::Arc::new(messages_core::demo::DemoTransport::new())
+    } else if let Some(server) = config.server.as_ref().filter(|server| petrel::is_petrel(&server.url)) {
+        let server = petrel::Server::new(&server.url, &server.password)?;
+        let options = petrel::PetrelOptions { server, attachments_dir: messages_core::config::attachments_dir() };
+        std::sync::Arc::new(petrel::PetrelTransport::new(options).map_err(petrel::describe)?)
     } else {
         let (url, password) =
             config.server.as_ref().map(|server| (server.url.clone(), server.password.clone())).unwrap_or_default();
@@ -778,7 +806,7 @@ pub fn build_store(config: &Config, runtime: tokio::runtime::Handle, after: Opti
         after,
         ..Default::default()
     };
-    MessagesStore::new(transport, options, runtime)
+    Ok(MessagesStore::new(transport, options, runtime))
 }
 
 fn empty_state(status: ConnectionStatus, reason: Option<String>, look: Look) -> AnyElement {
@@ -815,7 +843,7 @@ fn empty_state(status: ConnectionStatus, reason: Option<String>, look: Look) -> 
             "Your Mac Is Not Answering",
             match reason {
                 Some(reason) => format!("Retrying. Last attempt: {reason}."),
-                None => "Retrying. Check that BlueBubbles is running and reachable.".to_owned(),
+                None => "Retrying. Check that the server on it is running and reachable.".to_owned(),
             },
         ),
     };
@@ -1127,7 +1155,7 @@ mod tests {
         app.set_global(ThemeState(ThemeRegistry::new(Preset::Adwaita)));
         Bridge::install(&mut app);
         let demo = |token: &str| Config { demo: true, agent: agent(token), ..Config::default() };
-        let store = build_store(&demo("old"), crate::rt::handle(), None);
+        let store = build_store(&demo("old"), crate::rt::handle(), None).unwrap();
         let running = store.clone();
         let window = app.open_window(nd::test::Size { width: 800., height: 600. }, |window, cx| {
             cx.new(|cx| Root::with_store(demo("old"), store, window, cx))
@@ -1153,7 +1181,7 @@ mod tests {
         let dropped = SystemEvent::FileDrop { window: window.id(), paths, position: None };
         let staged = |app: &App| root.read(app).composer.read(app).draft.attachments.len();
         let demo = Config { demo: true, ..Config::default() };
-        let store = build_store(&demo, crate::rt::handle(), None);
+        let store = build_store(&demo, crate::rt::handle(), None).unwrap();
         crate::rt::handle().block_on(store.start());
         crate::rt::handle().block_on(store.select_chat(None));
         let ready = StoreStatus::Ready { store: store.clone(), key: "demo".into() };

@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use messages_core::config::{ServerConfig, load_config};
+use messages_core::petrel::{is_petrel, split_link};
 
 /// The files that can hold `server_url`, the last one winning, in the order nd's settings
 /// layers have them.
@@ -35,7 +36,13 @@ fn env(name: &str) -> Option<String> {
 
 fn combine(stored: Option<ServerConfig>, url: Option<String>, password: Option<String>) -> Result<ServerConfig, String> {
     let (stored_url, stored_password) = stored.map_or((None, None), |server| (filled(&server.url), filled(&server.password)));
+    // The secret of one kind of server is none of the other's business.
+    let kind = |url: &Option<String>| url.as_deref().map(is_petrel);
+    let stored_password = stored_password.filter(|_| url.is_none() || kind(&url) == kind(&stored_url));
     let url = url.or(stored_url).ok_or("No server address: set server_url in the config.toml of Messages, or MESSAGES_SERVER_URL.")?;
+    if let Some(server) = split_link(&url) {
+        return Ok(server);
+    }
     let password = password.or(stored_password).ok_or("No server password: it goes in ~/.config/messages/config.json, or MESSAGES_SERVER_PASSWORD.")?;
     Ok(ServerConfig { url, password })
 }
@@ -63,6 +70,15 @@ mod tests {
         assert_eq!(combine(Some(server("http://old", "pw")), None, Some("other".into())), Ok(server("http://old", "other")));
         assert!(combine(Some(server("http://old", "")), None, None).unwrap_err().contains("password"));
         assert!(combine(None, None, Some("pw".into())).unwrap_err().contains("address"));
+    }
+
+    #[test]
+    fn a_pairing_link_needs_no_password() {
+        let secret = format!("t0ken.{}", "ab".repeat(32));
+        let kept = || server("petrel://mac.example:7337", &secret);
+        assert_eq!(combine(Some(server("http://old", "pw")), Some(format!("petrel://mac.example:7337/#{secret}")), None), Ok(kept()));
+        assert_eq!(combine(Some(kept()), Some("petrel://mac.example:7337".into()), None), Ok(kept()));
+        assert!(combine(Some(kept()), Some("http://mac:1234".into()), None).unwrap_err().contains("password"));
     }
 
     #[test]

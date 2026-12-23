@@ -1,9 +1,9 @@
-//! The only way from here to the BlueBubbles server. Every request goes through `Reader::ask`,
-//! which takes a `Route`: a closed list of the routes that only look something up. There is no
-//! function that takes a path or a method, so a request that changes something cannot be
-//! written without adding it to this list, and `tests/stdio.rs` compares the list with the one
-//! it allows. The core's transport is not used for the same reason, and because it saves
-//! photos into the app's cache.
+//! The only way from here to the BlueBubbles server, and in `petrel.rs` to a Petrel. Every
+//! request goes through `ask`, which takes a `Route`: a closed list of the routes that only look
+//! something up. There is no function that takes a path or a method, so a request that changes
+//! something cannot be written without adding it to this list, and `tests/stdio.rs` compares the
+//! list with the one it allows. The core's transports are not used for the same reason, and
+//! because they save photos into the app's cache.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -14,6 +14,7 @@ use messages_core::bluebubbles::map::{MapOptions, RawChat, RawContact, RawMessag
 use messages_core::config::ServerConfig;
 use messages_core::contacts::{AddressMap, ContactIndex};
 use messages_core::conversations::{Grouping, conversation_guid, conversation_members, group_chats};
+use messages_core::petrel::is_petrel;
 use messages_core::transport::SearchFilters;
 use messages_core::{Chat, Contact, Message, Millis};
 use serde::Deserialize;
@@ -21,7 +22,9 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+use crate::petrel::Petrel;
+
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// Names are a nicety: a code is not held up for the address book.
 const CONTACTS_TIMEOUT: Duration = Duration::from_secs(4);
 const CONTACTS_TTL: Duration = Duration::from_secs(10 * 60);
@@ -34,7 +37,7 @@ const PAGES: u32 = 10;
 const MESSAGE_LIMIT: u32 = 1000;
 /// How many row numbers a wait reads on from its cursor. Numbers can be missing by the thousands,
 /// so without a limit a few messages could take more requests than a wait has time for.
-const MAX_SPAN: i64 = 5000;
+pub(crate) const MAX_SPAN: i64 = 5000;
 pub const TOO_FAR: &str = "That `cursor` is too far back: the last message is more than 5000 row numbers past it. Call `now` again, and have the service send a new code after that.";
 
 macro_rules! routes {
@@ -127,7 +130,7 @@ impl Cards {
 }
 
 /// Whether there is anything in `address` to compare: an alphanumeric sender has letters.
-fn usable(address: &str) -> bool {
+pub(crate) fn usable(address: &str) -> bool {
     address.chars().any(|c| c.is_alphabetic() || c.is_ascii_digit())
 }
 
@@ -142,9 +145,11 @@ fn is_card(raw: &Value) -> bool {
 /// Whether a sender that is on none of `contacts` is nobody the owner knows. A list that is empty
 /// is what a Mac gives that may not read its address book.
 fn is_whole(reply: &Reply<Vec<Value>>, contacts: &[Contact]) -> bool {
-    reply.data.iter().all(is_card)
-        && reply.total.is_none_or(|total| total <= reply.data.len() as u64)
-        && contacts.iter().any(|contact| !contact.name.trim().is_empty() && !contact.addresses.is_empty())
+    reply.data.iter().all(is_card) && reply.total.is_none_or(|total| total <= reply.data.len() as u64) && names_somebody(contacts)
+}
+
+pub(crate) fn names_somebody(contacts: &[Contact]) -> bool {
+    contacts.iter().any(|contact| !contact.name.trim().is_empty() && !contact.addresses.is_empty())
 }
 
 /// A place in the order in which the Mac got its messages, and what time the Mac had there.
@@ -190,10 +195,19 @@ pub struct Arrived {
 }
 
 pub struct Reader {
+    server: Server,
+    book: tokio::sync::Mutex<Book>,
+}
+
+enum Server {
+    BlueBubbles(BlueBubbles),
+    Petrel(Petrel),
+}
+
+struct BlueBubbles {
     http: reqwest::Client,
     base: reqwest::Url,
     password: String,
-    book: tokio::sync::Mutex<Book>,
 }
 
 /// The chats, with one person's several chats folded together as in the app's sidebar.
@@ -251,8 +265,8 @@ fn name(messages: Vec<Message>, names: &ContactIndex) -> Vec<Message> {
     messages.into_iter().map(|message| names.relabel_message(&message).unwrap_or(message)).collect()
 }
 
-impl Reader {
-    pub fn new(server: ServerConfig) -> Result<Self, String> {
+impl BlueBubbles {
+    fn new(server: ServerConfig) -> Result<Self, String> {
         let typed = server.url.trim();
         let base = reqwest::Url::parse(typed)
             .ok()
@@ -261,7 +275,7 @@ impl Reader {
             .ok_or("The server address is not a URL.")?;
         // A redirect would hand the password to whoever it points at.
         let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(REQUEST_TIMEOUT).build().map_err(|error| error.to_string())?;
-        Ok(Self { http, base, password: server.password, book: tokio::sync::Mutex::default() })
+        Ok(Self { http, base, password: server.password })
     }
 
     async fn ask<T: DeserializeOwned>(&self, route: Route, filters: Option<Value>) -> Result<T, String> {
@@ -301,39 +315,18 @@ impl Reader {
         envelope.data.map(|data| Reply { data, time: date.map(|date| date.timestamp_millis()), total }).ok_or_else(|| "The Messages server sent no data.".into())
     }
 
-    /// The address book and whether it was read in full. When it was not, it is the last one that
-    /// was, which will do to show names.
-    async fn contacts(&self) -> (Arc<Cards>, bool) {
-        let mut book = self.book.lock().await;
-        if book.next_read.is_none_or(|next| Instant::now() >= next) {
-            let answer = tokio::time::timeout(CONTACTS_TIMEOUT, self.ask_at::<Vec<Value>>(Route::Contacts, None)).await;
-            book.whole = false;
-            if let Ok(Ok(reply)) = answer {
-                let contacts: Vec<Contact> = reply.data.iter().filter_map(|raw| RawContact::deserialize(raw).ok()).map(|raw| to_contact(&raw, None)).collect();
-                book.whole = is_whole(&reply, &contacts);
-                if book.whole || book.cards.known.is_empty() {
-                    book.cards = Arc::new(Cards::new(&contacts));
-                }
-            }
-            book.next_read = Some(Instant::now() + if book.whole { CONTACTS_TTL } else { CONTACTS_RETRY });
-        }
-        (book.cards.clone(), book.whole)
+    /// The address book, and whether that is all of it.
+    async fn contacts(&self) -> Result<(Vec<Contact>, bool), String> {
+        let reply = self.ask_at::<Vec<Value>>(Route::Contacts, None).await?;
+        let contacts: Vec<Contact> = reply.data.iter().filter_map(|raw| RawContact::deserialize(raw).ok()).map(|raw| to_contact(&raw, None)).collect();
+        let whole = is_whole(&reply, &contacts);
+        Ok((contacts, whole))
     }
 
-    pub async fn chats(&self) -> Result<Chats, String> {
+    async fn chats(&self) -> Result<Vec<Chat>, String> {
         let filters = json!({ "with": ["participants", "lastmessage"], "sort": "lastmessage", "limit": CHAT_LIMIT, "offset": 0 });
-        let (raw, (cards, _)) = tokio::join!(self.ask::<Vec<RawChat>>(Route::Chats, Some(filters)), self.contacts());
-        let mut all: Vec<Chat> = raw?.iter().map(|raw| to_chat(raw, &MapOptions::default())).collect();
-        let index = cards.names.among(&all);
-        for chat in &mut all {
-            if let Some(named) = index.relabel_chat(chat) {
-                *chat = named;
-            }
-        }
-        all.sort_by_key(|chat| std::cmp::Reverse(chat.last_activity));
-        let all: Vec<Arc<Chat>> = all.into_iter().map(Arc::new).collect();
-        let grouping = group_chats(&all, &index);
-        Ok(Chats { all, grouping, names: index })
+        let raw: Vec<RawChat> = self.ask(Route::Chats, Some(filters)).await?;
+        Ok(raw.iter().map(|raw| to_chat(raw, &MapOptions::default())).collect())
     }
 
     /// One request, by date with the newest first, and what time the server had.
@@ -344,8 +337,7 @@ impl Reader {
         self.ask_at(Route::Messages, Some(filters)).await.map(|reply| (reply.data, reply.time))
     }
 
-    /// Every message as it was first sent, dated from `after` on, newest first.
-    pub async fn since(&self, after: Millis) -> Result<Vec<Received>, String> {
+    async fn since(&self, after: Millis) -> Result<Vec<Received>, String> {
         let mut rows: Vec<RawMessage> = Vec::new();
         loop {
             let (page, _) = self.page(json!({ "after": after }), MESSAGE_LIMIT, rows.len()).await?;
@@ -368,12 +360,10 @@ impl Reader {
         self.page(json!({ "where": [{ "statement": "message.ROWID > :row", "args": { "row": row } }] }), MESSAGE_LIMIT, 0).await
     }
 
-    /// What the Mac got after `row`, up to the last row there was at the start. What comes in
-    /// later is after `end`. An answer that is not full is all there is at one moment. The server
-    /// only sorts by date, and rows that come in between two pages of that can push one across the
-    /// edge unseen. So more than one answer is read by row number, in ranges that fit in one.
-    /// `TOO_FAR` when that is more than `MAX_SPAN` numbers.
-    pub async fn beyond(&self, row: i64) -> Result<Arrived, String> {
+    /// An answer that is not full is all there is at one moment. The server only sorts by date,
+    /// and rows that come in between two pages of that can push one across the edge unseen. So
+    /// more than one answer is read by row number, in ranges that fit in one.
+    async fn beyond(&self, row: i64) -> Result<Arrived, String> {
         let full = |rows: &[RawMessage]| rows.len() >= MESSAGE_LIMIT as usize;
         let near = |end: i64| if end - row > MAX_SPAN { Err(TOO_FAR.to_owned()) } else { Ok(end) };
         let (mut rows, time) = self.after(row).await?;
@@ -401,9 +391,9 @@ impl Reader {
         Ok(Arrived { messages: received(&rows), end: Cursor { row: end, time } })
     }
 
-    /// The last row there is. The server cannot be asked for it, so this takes the last of the
-    /// newest messages by date, and then whatever came in after that one with an older date.
-    pub async fn head(&self) -> Result<Cursor, String> {
+    /// The server cannot be asked for its last row, so this takes the last of the newest messages
+    /// by date, and then whatever came in after that one with an older date.
+    async fn head(&self) -> Result<Cursor, String> {
         let (rows, time) = self.page(json!({}), PAGE, 0).await?;
         let mut row = last(&rows, 0)?;
         loop {
@@ -415,8 +405,8 @@ impl Reader {
         }
     }
 
-    /// The newest `limit` messages that say something: a tapback is a row of its own on the server.
-    pub async fn messages(&self, text: Option<&str>, chats: Option<Vec<String>>, limit: usize) -> Result<Vec<Message>, String> {
+    /// A tapback is a row of its own on the server.
+    async fn messages(&self, text: Option<&str>, chats: Option<Vec<String>>, limit: usize) -> Result<Vec<Message>, String> {
         let chosen = SearchFilters { chat_guids: chats, ..SearchFilters::default() };
         let mut clauses: Vec<Value> =
             build_search_where(&chosen).into_iter().map(|clause| json!({ "statement": clause.statement, "args": clause.args.unwrap_or_else(|| json!({})) })).collect();
@@ -440,6 +430,77 @@ impl Reader {
         }
         found.truncate(limit);
         Ok(found)
+    }
+}
+
+/// The same question to whichever server it is.
+macro_rules! ask {
+    ($reader:ident, $what:ident($($with:expr),*)) => {
+        match &$reader.server {
+            Server::BlueBubbles(server) => server.$what($($with),*).await,
+            Server::Petrel(server) => server.$what($($with),*).await,
+        }
+    };
+}
+
+impl Reader {
+    pub fn new(server: ServerConfig) -> Result<Self, String> {
+        let server = if is_petrel(&server.url) { Server::Petrel(Petrel::new(&server)?) } else { Server::BlueBubbles(BlueBubbles::new(server)?) };
+        Ok(Self { server, book: tokio::sync::Mutex::default() })
+    }
+
+    /// The address book and whether it was read in full. When it was not, it is the last one that
+    /// was, which will do to show names.
+    async fn contacts(&self) -> (Arc<Cards>, bool) {
+        let mut book = self.book.lock().await;
+        if book.next_read.is_none_or(|next| Instant::now() >= next) {
+            let answer = tokio::time::timeout(CONTACTS_TIMEOUT, async { ask!(self, contacts()) }).await;
+            book.whole = false;
+            if let Ok(Ok((contacts, whole))) = answer {
+                book.whole = whole;
+                if book.whole || book.cards.known.is_empty() {
+                    book.cards = Arc::new(Cards::new(&contacts));
+                }
+            }
+            book.next_read = Some(Instant::now() + if book.whole { CONTACTS_TTL } else { CONTACTS_RETRY });
+        }
+        (book.cards.clone(), book.whole)
+    }
+
+    pub async fn chats(&self) -> Result<Chats, String> {
+        let (all, (cards, _)) = tokio::join!(async { ask!(self, chats()) }, self.contacts());
+        let mut all = all?;
+        let index = cards.names.among(&all);
+        for chat in &mut all {
+            if let Some(named) = index.relabel_chat(chat) {
+                *chat = named;
+            }
+        }
+        all.sort_by_key(|chat| std::cmp::Reverse(chat.last_activity));
+        let all: Vec<Arc<Chat>> = all.into_iter().map(Arc::new).collect();
+        let grouping = group_chats(&all, &index);
+        Ok(Chats { all, grouping, names: index })
+    }
+
+    /// Every message as it was first sent, dated from `after` on, newest first.
+    pub async fn since(&self, after: Millis) -> Result<Vec<Received>, String> {
+        ask!(self, since(after))
+    }
+
+    /// What the Mac got after `row`, up to the last row there was at the start. What comes in
+    /// later is after `end`. `TOO_FAR` when that is more than `MAX_SPAN` numbers.
+    pub async fn beyond(&self, row: i64) -> Result<Arrived, String> {
+        ask!(self, beyond(row))
+    }
+
+    /// The last row there is.
+    pub async fn head(&self) -> Result<Cursor, String> {
+        ask!(self, head())
+    }
+
+    /// The newest `limit` messages that say something.
+    pub async fn messages(&self, text: Option<&str>, chats: Option<Vec<String>>, limit: usize) -> Result<Vec<Message>, String> {
+        ask!(self, messages(text, chats, limit))
     }
 
     /// The address book, to look senders up in. None when it was not read in full just now or in

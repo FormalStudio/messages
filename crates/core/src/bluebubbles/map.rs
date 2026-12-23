@@ -395,7 +395,7 @@ fn js_trim_end(text: &str) -> &str {
 }
 
 /// Messages stores U+FFFC where an attachment sits, so an attachment-only message's text is a lone placeholder.
-fn clean_text(value: &str) -> String {
+pub(crate) fn clean_text(value: &str) -> String {
     js_trim_end(js_trim_start(&value.replace('\u{fffc}', ""))).to_owned()
 }
 
@@ -643,7 +643,7 @@ pub fn to_url_preview(payload_data: &Value, attachments: &[RawAttachment]) -> Op
     })
 }
 
-fn text_effect(code: f64) -> Option<TextEffect> {
+pub(crate) fn text_effect(code: f64) -> Option<TextEffect> {
     Some(match code as i64 {
         _ if code.fract() != 0.0 => return None,
         4 => TextEffect::Ripple,
@@ -691,7 +691,7 @@ fn style_of(attributes: &Map<String, Value>, text: String) -> RichRun {
     }
 }
 
-fn is_plain(run: &RichRun) -> bool {
+pub(crate) fn is_plain(run: &RichRun) -> bool {
     !run.bold && !run.italic && !run.underline && !run.strike && run.link.is_none() && run.mention.is_none() && run.effect.is_none()
 }
 
@@ -699,7 +699,7 @@ fn same_style(a: &RichRun, b: &RichRun) -> bool {
     a.bold == b.bold && a.italic == b.italic && a.underline == b.underline && a.strike == b.strike && a.link == b.link && a.mention == b.mention && a.effect == b.effect
 }
 
-fn merge_runs(runs: Vec<RichRun>) -> Vec<RichRun> {
+pub(crate) fn merge_runs(runs: Vec<RichRun>) -> Vec<RichRun> {
     let mut out: Vec<RichRun> = Vec::new();
     for run in runs {
         match out.last_mut() {
@@ -789,44 +789,6 @@ pub fn to_parts(attributed_body: &Value, attachments: &[RawAttachment]) -> Optio
         [MessagePart::Text { runs }] if runs.iter().all(is_plain) => None,
         _ => Some(parts),
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DownloadPlan {
-    /// `original=true` on the download: everything but HEIC/HEIF/TIFF and CAF, and always for stickers.
-    pub original: bool,
-    /// Cache entry extension including the dot: `.jpg` for HEIC/TIFF, `.m4a` for CAF, `.png` for stickers.
-    pub extension: String,
-    pub sticker: bool,
-}
-
-/// Node's `path.extname`: from the last dot of the last segment, empty for a dotfile or no dot.
-fn extname(name: &str) -> &str {
-    let base = name.rsplit('/').next().unwrap_or(name);
-    match base.rfind('.') {
-        Some(index) if base[..index].bytes().any(|byte| byte != b'.') => &base[index..],
-        _ => "",
-    }
-}
-
-/// `GET /attachment/:guid/download` converts HEIC/HEIF/TIFF to JPEG and CAF to
-/// AAC only without `original=true`; everything else is byte-identical either
-/// way. A sticker is the exception: sips flattens its alpha plane onto black,
-/// so the original is fetched and converted client-side, and the entry is
-/// `.png` whatever the bytes turn out to be.
-pub fn download_plan(name: Option<&str>, mime: Option<&str>, sticker: bool) -> DownloadPlan {
-    if sticker {
-        return DownloadPlan { original: true, extension: ".png".to_owned(), sticker: true };
-    }
-    let ext = name.map(|name| extname(name).to_lowercase()).unwrap_or_default();
-    let is_image = mime.is_some_and(|mime| mime.starts_with("image/"));
-    if matches!(ext.as_str(), ".heic" | ".heif" | ".tif" | ".tiff") {
-        return DownloadPlan { original: false, extension: ".jpg".to_owned(), sticker: false };
-    }
-    if mime == Some("audio/x-caf") || ext == ".caf" {
-        return DownloadPlan { original: false, extension: ".m4a".to_owned(), sticker: false };
-    }
-    DownloadPlan { original: !is_image, extension: ext, sticker: false }
 }
 
 pub fn to_handle(raw: &RawHandle, contacts: Option<&ContactIndex>) -> Handle {
@@ -974,6 +936,7 @@ pub fn to_server_info(raw: &RawServerInfo) -> ServerInfo {
         api_versions: raw.api_versions.clone(),
         icloud_account: raw.detected_icloud.clone().filter(|account| !account.is_empty()),
         imessage_account: raw.detected_imessage.clone().filter(|account| !account.is_empty()),
+        features: None,
     }
 }
 
@@ -1286,6 +1249,7 @@ mod tests {
                 api_versions: Vec::new(),
                 icloud_account: Some("user@icloud.com".into()),
                 imessage_account: None,
+                features: None,
             }
         );
     }
@@ -1419,49 +1383,6 @@ mod tests {
     }
 
     // downloadPlan
-
-    fn plan(original: bool, extension: &str, sticker: bool) -> DownloadPlan {
-        DownloadPlan { original, extension: extension.to_owned(), sticker }
-    }
-
-    #[test]
-    fn requests_a_converted_jpeg_for_a_heic_attachment() {
-        assert_eq!(download_plan(Some("IMG_0001.HEIC"), Some("image/heic"), false), plan(false, ".jpg", false));
-    }
-
-    #[test]
-    fn requests_a_converted_m4a_for_a_caf_audio_attachment() {
-        assert_eq!(download_plan(Some("Audio Message.caf"), Some("audio/x-caf"), false), plan(false, ".m4a", false));
-    }
-
-    #[test]
-    fn keeps_a_plain_png_as_is() {
-        assert_eq!(download_plan(Some("photo.png"), Some("image/png"), false), plan(false, ".png", false));
-    }
-
-    #[test]
-    fn requests_the_original_for_a_video_attachment() {
-        assert_eq!(download_plan(Some("clip.mp4"), Some("video/mp4"), false), plan(true, ".mp4", false));
-    }
-
-    #[test]
-    fn fetches_the_original_of_a_sticker_and_caches_it_as_png() {
-        assert_eq!(download_plan(Some("08D7E2F1.heic.jpeg"), Some("image/jpeg"), true), plan(true, ".png", true));
-    }
-
-    #[test]
-    fn handles_an_attachment_with_no_name_or_mime() {
-        assert_eq!(download_plan(None, None, false), plan(true, "", false));
-    }
-
-    #[test]
-    fn extname_matches_node() {
-        assert_eq!(extname("a.tar.gz"), ".gz");
-        assert_eq!(extname(".bashrc"), "");
-        assert_eq!(extname("noext"), "");
-        assert_eq!(extname("dir.d/file"), "");
-    }
-
     // decodeKeyedArchive and toUrlPreview
 
     /// Built from the real payloadData sample, with an added summary and image substitute index.

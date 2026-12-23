@@ -6,6 +6,7 @@
 
 use messages_core::agent::AgentConfig;
 use messages_core::config::{Config, ServerConfig};
+use messages_core::petrel::{is_petrel, split_link};
 use nd::prelude::*;
 use nd_settings::{Options, Settings, SettingsHandle};
 use schemars::JsonSchema;
@@ -16,8 +17,9 @@ const AGENT_TOKEN_EVERY: std::time::Duration = std::time::Duration::from_secs(30
 #[derive(Settings, Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct MessagesSettings {
-    /// The BlueBubbles server on your Mac, for example `http://192.168.1.20:1234`. Its password
-    /// comes from `config.json` or `MESSAGES_SERVER_PASSWORD`.
+    /// The BlueBubbles server on your Mac, for example `http://192.168.1.20:1234`, or a Petrel
+    /// one, for example `petrel://192.168.1.20:7337`. The password, or the part of the pairing
+    /// link after `/#`, comes from `config.json` or `MESSAGES_SERVER_PASSWORD`.
     pub server_url: String,
     /// Show a notification for messages that arrive while Messages is in the background.
     pub notifications: bool,
@@ -62,8 +64,12 @@ impl MessagesSettings {
         config.demo |= self.demo;
         config.notifications = self.notifications;
         let url = self.server_url.trim().trim_end_matches('/');
-        if !url.is_empty() {
-            let password = config.server.as_ref().map(|s| s.password.clone()).unwrap_or_default();
+        if let Some(server) = split_link(url) {
+            config.server = Some(server);
+        } else if !url.is_empty() {
+            // The secret of one kind of server is none of the other's business.
+            let stored = config.server.take().filter(|server| is_petrel(&server.url) == is_petrel(url));
+            let password = stored.map(|server| server.password).unwrap_or_default();
             config.server = Some(ServerConfig { url: url.to_owned(), password });
         }
         let agent = self.agent_url.trim().trim_end_matches('/');
@@ -235,6 +241,24 @@ mod tests {
         assert_eq!(config.server, Some(ServerConfig { url: "http://mac:1234".into(), password: "pw".into() }));
         assert!(!config.notifications);
         assert_eq!(config.canaryllm.and_then(|c| c.model).as_deref(), Some("openai/gpt-5"));
+    }
+
+    #[test]
+    fn a_pairing_link_brings_its_secret_and_no_other_server_gets_it() {
+        let secret = format!("t0ken.{}", "ab".repeat(32));
+        let server = |url: &str, password: &str| Some(ServerConfig { url: url.into(), password: password.into() });
+        let applied = |url: &str, stored| {
+            let settings = MessagesSettings { server_url: url.into(), ..MessagesSettings::default() };
+            settings.apply_to(Config { server: stored, ..Config::default() }).0.server
+        };
+        let linked = server("petrel://mac.example:7337", &secret);
+        assert_eq!(applied(&format!("petrel://mac.example:7337/#{secret}"), server("http://old:1", "pw")), linked);
+        assert_eq!(applied("petrel://mac.example:7337", linked.clone()), linked);
+        assert_eq!(applied("http://mac:1234", linked), server("http://mac:1234", ""));
+        assert_eq!(
+            applied("petrel://mac.example:7337", server("http://old:1", "pw")),
+            server("petrel://mac.example:7337", "")
+        );
     }
 
     #[test]

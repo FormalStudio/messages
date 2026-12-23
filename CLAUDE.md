@@ -2,8 +2,9 @@
 
 iMessage client for Linux. The Mac is the gateway: the open-source BlueBubbles
 server (Apache-2.0) reads chat.db, drives Messages.app, and with SIP disabled
-injects its helper into Messages.app for the Private API. This repo is the
-client side only.
+injects its helper into Messages.app for the Private API. Petrel
+(`FormalStudio/petrel`, Rust) is the server that takes its place. This repo is the
+client side only, and talks to either: a `petrel://` address picks Petrel.
 
 ## Layout
 
@@ -13,7 +14,8 @@ Cargo workspace for the client, Bun for the Mac agent.
   Model types (`model.rs`), the `Transport` trait (`transport.rs`), the
   BlueBubbles implementation (`bluebubbles/client.rs`, `map.rs`, and
   `socket.rs`, a socket.io v4 client on tokio-tungstenite and rustls, since
-  `rust_socketio` needs OpenSSL), fixtures (`demo.rs`), the store
+  `rust_socketio` needs OpenSSL), the Petrel one (`petrel/`, on the types of
+  `petrel-proto`, with a small server for tests in `fake.rs`), fixtures (`demo.rs`), the store
   (`store.rs`), config, formatting, notifications, clipboard, URL opening.
   Everything that does I/O runs on tokio.
 - `crates/desktop` (binary `messages`): the window on NativeDesktop (`nd`, AppKit on
@@ -22,8 +24,8 @@ Cargo workspace for the client, Bun for the Mac agent.
   the only piece that turns store events into view notifies; `rt.rs` runs core futures on
   tokio and hands results back through `nd::system::spawn`.
 - `crates/mcp` (binary `messages-mcp`): an MCP server over stdio that lets agents read
-  messages and wait for a verification code. It may never change anything: `reader.rs` is its
-  only HTTP client and takes a closed list of routes (`Route`), it uses the core's types and
+  messages and wait for a verification code. It may never change anything: `reader.rs` and
+  `petrel.rs` are its only HTTP clients and each takes a closed list of routes (`Route`), it uses the core's types and
   mapping but not its `Transport` or store, and it opens no file of the app's cache, since the
   core's client writes photos there. `tests/stdio.rs` holds it to that: its scripted server
   fails any test that asks for another route. The password is in the URL, so no error may
@@ -91,6 +93,27 @@ owned by neither, so there is no photo and no merged conversation. Two cards of 
 name are still two cards: the name shows once, and nothing is merged.
 Grouping goes by the same lookup.
 
+All of that is for a server with a `Transport::table()`, which is BlueBubbles. Petrel has a
+stream instead (`petrel/stream.rs`), and with it nothing is polled:
+
+- `AppState::stream` is the last event the state accounts for, `epoch` and `seq`, and is saved
+  with the state cache. A connection goes on from there, so what happened during a dropped
+  connection, a night asleep or a quit comes as events, in order, with `replayed` set.
+- Without such a point, or when the server no longer has the events after it (a new epoch, or a
+  journal that was cut), one `/v1/sync` replaces the chat list (`replace_all`), and the threads
+  are paged again when they are opened. What was missed then is marked unread and not announced.
+- A message arrives as `Arrival::Stored`, whatever its date. It is news up to `LATE_NEWS_MS`
+  after that date, and in its own place in the thread. One from while this was away
+  (`Arrival::Replayed`) is news only when it reached the Mac in the last `MISSED_NEWS_MS`, and
+  waits for `CaughtUp`, since a later event can say that it was read.
+- An event that cannot be read starts over with a sync: skipping it would leave a hole nobody sees.
+- A stream that is silent for 45 s by the wall clock is dead: the server pings every 20 s.
+
+What the server says it cannot do (`Info.features`) is `ServerInfo::features`, and
+`capabilities_for` hands that on instead of deriving it. The settings window lists what is off
+with the server's reasons. `AppleLink` is the Mac's own connection to Apple, and shows in the
+footer while the server itself is there.
+
 chat.db keeps one chat per address, so one person can be two rows. The store
 folds one-to-one chats that share a contact (or an address) into one
 conversation (`conversations.rs`): the most recently active chat is the
@@ -152,6 +175,20 @@ HTTP, with a cache on disk).
 | Its chat is deleted here | refused, nothing is asked | same | same | same | `a_deleted_chat` |
 | Its chat is not on this Mac | stays listed | same | same | same | `a_chat_that_leaves_...`, s `a_chat_with_a_send_in_it_...` |
 
+Petrel keeps every send by our temp guid, so there a lost answer is not the end of it:
+`ask_outcomes` asks `GET /v1/sends/{id}` for each send that is attempted or not confirmed, when the
+connection is back and while it waits. Nothing is ever sent again for it. The tests are in
+`petrel/tests.rs`.
+
+| What Petrel says of a send | Attempted or Unconfirmed | Test |
+| --- | --- | --- |
+| Sent, in an answer or on the stream | confirmed | `a_lost_answer_is_asked_about_...`, `a_slow_send_ends_over_the_stream` |
+| Queued, or handed to Messages | waits | `a_slow_send_ends_over_the_stream` |
+| Failed, and it did not reach anyone | Failed | `a_slow_send_ends_over_the_stream` |
+| Failed, and it may have | Unconfirmed | `a_slow_send_ends_over_the_stream` |
+| Never heard of it | the id is closed with a `DELETE`, so that a request still under way does nothing, and then Failed | `a_send_that_never_arrived_...` |
+| The same, from another journal (`epoch`) than the send was attempted under | waits, then Unconfirmed: the record can be lost and the message sent | `a_new_journal_cannot_say_...` |
+
 Deleting a chat is one DELETE for one click, while there is a connection. The chat goes from
 the list, and from the disk before anything else happens, once the server says that it did.
 After a refusal, a lost answer, a quit or a crash it stays, nothing asks again, and the next
@@ -173,6 +210,12 @@ that leads to another Mac, or another account on the same one, does not drop the
 Every other change is checked against the server that was shown at the click: each call of
 `Transport` that changes something takes a `Cleared`, which only `looks_the_same` can make.
 Typing is the exception. A mark that is missing on either side counts as different.
+
+With Petrel the mark is the SHA-256 of its certificate (`MacMark::Certificate`), and it is proof:
+no connection is made to anything that does not hold the certificate's key, before a byte of the
+token leaves. The account still has to match. A send written for a BlueBubbles server does not go
+to a Petrel by itself, nor the other way round, also on the same Mac: it asks for Try Again.
+The rest of this part is about BlueBubbles.
 
 This is a best effort to notice another server, made for a stable Mac with one account, and
 not proof of which one it is. BlueBubbles reports no hardware or install id, only
@@ -325,15 +368,16 @@ reset to 1 or SQLite refuses a read-only open (`localstorage.ts`).
 ```
 cargo run --release -p messages                        # against ~/.config/messages/config.json
 MESSAGES_DEMO=1 cargo run --release -p messages        # fixtures, no Mac needed
-cargo test -p messages-mcp                             # the MCP server, against a scripted BlueBubbles server
+cargo test -p messages-core petrel                     # the Petrel client and the store on it, against a fake over TLS
+cargo test -p messages-mcp                             # the MCP server, against a scripted BlueBubbles and Petrel
 cargo test --workspace                                 # core tests, the desktop unit tests and the audit
 ND_REAL=1 cargo test -p messages --test thread         # tier 3: the real window on the demo data
 bun run agent                                          # the Mac agent, on the Mac
 nix build .#messages                                   # the Linux package (nix/package.nix), build it on a Linux box
 ```
 
-Env overrides: every setting as `MESSAGES_<KEY>` (`MESSAGES_SERVER_URL`,
-`MESSAGES_DEMO=1`), plus the secrets `MESSAGES_SERVER_PASSWORD`, `MESSAGES_AGENT_TOKEN`,
+Env overrides: every setting as `MESSAGES_<KEY>` (`MESSAGES_SERVER_URL`, which can be a whole
+pairing link, `MESSAGES_DEMO=1`), plus the secrets `MESSAGES_SERVER_PASSWORD`, `MESSAGES_AGENT_TOKEN`,
 `MESSAGES_KLIPY_KEY`, `MESSAGES_CANARYLLM_KEY`. Frame timings and incident bundles are nd's
 (the dev HUD, `nd diagnose`). Settings live in `config.toml` in the app's config directory,
 secrets and per-chat prefs in `$XDG_CONFIG_HOME/messages/config.json`, the attachment cache in
@@ -383,6 +427,16 @@ GPUI answers the caption hit test from the last mouse move it saw, so a
   `/usr/bin/clang` (`.cargo/config.toml`); the Swift runtime nd links needs Apple's linker.
 - `tests/thread.rs` drives the real app over nd's automation socket (`ND_REAL=1`);
   `tests/appearance.rs` is nd's appearance audit on the demo data.
+
+## The pairing link
+
+`petrel://host:port/#token.fingerprint` is address and secret in one. `petrel::split_link` takes it
+apart wherever it is entered: the address is `server_url` in `config.toml`, and
+`token.fingerprint` is the password in `config.json`. A link written whole into `config.toml`
+works, and its secret is moved out (`connect::keep_link`) where the app may write that file. The
+secret of one kind of server never goes to the other when only the address changes. No error or
+log line may carry it. `Server` (`petrel/mod.rs`) is the only way to a client for that address: TLS
+1.3, the one certificate, no redirect and no retry.
 
 ## Server quirks worth knowing
 

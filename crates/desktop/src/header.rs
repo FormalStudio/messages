@@ -132,7 +132,7 @@ pub fn identity(shown: bool, stacked: bool, cx: &mut App) -> Option<AnyElement> 
                 .gap(px(if adwaita { 8. } else { 12. }))
                 .min_w_0()
                 .on_tap(|_, window, cx| crate::ui::dispatch(window, cx, ToggleInfo))
-                .context_menu(move |menu, _, _| crate::sidebar::chat_menu(menu, &menu_chat, false))
+                .context_menu(move |menu, _, cx| crate::sidebar::chat_menu(menu, &menu_chat, false, cx))
                 .child(ui::chat_avatar(&chat, if adwaita { 28. } else { 32. }))
                 .child(
                     v_flex()
@@ -175,7 +175,7 @@ pub fn identity(shown: bool, stacked: bool, cx: &mut App) -> Option<AnyElement> 
             v_flex()
                 .id("thread-identity")
                 .items_center()
-                .context_menu(move |menu, _, _| crate::sidebar::chat_menu(menu, &menu_chat, false))
+                .context_menu(move |menu, _, cx| crate::sidebar::chat_menu(menu, &menu_chat, false, cx))
                 .child(ui::chat_avatar(&chat, IDENTITY_AVATAR))
                 .child(
                     glass().mt(px(-1.)).child(
@@ -202,7 +202,7 @@ pub fn identity(shown: bool, stacked: bool, cx: &mut App) -> Option<AnyElement> 
                 h_flex()
                     .id("thread-identity")
                     .on_tap(|_, window, cx| crate::ui::dispatch(window, cx, ToggleInfo))
-                    .context_menu(move |menu, _, _| crate::sidebar::chat_menu(menu, &menu_chat, false))
+                    .context_menu(move |menu, _, cx| crate::sidebar::chat_menu(menu, &menu_chat, false, cx))
                     .h(px(36.))
                     .pl(px(3.))
                     .pr_2()
@@ -266,7 +266,7 @@ pub fn conversation_items(mut menu: ContextMenu, chat: &Chat, cx: &App) -> Conte
     if ui::look(cx) == ui::Look::Adwaita && assistant_available(cx) {
         menu = menu.item("Catch Me Up", CatchUp).separator();
     }
-    crate::sidebar::chat_menu(menu, chat, false)
+    crate::sidebar::chat_menu(menu, chat, false, cx)
 }
 
 /// Messages' conversation over the transcript: a 40 pt avatar 6 pt from the window's top, the

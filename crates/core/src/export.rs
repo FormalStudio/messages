@@ -20,6 +20,7 @@ fn group_event_text(event: &GroupEvent) -> String {
         GroupEvent::Remove { who } => format!("removed {}", who.as_ref().map_or("someone", handle_name)),
         GroupEvent::Leave => "left the conversation".to_owned(),
         GroupEvent::Photo => "changed the group photo".to_owned(),
+        GroupEvent::Other => "changed the conversation".to_owned(),
     }
 }
 

@@ -6,6 +6,7 @@
 use std::path::Path;
 
 use messages_core::config::Config;
+use messages_core::petrel::split_link;
 
 const OLD_ID: &str = "es.canarycoders.messages";
 
@@ -37,7 +38,8 @@ fn read_json(path: &Path) -> Option<Config> {
 pub fn import(config: &Config) -> String {
     let mut table = toml_edit::DocumentMut::new();
     if let Some(server) = &config.server {
-        table["server_url"] = toml_edit::value(server.url.clone());
+        table["server_url"] =
+            toml_edit::value(split_link(&server.url).map_or_else(|| server.url.clone(), |kept| kept.url));
     }
     if !config.notifications {
         table["notifications"] = toml_edit::value(false);
@@ -81,6 +83,13 @@ mod tests {
         assert_eq!(handle.get().server_url, "http://mac:1234");
         assert!(!handle.get().notifications);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_secret_of_a_pairing_link_stays() {
+        let url = format!("petrel://mac.example:7337/#t0ken.{}", "ab".repeat(32));
+        let text = import(&Config { server: Some(ServerConfig { url, password: String::new() }), ..Config::default() });
+        assert!(text.contains("\"petrel://mac.example:7337\"") && !text.contains("t0ken"), "{text}");
     }
 
     #[test]

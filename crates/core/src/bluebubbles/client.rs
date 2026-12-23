@@ -7,25 +7,24 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use base64::Engine as _;
-use futures_util::future::{BoxFuture, FutureExt, Shared, join_all};
+use futures_util::future::join_all;
 use futures_util::StreamExt;
 use parking_lot::{Mutex, RwLock};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Semaphore, mpsc};
 use url::Url;
 
 use super::map::{
-    DownloadPlan, MapOptions, RawChat, RawContact, RawHandle, RawMessage, RawServerInfo, download_plan, repair_lone_surrogates,
+    MapOptions, RawAttachment, RawChat, RawContact, RawHandle, RawMessage, RawServerInfo, repair_lone_surrogates,
     to_chat, to_contact, to_handle, to_message, to_server_info,
 };
 use super::socket::{SocketEvent, SocketIo};
+use crate::attachments::{AttachmentCache, AttachmentSource, TRANSFER_TIMEOUT, avatars_beside, download_plan, path_string, stream_to, write_square};
 use crate::contacts::ContactIndex;
-use crate::dedupe::{cached_file, cached_file_blocking, sha1_hex, share_by_content};
-use crate::image::{heif_to_png, is_heif, square_thumbnail};
+use crate::dedupe::sha1_hex;
 use crate::model::{Chat, Contact, FocusStatus, Message, Millis, ScheduledMessage, ServerInfo, Service, TapbackKind, macos_major};
 use crate::transport::*;
 
@@ -39,7 +38,6 @@ pub struct BlueBubblesOptions {
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// The server waits half a minute for the chat to leave chat.db.
 const DELETE_TIMEOUT: Duration = Duration::from_secs(45);
-const TRANSFER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// A Mac that went to sleep takes no connection. Giving up on that is an answer: nothing left.
 const SEND_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const ICON_TIMEOUT: Duration = Duration::from_secs(3);
@@ -47,7 +45,6 @@ const ICON_SLOTS: usize = 6;
 const ICONS_DOUBTED: &str = "chat-icons-doubted";
 /// Every contact photo is a full RGBA bitmap while it is cut square.
 const CONTACT_AVATARS: usize = 4;
-const THUMBNAIL_SIDE: u32 = 256;
 
 /// What a message query has to join for a message to map completely.
 const FULL_MESSAGE: [&str; 4] = ["chats", "attachments", "payloadData", "attributedBody"];
@@ -75,13 +72,6 @@ pub(crate) fn server_base(url: &str) -> Result<Url, String> {
         .ok_or_else(|| format!("Invalid server URL \"{trimmed}\""))
 }
 
-fn avatars_beside(attachments: &Path) -> PathBuf {
-    match attachments.parent() {
-        Some(parent) => parent.join("avatars"),
-        None => attachments.join("..").join("avatars"),
-    }
-}
-
 /// One connection per request, used for nothing else and never made again: only then does a
 /// connection that failed mean that nothing was sent. A redirect would be a second one,
 /// after a server that has the whole message. What asks what the server looks like goes this
@@ -105,7 +95,7 @@ fn network(err: reqwest::Error) -> TransportError {
 }
 
 /// reqwest puts the URL, password included, in its message; the cause chain says what went wrong.
-fn describe(err: reqwest::Error) -> String {
+pub(crate) fn describe(err: reqwest::Error) -> String {
     let err = err.without_url();
     let mut message = err.to_string();
     let mut source = std::error::Error::source(&err);
@@ -115,10 +105,6 @@ fn describe(err: reqwest::Error) -> String {
         source = cause.source();
     }
     message
-}
-
-fn io_error(err: std::io::Error) -> TransportError {
-    TransportError::Network(err.to_string())
 }
 
 /// A file that cannot be read has nothing to send.
@@ -134,10 +120,6 @@ fn contacts_fingerprint(contacts: &[RawContact]) -> u64 {
         (contact.id_string(), &contact.display_name, &contact.first_name, &contact.last_name, &contact.nickname, addresses).hash(&mut hasher);
         sum.wrapping_add(hasher.finish())
     })
-}
-
-fn path_string(path: &Path) -> String {
-    path.to_string_lossy().into_owned()
 }
 
 /// `JSON.stringify` drops undefined keys; the server treats a null `partIndex` differently from none.
@@ -266,12 +248,10 @@ struct Connection {
     pump: tokio::task::AbortHandle,
 }
 
-type Download = Shared<BoxFuture<'static, TransportResult<PathBuf>>>;
-
 struct Inner {
     base: Url,
     password: String,
-    attachments_dir: PathBuf,
+    attachments: Arc<AttachmentCache>,
     http: reqwest::Client,
     single_use: reqwest::Client,
     connection: Mutex<Option<Connection>>,
@@ -281,7 +261,6 @@ struct Inner {
     contacts_read: tokio::sync::Mutex<Option<u64>>,
     server_info: RwLock<Option<ServerInfo>>,
     listeners: Mutex<Vec<mpsc::UnboundedSender<TransportEvent>>>,
-    downloads: Mutex<HashMap<String, Download>>,
     /// `any;` chat guids on macOS 26 carry no service, and a message I sent has no
     /// handle to read one from, so every mapped chat records its service here.
     chat_services: RwLock<HashMap<String, Service>>,
@@ -295,7 +274,6 @@ struct Inner {
     icons_doubted: Mutex<Option<SystemTime>>,
     icon_slots: Semaphore,
     avatars_ready: tokio::sync::OnceCell<()>,
-    ffmpeg: tokio::sync::OnceCell<bool>,
 }
 
 #[derive(Default)]
@@ -320,7 +298,7 @@ impl BlueBubblesTransport {
             inner: Arc::new(Inner {
                 base,
                 password: options.password,
-                attachments_dir: options.attachments_dir,
+                attachments: AttachmentCache::new(options.attachments_dir),
                 http,
                 single_use: single_use_client(),
                 connection: Mutex::new(None),
@@ -329,14 +307,12 @@ impl BlueBubblesTransport {
                 contacts_read: tokio::sync::Mutex::new(None),
                 server_info: RwLock::new(None),
                 listeners: Mutex::new(Vec::new()),
-                downloads: Mutex::new(HashMap::new()),
                 chat_services: RwLock::new(HashMap::new()),
                 people: RwLock::new(People::default()),
                 icons: Mutex::new(HashMap::new()),
                 icons_doubted: Mutex::new(doubted),
                 icon_slots: Semaphore::new(ICON_SLOTS),
                 avatars_ready: tokio::sync::OnceCell::new(),
-                ffmpeg: tokio::sync::OnceCell::new(),
             }),
         }
     }
@@ -464,28 +440,13 @@ impl Inner {
         chat_guid.and_then(|guid| self.chat_services.read().get(guid).copied())
     }
 
-    fn cache_path(&self, guid: &str, extension: &str) -> PathBuf {
-        self.attachments_dir.join(format!("{guid}{extension}"))
-    }
-
-    /// Cached attachment paths for a page of messages, all looked up in one blocking call.
+    /// Cached attachment paths for a page of messages.
     async fn resolve_attachment_paths<'a>(&self, messages: impl IntoIterator<Item = &'a RawMessage>) -> HashMap<String, PathBuf> {
-        let candidates: Vec<(String, PathBuf)> = messages
-            .into_iter()
-            .flat_map(|message| message.attachments.iter().flatten())
-            .map(|attachment| {
-                let plan = download_plan(attachment.transfer_name.as_deref(), attachment.mime_type.as_deref(), attachment.is_sticker.unwrap_or(false));
-                (attachment.guid.clone(), self.cache_path(&attachment.guid, &plan.extension))
-            })
-            .collect();
-        if candidates.is_empty() {
-            return HashMap::new();
-        }
-        tokio::task::spawn_blocking(move || {
-            candidates.into_iter().filter_map(|(guid, path)| Some((guid, cached_file_blocking(&path)?))).collect()
-        })
-        .await
-        .unwrap_or_default()
+        let attachments = messages.into_iter().flat_map(|message| message.attachments.iter().flatten());
+        let plan = |attachment: &RawAttachment| {
+            download_plan(attachment.transfer_name.as_deref(), attachment.mime_type.as_deref(), attachment.is_sticker.unwrap_or(false))
+        };
+        self.attachments.resolve(attachments.map(|attachment| (attachment.guid.clone(), plan(attachment))).collect()).await
     }
 
     /// The people added to or removed from a group by `raws`. Someone who was
@@ -579,22 +540,11 @@ impl Inner {
     }
 
     fn avatars_dir(&self) -> PathBuf {
-        avatars_beside(&self.attachments_dir)
+        avatars_beside(self.attachments.dir())
     }
 
     async fn ensure_avatars_dir(&self) -> std::io::Result<()> {
         self.avatars_ready.get_or_try_init(|| tokio::fs::create_dir_all(self.avatars_dir())).await.map(|_| ())
-    }
-
-    /// The square cut is what the window shows; without one the original is used.
-    async fn write_square(&self, bytes: Vec<u8>, square: &Path, fallback: &Path) -> String {
-        let png = tokio::task::spawn_blocking(move || square_thumbnail(&bytes, THUMBNAIL_SIDE)).await.ok().flatten();
-        if let Some(png) = png {
-            if tokio::fs::write(square, png).await.is_ok() {
-                return path_string(square);
-            }
-        }
-        path_string(fallback)
     }
 
     /// The photo as Contacts hands it over is kept as the change marker for the square cut.
@@ -624,7 +574,7 @@ impl Inner {
         }
         self.ensure_avatars_dir().await.ok()?;
         tokio::fs::write(&path, &bytes).await.ok()?;
-        Some(self.write_square(bytes, &square, &path).await)
+        Some(write_square(bytes, &square).await.unwrap_or_else(|| path_string(&path)))
     }
 
     /// The list with photos runs to megabytes and takes seconds over a tunnel, so it gets the
@@ -773,73 +723,12 @@ impl Inner {
         let name = format!("chat-{}-{}", sha1_hex(chat_guid), &sha1_hex(&bytes)[..12]);
         let path = self.avatars_dir().join(format!("{name}.jpg"));
         tokio::fs::write(&path, &bytes).await.ok()?;
-        let icon = self.write_square(bytes, &self.avatars_dir().join(format!("{name}.png")), &path).await;
+        let icon = write_square(bytes, &self.avatars_dir().join(format!("{name}.png"))).await.unwrap_or_else(|| path_string(&path));
         for old in files.iter().filter(|file| file.file_stem().is_none_or(|stem| stem.to_string_lossy() != name)) {
             let _ = tokio::fs::remove_file(old).await;
         }
         self.icons.lock().insert(chat_guid.to_owned(), Some(icon.clone()));
         Some(icon)
-    }
-
-    async fn has_ffmpeg(&self) -> bool {
-        *self.ffmpeg.get_or_init(|| async { tokio::task::spawn_blocking(|| which::which("ffmpeg").is_ok()).await.unwrap_or(false) }).await
-    }
-
-    /// Streams straight to disk: the warm pass fetches sixty megabyte videos in the background.
-    async fn download(&self, route: &str, original: bool, target: &Path) -> TransportResult<()> {
-        let url = self.url(route, &[("original", original.to_string())]);
-        let response = self.http.get(url).timeout(TRANSFER_TIMEOUT).send().await.map_err(network)?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(TransportError::Server { status: status.as_u16(), message: format!("Failed to download attachment (status {})", status.as_u16()) });
-        }
-        let file = tokio::fs::File::create(target).await.map_err(io_error)?;
-        let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, file);
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            writer.write_all(&chunk.map_err(network)?).await.map_err(io_error)?;
-        }
-        writer.flush().await.map_err(io_error)?;
-        writer.into_inner().sync_all().await.map_err(io_error)
-    }
-
-    /// A sticker comes down as the original HEIC and is decoded here, alpha and all;
-    /// when that cannot happen the server's flattened JPEG is taken instead.
-    async fn fetch_attachment(&self, guid: &str, path: &Path, plan: &DownloadPlan) -> TransportResult<()> {
-        tokio::fs::create_dir_all(&self.attachments_dir).await.map_err(io_error)?;
-        let route = format!("/attachment/{}/download", enc(guid));
-        let mut part = path.as_os_str().to_owned();
-        part.push(".part");
-        let part = PathBuf::from(part);
-        let convert = plan.sticker && self.has_ffmpeg().await;
-        self.download(&route, convert || plan.original, &part).await?;
-        if convert {
-            let mut head = Vec::with_capacity(16);
-            if let Ok(file) = tokio::fs::File::open(&part).await {
-                let _ = file.take(16).read_to_end(&mut head).await;
-            }
-            if is_heif(&head) {
-                let mut png = part.as_os_str().to_owned();
-                png.push(".png");
-                let png = PathBuf::from(png);
-                if heif_to_png(&part, &png).await {
-                    tokio::fs::rename(&png, &part).await.map_err(io_error)?;
-                } else {
-                    self.download(&route, false, &part).await?;
-                }
-            }
-        }
-        tokio::fs::rename(&part, path).await.map_err(io_error)
-    }
-
-    async fn fill_cache(&self, guid: &str, plan: DownloadPlan) -> TransportResult<PathBuf> {
-        let path = self.cache_path(guid, &plan.extension);
-        match cached_file(&path).await {
-            Some(existing) if existing != path => return Ok(existing),
-            Some(_) => {}
-            None => self.fetch_attachment(guid, &path, &plan).await?,
-        }
-        share_by_content(&path, &plan.extension).await.map_err(io_error)
     }
 
     async fn refresh_server_info(self: Arc<Self>) {
@@ -964,6 +853,19 @@ impl Inner {
 }
 
 /// Socket events in arrival order; only the chat refetch after a group event runs beside it.
+#[async_trait]
+impl AttachmentSource for Inner {
+    async fn download(&self, guid: &str, original: bool, target: &Path) -> TransportResult<()> {
+        let url = self.url(&format!("/attachment/{}/download", enc(guid)), &[("original", original.to_string())]);
+        let response = self.http.get(url).timeout(TRANSFER_TIMEOUT).send().await.map_err(network)?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(TransportError::Server { status: status.as_u16(), message: format!("Failed to download attachment (status {})", status.as_u16()) });
+        }
+        stream_to(response, target, network).await
+    }
+}
+
 async fn pump(inner: Weak<Inner>, mut events: mpsc::UnboundedReceiver<SocketEvent>) {
     while let Some(event) = events.recv().await {
         let Some(inner) = inner.upgrade() else {
@@ -1075,9 +977,69 @@ fn file_name(path: &Path) -> String {
 }
 
 #[async_trait]
+impl MessageTable for BlueBubblesTransport {
+    /// Whoever asks skips the rows up to it, or has another table in front of them,
+    /// so the group photos and the handle rows are asked for again.
+    async fn latest_row(&self) -> TransportResult<RowCursor> {
+        self.inner.doubt_icons().await;
+        *self.inner.people.write() = People::default();
+        let totals: Value = self.inner.fresh("/server/statistics/totals").await?;
+        let mut cursor = RowCursor { row: totals.get("messages").and_then(Value::as_i64).unwrap_or(0), guid: None };
+        loop {
+            let beyond = WhereClause::new("message.ROWID > :row", Some(json!({ "row": cursor.row })));
+            let (rows, _) = self.inner.query_messages_on(&self.inner.single_use, beyond, &[], "DESC", PAGE_LIMIT, 0).await?;
+            let Some(top) = rows.into_iter().max_by_key(|raw| raw.original_rowid) else { break };
+            if top.original_rowid <= cursor.row {
+                break;
+            }
+            cursor = RowCursor { row: top.original_rowid, guid: Some(top.guid) };
+        }
+        if cursor.guid.is_none() {
+            cursor.guid = self.inner.guid_at(cursor.row).await?;
+        }
+        Ok(cursor)
+    }
+
+    async fn guid_at(&self, row: i64) -> TransportResult<Option<String>> {
+        self.inner.guid_at(row).await
+    }
+
+    async fn rows_since(&self, cursor: &RowCursor) -> TransportResult<Option<u64>> {
+        if cursor.guid.is_some() && self.inner.guid_at(cursor.row).await? != cursor.guid {
+            return Ok(None);
+        }
+        let beyond = WhereClause::new("message.ROWID > :row", Some(json!({ "row": cursor.row })));
+        let (_, total) = self.inner.query_messages(beyond, &["chats"], "ASC", 1, 0).await?;
+        Ok(Some(total))
+    }
+
+    async fn load_rows(&self, after: i64, through: i64) -> TransportResult<Vec<StoredMessage>> {
+        let range = WhereClause::new("message.ROWID > :after AND message.ROWID <= :through", Some(json!({ "after": after, "through": through })));
+        let limit = u32::try_from(through - after).unwrap_or(PAGE_LIMIT).min(PAGE_LIMIT);
+        let (mut raw, _) = self.inner.query_messages(range, &FULL_MESSAGE, "ASC", limit, 0).await?;
+        raw.sort_by_key(|raw| raw.original_rowid);
+        let messages = self.inner.map_messages(&raw, None).await;
+        for (_, message) in raw.iter().zip(&messages).filter(|(raw, _)| changes_icon(raw)) {
+            self.inner.forget_chat_icon(&message.chat_guid).await;
+        }
+        Ok(raw.iter().zip(messages).map(|(raw, message)| StoredMessage { row: raw.original_rowid, message }).collect())
+    }
+
+    async fn changed_messages(&self, since: Millis, until: Option<Millis>, limit: u32, offset: u32) -> TransportResult<Page<Message>> {
+        let major = macos_major(self.inner.server_info.read().as_ref());
+        let (raw, total) = self.inner.query_messages(changed_since(since, until, major), &FULL_MESSAGE, "DESC", limit, offset).await?;
+        Ok(Page { has_more: !raw.is_empty() && u64::from(offset) + (raw.len() as u64) < total, items: self.inner.map_messages(&raw, None).await })
+    }
+}
+
+#[async_trait]
 impl Transport for BlueBubblesTransport {
     fn kind(&self) -> TransportKind {
         TransportKind::BlueBubbles
+    }
+
+    fn table(&self) -> Option<&dyn MessageTable> {
+        Some(self)
     }
 
     async fn connect(&self) -> TransportResult<ServerInfo> {
@@ -1177,59 +1139,6 @@ impl Transport for BlueBubblesTransport {
 
     /// The server has no "highest row" to ask for. The message count is never past
     /// it, since row numbers are not reused, and what lies beyond is one page.
-    /// Whoever asks skips the rows up to it, or has another table in front of them,
-    /// so the group photos and the handle rows are asked for again.
-    async fn latest_row(&self) -> TransportResult<RowCursor> {
-        self.inner.doubt_icons().await;
-        *self.inner.people.write() = People::default();
-        let totals: Value = self.inner.fresh("/server/statistics/totals").await?;
-        let mut cursor = RowCursor { row: totals.get("messages").and_then(Value::as_i64).unwrap_or(0), guid: None };
-        loop {
-            let beyond = WhereClause::new("message.ROWID > :row", Some(json!({ "row": cursor.row })));
-            let (rows, _) = self.inner.query_messages_on(&self.inner.single_use, beyond, &[], "DESC", PAGE_LIMIT, 0).await?;
-            let Some(top) = rows.into_iter().max_by_key(|raw| raw.original_rowid) else { break };
-            if top.original_rowid <= cursor.row {
-                break;
-            }
-            cursor = RowCursor { row: top.original_rowid, guid: Some(top.guid) };
-        }
-        if cursor.guid.is_none() {
-            cursor.guid = self.inner.guid_at(cursor.row).await?;
-        }
-        Ok(cursor)
-    }
-
-    async fn guid_at(&self, row: i64) -> TransportResult<Option<String>> {
-        self.inner.guid_at(row).await
-    }
-
-    async fn rows_since(&self, cursor: &RowCursor) -> TransportResult<Option<u64>> {
-        if cursor.guid.is_some() && self.inner.guid_at(cursor.row).await? != cursor.guid {
-            return Ok(None);
-        }
-        let beyond = WhereClause::new("message.ROWID > :row", Some(json!({ "row": cursor.row })));
-        let (_, total) = self.inner.query_messages(beyond, &["chats"], "ASC", 1, 0).await?;
-        Ok(Some(total))
-    }
-
-    async fn load_rows(&self, after: i64, through: i64) -> TransportResult<Vec<StoredMessage>> {
-        let range = WhereClause::new("message.ROWID > :after AND message.ROWID <= :through", Some(json!({ "after": after, "through": through })));
-        let limit = u32::try_from(through - after).unwrap_or(PAGE_LIMIT).min(PAGE_LIMIT);
-        let (mut raw, _) = self.inner.query_messages(range, &FULL_MESSAGE, "ASC", limit, 0).await?;
-        raw.sort_by_key(|raw| raw.original_rowid);
-        let messages = self.inner.map_messages(&raw, None).await;
-        for (_, message) in raw.iter().zip(&messages).filter(|(raw, _)| changes_icon(raw)) {
-            self.inner.forget_chat_icon(&message.chat_guid).await;
-        }
-        Ok(raw.iter().zip(messages).map(|(raw, message)| StoredMessage { row: raw.original_rowid, message }).collect())
-    }
-
-    async fn changed_messages(&self, since: Millis, until: Option<Millis>, limit: u32, offset: u32) -> TransportResult<Page<Message>> {
-        let major = macos_major(self.inner.server_info.read().as_ref());
-        let (raw, total) = self.inner.query_messages(changed_since(since, until, major), &FULL_MESSAGE, "DESC", limit, offset).await?;
-        Ok(Page { has_more: !raw.is_empty() && u64::from(offset) + (raw.len() as u64) < total, items: self.inner.map_messages(&raw, None).await })
-    }
-
     async fn messages_by_guid(&self, guids: &[String]) -> TransportResult<Vec<Message>> {
         let these = WhereClause::new("message.guid IN (:...guids)", Some(json!({ "guids": guids })));
         let limit = u32::try_from(guids.len()).unwrap_or(PAGE_LIMIT).min(PAGE_LIMIT);
@@ -1281,7 +1190,7 @@ impl Transport for BlueBubblesTransport {
     }
 
     async fn prepare_attachment(&self, path: &Path) -> TransportResult<Upload> {
-        let fitted = crate::image::fit_gif_for_send(path, &self.inner.attachments_dir).await;
+        let fitted = crate::image::fit_gif_for_send(path, self.inner.attachments.dir()).await;
         Upload::read(&fitted).await.map_err(unreadable)
     }
 
@@ -1302,30 +1211,8 @@ impl Transport for BlueBubblesTransport {
         Ok(self.inner.map_message(&raw, Some(chat_guid)).await)
     }
 
-    /// Every entry ends up as a link to a file named by its content, so the same
-    /// GIF sent forty times is one file and one decode, and that shared path is returned.
     async fn attachment_path(&self, attachment_guid: &str, options: AttachmentPathOptions) -> TransportResult<PathBuf> {
-        let plan = download_plan(options.name.as_deref(), options.mime.as_deref(), options.sticker);
-        let job = {
-            let mut downloads = self.inner.downloads.lock();
-            match downloads.get(attachment_guid) {
-                Some(pending) => pending.clone(),
-                None => {
-                    let inner = self.inner.clone();
-                    let guid = attachment_guid.to_owned();
-                    // Spawned so a caller that goes away does not stall the others waiting on it.
-                    let task = tokio::spawn(async move {
-                        let result = inner.fill_cache(&guid, plan).await;
-                        inner.downloads.lock().remove(&guid);
-                        result
-                    });
-                    let job = async move { task.await.unwrap_or_else(|err| Err(TransportError::Network(err.to_string()))) }.boxed().shared();
-                    downloads.insert(attachment_guid.to_owned(), job.clone());
-                    job
-                }
-            }
-        };
-        job.await
+        self.inner.attachments.fetch(self.inner.clone(), attachment_guid, options).await
     }
 
     async fn create_chat(&self, _: Cleared, addresses: &[String], first_message: &str, service: Option<Service>) -> TransportResult<Chat> {
@@ -1978,6 +1865,7 @@ mod tests {
                 TransportEvent::Typing { typing, .. } => format!("typing {typing}"),
                 TransportEvent::Read { read, .. } => format!("read {read}"),
                 TransportEvent::FaceTime { status, .. } => format!("facetime {status:?}"),
+                other => panic!("BlueBubbles tells no {other:?}"),
             });
         }
         println!("events over the run: {seen:?}");

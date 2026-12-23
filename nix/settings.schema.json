@@ -4,7 +4,7 @@
   "type": "object",
   "properties": {
     "server_url": {
-      "description": "The BlueBubbles server on your Mac, for example `http://192.168.1.20:1234`. Its password\ncomes from `config.json` or `MESSAGES_SERVER_PASSWORD`.",
+      "description": "The BlueBubbles server on your Mac, for example `http://192.168.1.20:1234`, or a Petrel\none, for example `petrel://192.168.1.20:7337`. The password, or the part of the pairing\nlink after `/#`, comes from `config.json` or `MESSAGES_SERVER_PASSWORD`.",
       "type": "string",
       "default": "",
       "x-nd-order": 0

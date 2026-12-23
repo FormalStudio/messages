@@ -4,6 +4,10 @@
 #[allow(dead_code)]
 mod testing;
 
+#[path = "../../core/src/petrel/fake.rs"]
+#[allow(dead_code)]
+mod fake;
+
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -1178,6 +1182,7 @@ async fn no_failure_shows_the_address_of_a_request() {
 #[test]
 fn every_route_is_on_the_allowlist() {
     assert_eq!(ROUTES, ALLOWED);
+    assert_eq!(messages_mcp::petrel::ROUTES, ["info", "sync", "contacts", "messages", "search"]);
 }
 
 /// `ROUTES` is all of them only while no other file has an HTTP client, and none uses the parts
@@ -1188,11 +1193,11 @@ fn nothing_but_the_reader_can_reach_the_server() {
     for file in std::fs::read_dir(sources).unwrap() {
         let path = file.unwrap().path();
         let text = std::fs::read_to_string(&path).unwrap();
-        for name in ["BlueBubblesTransport", "MessagesStore", "dyn Transport", "SocketIo", "StateCache", "save_config", "std::process", "fs::write", "File::create", "OpenOptions"] {
+        for name in ["BlueBubblesTransport", "MessagesStore", "dyn Transport", "SocketIo", "StateCache", "PetrelTransport", "save_config", "std::process", "fs::write", "File::create", "OpenOptions"] {
             let code = text.split("#[cfg(test)]").next().unwrap();
             assert!(!code.contains(name), "{} uses {name}", path.display());
         }
-        if !path.ends_with("reader.rs") {
+        if !path.ends_with("reader.rs") && !path.ends_with("petrel.rs") {
             assert!(!text.contains("reqwest"), "{} has an HTTP client", path.display());
         }
     }
@@ -1210,4 +1215,114 @@ fn no_other_route_is_in_the_binary() {
         found += 1;
     }
     assert!(found >= ALLOWED.len());
+}
+
+/// A Petrel on the same Mac as the scripted BlueBubbles server with `rows`.
+async fn petrel(rows: &[Value]) -> fake::Petrel {
+    use petrel_proto as proto;
+    let petrel = fake::Petrel::start().await;
+    {
+        let mut world = petrel.world.lock();
+        world.contacts = vec![proto::Contact { id: "1".into(), name: "Ana Ruiz".into(), addresses: vec!["+34600000001".into()], photo: None }];
+        let chat = |guid: &str, people: &[&str]| proto::Chat {
+            identifier: guid.rsplit(';').next().unwrap().into(),
+            service: proto::Service::Sms,
+            members: people.iter().map(|address| (*address).to_owned()).collect(),
+            ..fake::chat(guid)
+        };
+        let group = proto::Chat { is_group: true, name: Some("Dinner".into()), ..chat(GROUP, &["+34600000001", "+34600000002"]) };
+        world.chats = vec![chat(ANA, &["+34600000001"]), chat(APPLE, &["Apple"]), group];
+        for row in rows {
+            let text = |value: &Value| value.as_str().unwrap().to_owned();
+            let from = row["handle"]["address"].as_str().map(str::to_owned);
+            world.store(proto::Message {
+                from_me: from.is_none(),
+                from,
+                service: proto::Service::Sms,
+                ..fake::message(&text(&row["guid"]), &text(&row["chats"][0]["guid"]), &text(&row["text"]), row["dateCreated"].as_i64().unwrap())
+            });
+        }
+    }
+    petrel
+}
+
+#[tokio::test]
+async fn every_tool_says_the_same_of_a_petrel() {
+    let mut rows: Vec<Value> = (0..600).map(|at| message(&format!("old{at}"), ANA, "+34600000001", "from long ago", 3_600_000 + at)).collect();
+    rows.extend([
+        message("1", APPLE, "Apple", &format!("{}\n@apple.com #222222 %apple.com", code("222222")), 50_000),
+        message("2", GROUP, "+34600000002", "Lunch or dinner?", 40_000),
+        message("3", ANA, "me", "lunch, the code is 444444", 30_000),
+        // It came in last, and was sent before the others.
+        message("4", ANA, "+34600000001", "Je code is 3333", 55_000),
+    ]);
+    let (_server, _, mut old) = fixture(rows.clone()).await;
+    let petrel = petrel(&rows).await;
+    let mut new = Agent::start(&petrel.link).await;
+    for (tool, arguments) in [
+        ("latest_codes", json!({})),
+        ("latest_codes", json!({ "minutes": 100 })),
+        ("recent_messages", json!({ "limit": 200 })),
+        ("recent_messages", json!({ "chat": "dinner" })),
+        ("search_messages", json!({ "query": "LUNCH" })),
+        ("search_messages", json!({ "query": "lunch", "chat": "Ana Ruiz" })),
+        ("list_chats", json!({})),
+        ("wait_for_code", after("c600.0", 5)),
+        ("wait_for_code", after("c10.0", 5)),
+        ("wait_for_code", after("c604.0", 1)),
+    ] {
+        let mut told = [old.ask(tool, arguments.clone()).await, new.ask(tool, arguments.clone()).await];
+        for told in &mut told {
+            // The time in a cursor is the server's.
+            if let Some(cursor) = told.get_mut("cursor") {
+                *cursor = json!(cursor.as_str().unwrap().split_once('.').unwrap().0);
+            }
+        }
+        assert_eq!(told[0], told[1], "{tool} {arguments}");
+        assert!(tool != "wait_for_code" || told[0]["cursor"] == "c604", "{}", told[0]);
+    }
+    assert!(new.place().await.as_str().unwrap().starts_with("c604.1"));
+    let world = petrel.world.lock();
+    assert!(world.requests.iter().all(|request| request.line().starts_with("GET ")));
+    assert_eq!(std::fs::read_dir(&new.home).unwrap().count(), 0, "nothing is written to disk");
+}
+
+#[tokio::test]
+async fn a_code_that_arrives_at_a_petrel_ends_the_wait() {
+    let petrel = petrel(&[message("1", APPLE, "Apple", &code("111111"), 1000)]).await;
+    let mut agent = Agent::start(&petrel.link).await;
+    let cursor = agent.place().await;
+    let id = agent.send("tools/call", json!({ "name": "wait_for_code", "arguments": after(cursor, 20) })).await;
+    while petrel.world.lock().count("GET messages") == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let edited = petrel_proto::Message { edited_at: Some(now()), ..fake::message("2", APPLE, &code("222222"), now()) };
+    petrel.world.lock().store(edited);
+    petrel.world.lock().store(fake::message("3", APPLE, &code("333333"), now()));
+    let answer = agent.read().await;
+    assert_eq!(answer["id"], id);
+    let found = &answer["result"]["structuredContent"];
+    assert_eq!((codes(found), timings(found)), (vec!["333333"], vec!["plausible"]));
+    petrel.world.lock().info.row = 9000;
+    for at in 0..501 {
+        petrel.world.lock().store(fake::message(&format!("m{at}"), ANA, "hi", now()));
+    }
+    assert!(agent.refused("wait_for_code", after("c3.0", 5)).await.contains("too far back"));
+}
+
+#[tokio::test]
+async fn a_petrel_that_is_another_one_is_told_nothing() {
+    let petrel = petrel(&[]).await;
+    let mut agent = Agent::start(&petrel.wrong_link()).await;
+    let mut said = agent.refused("now", json!({})).await;
+    assert!(said.contains("not the server the pairing link was made for"), "{said}");
+    assert!(petrel.world.lock().requests.is_empty());
+    let mut agent = Agent::start(&petrel.link.replace(fake::TOKEN, "another-token")).await;
+    said += &agent.refused("list_chats", json!({})).await;
+    let mut agent = Agent::start(petrel.link.split_once("/#").unwrap().0).await;
+    said += &agent.refused("now", json!({})).await;
+    assert!(said.contains("refused the pairing link") && said.contains("cut off"), "{said}");
+    for secret in [fake::TOKEN, "another-token", PASSWORD, petrel.link.rsplit('.').next().unwrap()] {
+        assert!(!said.contains(secret), "{said}");
+    }
 }

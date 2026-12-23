@@ -89,6 +89,7 @@ pub fn event_text(message: &Message) -> Option<String> {
         }
         GroupEvent::Leave => format!("{who} left the conversation."),
         GroupEvent::Photo => format!("{who} changed the group photo."),
+        GroupEvent::Other => format!("{who} changed the conversation."),
     })
 }
 

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{Chat, Contact, Message, Millis};
 use crate::store::AppState;
-use crate::transport::RowCursor;
+use crate::transport::{RowCursor, StreamPoint};
 
 const VERSION: u32 = 2;
 const MESSAGES_PER_CHAT: usize = 100;
@@ -36,6 +36,9 @@ pub struct CachedState {
     /// without it has its threads paged again.
     #[serde(default)]
     pub cursor: Option<RowCursor>,
+    /// How far into the server's event stream they reach, in the place of `cursor` for a server that has one.
+    #[serde(default)]
+    pub stream: Option<StreamPoint>,
     #[serde(default)]
     pub selected_chat: Option<String>,
     pub chats: Vec<Arc<Chat>>,
@@ -132,7 +135,7 @@ impl StateCache {
         let parse = move || match serde_json::from_slice::<CachedState>(&bytes) {
             Ok(state) if state.version == VERSION => Ok(state),
             // Without a cursor the threads are paged again, and what waits to be sent stays.
-            Ok(state) if state.version == 1 => Ok(CachedState { cursor: None, ..state }),
+            Ok(state) if state.version == 1 => Ok(CachedState { cursor: None, stream: None, ..state }),
             Ok(state) => Err((format!("version {}", state.version), serde_json::from_slice::<Kept>(&bytes))),
             Err(error) => Err((error.to_string(), serde_json::from_slice::<Kept>(&bytes))),
         };
@@ -301,6 +304,7 @@ pub(crate) fn snapshot_for_cache(state: &AppState, outbox: Vec<crate::store::Out
         version: VERSION,
         synced_at: state.last_sync_at,
         cursor: state.cursor.clone(),
+        stream: state.stream.clone(),
         selected_chat: state.selected_chat.clone(),
         chats: state.chats.clone(),
         messages,
@@ -436,7 +440,7 @@ mod tests {
         let dir = temp_dir("debounce");
         let cache = StateCache::new(&dir);
         let snapshot = |n: i64| -> Snapshot {
-            Box::new(move || CachedState { version: VERSION, synced_at: n, cursor: None, selected_chat: None, chats: vec![], messages: HashMap::new(), contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new(), server_account: None, announced: vec![] })
+            Box::new(move || CachedState { version: VERSION, synced_at: n, cursor: None, stream: None, selected_chat: None, chats: vec![], messages: HashMap::new(), contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new(), server_account: None, announced: vec![] })
         };
         cache.schedule(snapshot(1));
         cache.schedule(snapshot(2));
@@ -506,7 +510,7 @@ mod tests {
                 .collect();
             messages.insert(chat.guid.clone(), rows);
         }
-        let state = CachedState { version: VERSION, synced_at: 0, cursor: None, selected_chat: None, chats, messages, contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new(), server_account: None, announced: vec![] };
+        let state = CachedState { version: VERSION, synced_at: 0, cursor: None, stream: None, selected_chat: None, chats, messages, contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new(), server_account: None, announced: vec![] };
         let bytes = serde_json::to_vec(&state).unwrap();
         let started = std::time::Instant::now();
         let runs = 20;

@@ -300,7 +300,8 @@ impl Render for Details {
             )
         };
         let theme = cx.theme().clone();
-        let manage = chat.is_group && capabilities.group_management;
+        let members = chat.is_group && capabilities.group_members;
+        let rename = chat.is_group && capabilities.rename_group;
         let title = chat_title(&chat);
         let subtitle = if chat.is_group {
             format!("{} people \u{b7} {}", chat.participants.len(), service_label(chat.service))
@@ -314,7 +315,7 @@ impl Render for Details {
             let mut wanted = addresses.clone();
             wanted.extend(contact_addresses(&contacts, &handle.address));
             let location = match_friend(&friends, &wanted).cloned();
-            let removable = manage && chat.participants.len() > 2;
+            let removable = members && chat.participants.len() > 2;
             let (copy, remove) = (
                 CopyAddress(handle.address.clone()),
                 RemoveParticipant { chat: chat.guid.clone(), address: handle.address.clone() },
@@ -438,62 +439,66 @@ impl Render for Details {
         let leave_guid = chat.guid.clone();
         let leave_title = title.clone();
 
-        let manage_fields = manage.then(|| {
+        let manage_fields = (members || rename).then(|| {
             let (add_guid, rename_guid) = (chat.guid.clone(), chat.guid.clone());
             let name_unchanged = self.rename.trim() == chat.display_name.as_deref().unwrap_or("");
             v_flex()
                 .gap_2()
                 .px_3()
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            text_field("details-add")
-                                .text(self.add.clone())
-                                .placeholder("Phone number or email")
-                                .label("Add a person")
-                                .flex_1()
-                                .on_change(cx.listener(|this, e: &TextChanged, _, cx| {
-                                    this.add = e.text.clone();
+                .when(members, |col| {
+                    col.child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                text_field("details-add")
+                                    .text(self.add.clone())
+                                    .placeholder("Phone number or email")
+                                    .label("Add a person")
+                                    .flex_1()
+                                    .on_change(cx.listener(|this, e: &TextChanged, _, cx| {
+                                        this.add = e.text.clone();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(button("details-add-button", "Add").disabled(self.add.trim().is_empty()).on_click(
+                                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    let address = this.add.trim().to_owned();
+                                    this.add = SharedString::default();
+                                    if let Some(store) = bridge::store(cx) {
+                                        let chat = add_guid.clone();
+                                        crate::rt::detach(async move { store.add_participant(&chat, &address).await });
+                                    }
                                     cx.notify();
-                                })),
-                        )
-                        .child(button("details-add-button", "Add").disabled(self.add.trim().is_empty()).on_click(
-                            cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                let address = this.add.trim().to_owned();
-                                this.add = SharedString::default();
-                                if let Some(store) = bridge::store(cx) {
-                                    let chat = add_guid.clone();
-                                    crate::rt::detach(async move { store.add_participant(&chat, &address).await });
-                                }
-                                cx.notify();
-                            }),
-                        )),
-                )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            text_field("details-rename")
-                                .text(self.rename.clone())
-                                .placeholder("Group name")
-                                .label("Group name")
-                                .flex_1()
-                                .on_change(cx.listener(|this, e: &TextChanged, _, cx| {
-                                    this.rename = e.text.clone();
-                                    cx.notify();
-                                })),
-                        )
-                        .child(button("details-rename-button", "Rename").disabled(name_unchanged).on_click(
-                            cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                let name = this.rename.trim().to_owned();
-                                if let Some(store) = bridge::store(cx) {
-                                    let chat = rename_guid.clone();
-                                    crate::rt::detach(async move { store.rename_group(&chat, &name).await });
-                                }
-                            }),
-                        )),
-                )
+                                }),
+                            )),
+                    )
+                })
+                .when(rename, |col| {
+                    col.child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                text_field("details-rename")
+                                    .text(self.rename.clone())
+                                    .placeholder("Group name")
+                                    .label("Group name")
+                                    .flex_1()
+                                    .on_change(cx.listener(|this, e: &TextChanged, _, cx| {
+                                        this.rename = e.text.clone();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(button("details-rename-button", "Rename").disabled(name_unchanged).on_click(
+                                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    let name = this.rename.trim().to_owned();
+                                    if let Some(store) = bridge::store(cx) {
+                                        let chat = rename_guid.clone();
+                                        crate::rt::detach(async move { store.rename_group(&chat, &name).await });
+                                    }
+                                }),
+                            )),
+                    )
+                })
         });
 
         v_flex()
@@ -585,7 +590,7 @@ impl Render for Details {
                         .disabled(exporting)
                         .on_click(move |_, window, cx| crate::ui::dispatch(window, cx, export.clone())),
                     )
-                    .when(manage, |col| {
+                    .when(chat.is_group && capabilities.leave_group, |col| {
                         col.child(button("details-leave", "Leave Conversation").destructive().on_click(
                             move |_, window, cx| {
                                 let guid = leave_guid.clone();
@@ -603,11 +608,13 @@ impl Render for Details {
                             },
                         ))
                     })
-                    .child(
-                        button("details-delete", "Delete Conversation")
-                            .destructive()
-                            .on_click(move |_, window, cx| crate::ui::dispatch(window, cx, delete.clone())),
-                    ),
+                    .when(capabilities.delete_chat, |col| {
+                        col.child(
+                            button("details-delete", "Delete Conversation")
+                                .destructive()
+                                .on_click(move |_, window, cx| crate::ui::dispatch(window, cx, delete.clone())),
+                        )
+                    }),
             )
             .into_any_element()
     }

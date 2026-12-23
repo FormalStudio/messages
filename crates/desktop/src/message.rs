@@ -1235,7 +1235,7 @@ pub fn render(
     let effect = message.effect.as_deref().map(|effect| format!("Sent with {}", effect_name(effect)));
     if message.date_edited.is_some() || effect.is_some() || data.receipt.is_some() {
         let caption = |s: String, color: Hsla| text(s).text_size(theme.type_scale.caption).text_color(color);
-        let notify = data.notify && props.capabilities.focus_status;
+        let notify = data.notify && props.capabilities.notify_anyway;
         let (retry, notify_anyway) = (Retry(at(data)), NotifyAnyway(at(data)));
         column.push(
             h_flex()

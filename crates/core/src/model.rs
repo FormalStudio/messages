@@ -254,6 +254,8 @@ pub enum GroupEvent {
     Leave,
     /// The sender set another photo, or took it away.
     Photo,
+    /// Something the server has no name for.
+    Other,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -415,6 +417,24 @@ pub struct ServerInfo {
     /// The login of the newest iMessage chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imessage_account: Option<String>,
+    /// What the server itself says it can do. BlueBubbles does not say, so there it follows
+    /// from the rest of this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features: Option<ServerFeatures>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerFeatures {
+    pub can: Capabilities,
+    /// What is off, with the server's reason.
+    pub off: Vec<FeatureOff>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FeatureOff {
+    pub name: String,
+    pub reason: String,
 }
 
 impl ServerInfo {
@@ -426,20 +446,56 @@ impl ServerInfo {
     }
 }
 
-/// What a server looks like: the Apple Account it names, and the message at one row of its
-/// table. Enough to notice another one on a stable Mac with a single account, and no proof
-/// that it is the same: CLAUDE.md lists what goes unseen. Its address is no part of it, since
-/// a tunnel can lead to another Mac tomorrow, and neither is the host name it reports, which
-/// follows the network.
+impl ServerFeatures {
+    /// Why the feature the settings call `name` is off.
+    pub fn why_off(&self, name: &str) -> Option<&str> {
+        self.off.iter().find(|off| off.name == name).map(|off| off.reason.trim()).filter(|reason| !reason.is_empty())
+    }
+
+    /// One line per reason, with the names of what is off for it.
+    pub fn reasons(&self) -> Vec<String> {
+        let mut lines: Vec<(&str, Vec<&str>)> = Vec::new();
+        for off in &self.off {
+            let reason = off.reason.trim().trim_end_matches('.');
+            match lines.iter_mut().find(|(known, _)| *known == reason) {
+                Some((_, names)) => names.push(&off.name),
+                None => lines.push((reason, vec![&off.name])),
+            }
+        }
+        let line = |(reason, names): (&str, Vec<&str>)| {
+            let names = names.join(", ");
+            if reason.is_empty() { format!("Off on the Mac: {names}.") } else { format!("{reason}. Off for now: {names}.") }
+        };
+        lines.into_iter().map(line).collect()
+    }
+}
+
+/// What a server looks like: the Apple Account it names, and what tells its Mac from another.
+/// Its address is no part of it, since a tunnel can lead to another Mac tomorrow, and neither
+/// is the host name it reports, which follows the network.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerMarks {
     pub account: String,
-    pub row: i64,
-    pub guid: String,
+    #[serde(flatten)]
+    pub mac: MacMark,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MacMark {
+    /// The SHA-256 of the certificate every connection to it was checked against.
+    Certificate { certificate: String },
+    /// The message at one row of its table. Enough to notice another one on a stable Mac with a
+    /// single account, and no proof that it is the same: CLAUDE.md lists what goes unseen.
+    Row { row: i64, guid: String },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Capabilities {
+    pub send_text: bool,
+    pub send_files: bool,
+    pub new_chat: bool,
     pub reactions: bool,
     /// Any emoji, and not only the six named tapbacks.
     pub emoji_reactions: bool,
@@ -449,12 +505,17 @@ pub struct Capabilities {
     pub unsend: bool,
     pub replies: bool,
     pub effects: bool,
-    pub group_management: bool,
+    pub rename_group: bool,
+    /// Adding people to a group and removing them.
+    pub group_members: bool,
+    pub leave_group: bool,
+    pub delete_chat: bool,
     pub mark_unread: bool,
     pub facetime: bool,
     pub scheduled_messages: bool,
     /// Reading a person's Focus, and breaking through it, both landed in Monterey.
     pub focus_status: bool,
+    pub notify_anyway: bool,
 }
 
 /// Leading integer of `macosVersion`, 0 when unknown.
@@ -465,6 +526,9 @@ pub fn macos_major(info: Option<&ServerInfo>) -> u32 {
 }
 
 pub fn capabilities_for(info: Option<&ServerInfo>) -> Capabilities {
+    if let Some(features) = info.and_then(|info| info.features.as_ref()) {
+        return features.can;
+    }
     let private_api = info.is_some_and(|info| info.private_api && info.helper_connected);
     let major = macos_major(info);
     // On macOS 26 the helper calls an IMChat edit selector that no longer exists,
@@ -474,7 +538,12 @@ pub fn capabilities_for(info: Option<&ServerInfo>) -> Capabilities {
     // On macOS 27 every Focus lookup fails in the helper with "Selector not found!",
     // and the failed calls queue behind each other until the server stops answering.
     let before_27 = major < 27;
+    let focus_status = private_api && major >= 12 && before_27;
     Capabilities {
+        // Written before there is a server, it waits for one.
+        send_text: true,
+        send_files: true,
+        new_chat: true,
         reactions: private_api,
         // A 1.x server refuses everything but the six names, and IMEmojiTapback came with Sequoia.
         emoji_reactions: private_api && major >= 15 && info.is_some_and(|info| info.api_versions.contains(&2)),
@@ -484,11 +553,15 @@ pub fn capabilities_for(info: Option<&ServerInfo>) -> Capabilities {
         unsend: private_api,
         replies: private_api,
         effects: private_api,
-        group_management: private_api,
+        rename_group: private_api,
+        group_members: private_api,
+        leave_group: private_api,
+        delete_chat: true,
         mark_unread: private_api,
         facetime: private_api && before_26,
         scheduled_messages: info.is_some(),
-        focus_status: private_api && major >= 12 && before_27,
+        focus_status,
+        notify_anyway: focus_status,
     }
 }
 

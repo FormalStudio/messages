@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::{AgentConfig, ChatPrefs};
 use crate::gifs::GifFavorite;
+use crate::petrel::split_link;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerConfig {
@@ -147,9 +148,19 @@ async fn read_stored_config(file: &Path) -> anyhow::Result<Config> {
         .map_err(|error| anyhow::anyhow!("cannot parse {}, line {} column {}", file.display(), error.line(), error.column()))
 }
 
+/// A pairing link typed whole into the file.
+fn whole_link(config: &mut Config) {
+    if let Some(server) = &mut config.server
+        && let Some(kept) = split_link(&server.url)
+    {
+        *server = kept;
+    }
+}
+
 fn apply_env(config: &mut Config, env: impl Fn(&str) -> Option<String>) {
-    if let (Some(url), Some(password)) = (env("MESSAGES_SERVER_URL"), env("MESSAGES_SERVER_PASSWORD")) {
-        config.server = Some(ServerConfig { url, password });
+    if let Some(url) = env("MESSAGES_SERVER_URL") {
+        let given = split_link(&url).or_else(|| Some(ServerConfig { url, password: env("MESSAGES_SERVER_PASSWORD")? }));
+        config.server = given.or(config.server.take());
     }
     if let Some(font) = env("MESSAGES_FONT") {
         config.font = Some(font);
@@ -171,7 +182,8 @@ fn apply_env(config: &mut Config, env: impl Fn(&str) -> Option<String>) {
     }
 }
 
-/// The file merged with the environment: MESSAGES_SERVER_URL + MESSAGES_SERVER_PASSWORD,
+/// The file merged with the environment: MESSAGES_SERVER_URL + MESSAGES_SERVER_PASSWORD (a
+/// Petrel pairing link is both),
 /// MESSAGES_FONT, MESSAGES_DEMO=1, MESSAGES_AGENT_URL + MESSAGES_AGENT_TOKEN,
 /// MESSAGES_KLIPY_KEY, MESSAGES_CANARYLLM_KEY. An unreadable file logs and loads defaults.
 pub async fn load_config() -> Config {
@@ -179,6 +191,7 @@ pub async fn load_config() -> Config {
         tracing::warn!("config: {error}");
         Config::default()
     });
+    whole_link(&mut config);
     apply_env(&mut config, env_value);
     config
 }
@@ -250,6 +263,20 @@ mod tests {
         assert!(config.demo);
         assert_eq!(config.canaryllm.as_ref().map(|c| (c.api_key.as_str(), c.model.as_deref())), Some(("key", Some("m"))));
         assert!(config.agent.is_none());
+    }
+
+    #[test]
+    fn a_pairing_link_in_the_environment_is_url_and_password() {
+        let secret = format!("t0ken.{}", "ab".repeat(32));
+        let mut config = Config::default();
+        apply_env(&mut config, |name| (name == "MESSAGES_SERVER_URL").then(|| format!("petrel://mac.example:7337/#{secret}")));
+        let linked = Some(ServerConfig { url: "petrel://mac.example:7337".into(), password: secret });
+        assert_eq!(config.server, linked);
+        apply_env(&mut config, |name| (name == "MESSAGES_SERVER_URL").then(|| "http://mac:1234".into()));
+        assert_eq!(config.server, linked);
+        config.server = linked.as_ref().map(|kept| ServerConfig { url: format!("{}/#{}", kept.url, kept.password), password: String::new() });
+        whole_link(&mut config);
+        assert_eq!(config.server, linked);
     }
 
     #[tokio::test]

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
-use crate::model::{Chat, Contact, FocusStatus, Handle, Message, Millis, ScheduledMessage, ServerInfo, ServerMarks, Service, TapbackKind};
+use crate::model::{Chat, Contact, FocusStatus, Handle, MacMark, Message, Millis, ScheduledMessage, ServerInfo, ServerMarks, Service, TapbackKind};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ConnectionStatus {
@@ -26,6 +26,7 @@ pub const SEND_ATTACHMENT_TIMEOUT: Duration = Duration::from_secs(21 * 60);
 /// `Queued` is the answer to a repeat of a send the server is still working on.
 /// `Unsent` is a send of which no byte can have arrived: its one connection was never
 /// made, there was nothing to send, or `looks_the_same` did not let it go.
+/// `Unconfirmed` is the server's own word that nobody will find out whether the send arrived.
 /// `Network` is anything else a request throws, a dropped socket, a timeout or a redirect:
 /// it says nothing about whether the request got through.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -36,6 +37,8 @@ pub enum TransportError {
     Queued(String),
     #[error("{0}")]
     Unsent(String),
+    #[error("{0}")]
+    Unconfirmed(String),
     #[error("{0}")]
     Network(String),
 }
@@ -48,18 +51,43 @@ pub enum FaceTimeStatus {
     Ended,
 }
 
+/// A place in the event stream of a server that numbers its events. `epoch` names the journal
+/// they are in: numbers from another one say nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamPoint {
+    pub epoch: String,
+    pub seq: i64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum TransportEvent {
     Connection { status: ConnectionStatus, error: Option<String> },
     Server(ServerInfo),
     /// A new message. Reactions arrive here too, with `reaction` set.
     Message(Message),
+    /// A new message on a stream that misses none, when it reached the Mac, and whether it came
+    /// while this was not connected. Reactions arrive here too, for the news of them alone.
+    Stored { message: Message, stored_at: Millis, replayed: bool },
     /// A message from before that was edited, read, delivered or refused since.
     MessageChanged(Message),
+    MessageRemoved { guid: String },
     Chat(Chat),
     ChatRemoved { chat_guid: String },
     /// The address book, each time the transport has read a new one.
     Contacts(Vec<Contact>),
+    /// The picture of a group, which arrives after the chat does.
+    ChatIcon { chat_guid: String, icon: String },
+    /// Every chat there is, in place of what is known. What happened before it was not told.
+    Synced { chats: Vec<Chat> },
+    /// Every event up to here was told: the stream can go on from it after a relaunch.
+    Reached(StreamPoint),
+    /// All that happened while this was not connected was told.
+    CaughtUp,
+    /// What became of a send, as the call that sent it would have answered.
+    Sent { temp_guid: String, outcome: TransportResult<Message> },
+    ScheduledChanged,
+    /// Whether the Mac's own connection to Apple is up. Without it no message reaches the Mac.
+    AppleLink { up: bool },
     Typing { chat_guid: String, typing: bool },
     Read { chat_guid: String, read: bool },
     /// `can_answer` is false on the legacy `incoming-facetime` path, which only names the caller.
@@ -191,6 +219,7 @@ pub struct EditOptions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransportKind {
     BlueBubbles,
+    Petrel,
     Demo,
 }
 
@@ -212,44 +241,37 @@ impl Cleared {
     }
 }
 
-/// A best effort to notice another Mac or account behind the address, which nothing on the
-/// connection tells: asks the server what it looks like and compares that with the one
-/// something was `meant` for. It can miss one that looks the same (`ServerMarks`), or that
+/// A best effort to notice another Mac or account behind the address: asks the server what it
+/// looks like and compares that with the one something was `meant` for. A pinned certificate
+/// settles which Mac it is. Where there is none nothing on the connection tells, and it goes by the table. It can miss one that looks the same (`ServerMarks`), or that
 /// takes over between this answer and the request. `heard` gets what the server says about itself.
 pub async fn looks_the_same(transport: &dyn Transport, meant: Option<&ServerMarks>, heard: impl FnOnce(ServerInfo)) -> TransportResult<Cleared> {
     let refused = |why: &str| Err(TransportError::Unsent(why.to_owned()));
     let Some(meant) = meant else { return refused(MAC_UNKNOWN) };
-    let (info, guid) = tokio::try_join!(transport.server_info(), transport.guid_at(meant.row)).map_err(|error| TransportError::Unsent(error.to_string()))?;
+    let same_mac = async {
+        match (&meant.mac, transport.table()) {
+            (MacMark::Row { row, guid }, Some(table)) => Ok(table.guid_at(*row).await?.as_ref() == Some(guid)),
+            (MacMark::Certificate { certificate }, _) => Ok(transport.certificate() == Some(certificate)),
+            (MacMark::Row { .. }, None) => Ok(false),
+        }
+    };
+    let (info, same_mac) = tokio::try_join!(transport.server_info(), same_mac).map_err(|error| TransportError::Unsent(error.to_string()))?;
     let account = info.account().cloned();
     heard(info);
     match account {
-        Some(account) if account == meant.account && guid.as_ref() == Some(&meant.guid) => Ok(Cleared(())),
+        Some(account) if account == meant.account && same_mac => Ok(Cleared(())),
         Some(_) => refused(MAC_OTHER),
         None => refused(MAC_SILENT),
     }
 }
 
+/// The server's message table, for a server whose event stream leaves things out: what it
+/// missed is found by asking for the rows.
 #[async_trait]
-pub trait Transport: Send + Sync + 'static {
-    fn kind(&self) -> TransportKind;
-
-    /// Resolves once the server answered and the event stream is open. Fails on the first error; the store retries.
-    async fn connect(&self) -> TransportResult<ServerInfo>;
-    async fn disconnect(&self);
-    /// What the server says about itself, asked now and on a new connection, like `guid_at` and
-    /// `latest_row`: what comes next can go over a new one too.
-    async fn server_info(&self) -> TransportResult<ServerInfo>;
-    /// Every event from now on. The store is the only subscriber in practice; each call gets its own receiver.
-    fn subscribe(&self) -> mpsc::UnboundedReceiver<TransportEvent>;
-    /// Last known address book, so names resolve before the server's own list arrives.
-    fn seed_contacts(&self, contacts: &[Contact]);
-
-    /// The guid of the message at `row` of the table, None when there is none.
+pub trait MessageTable: Send + Sync {
+    /// The guid of the message at `row` of the table, None when there is none. Asked on a new
+    /// connection, like `latest_row`.
     async fn guid_at(&self, row: i64) -> TransportResult<Option<String>>;
-
-    async fn list_chats(&self, options: ListChatsOptions) -> TransportResult<Page<Chat>>;
-    async fn get_chat(&self, chat_guid: &str) -> TransportResult<Chat>;
-    async fn load_messages(&self, chat_guid: &str, options: LoadMessagesOptions) -> TransportResult<Page<Message>>;
     /// The end of the message table.
     async fn latest_row(&self) -> TransportResult<RowCursor>;
     /// How many messages were stored after `cursor`, or None when the table it came from is gone.
@@ -258,7 +280,38 @@ pub trait Transport: Send + Sync + 'static {
     async fn load_rows(&self, after: i64, through: i64) -> TransportResult<Vec<StoredMessage>>;
     /// Messages read, delivered, edited or unsent after `since`, up to and including `until`.
     async fn changed_messages(&self, since: Millis, until: Option<Millis>, limit: u32, offset: u32) -> TransportResult<Page<Message>>;
-    /// Newest first.
+}
+
+#[async_trait]
+pub trait Transport: Send + Sync + 'static {
+    fn kind(&self) -> TransportKind;
+
+    /// None for a server whose stream goes on from a `StreamPoint` and leaves nothing out. Its
+    /// messages also come with all of their reactions, so none on a message means there are none.
+    fn table(&self) -> Option<&dyn MessageTable>;
+
+    /// The SHA-256 of the one certificate this talks to, where a server is known by that.
+    fn certificate(&self) -> Option<&str> {
+        None
+    }
+
+    /// Where the first stream goes on from. Called before `connect`.
+    fn resume_from(&self, _point: StreamPoint) {}
+
+    /// Resolves once the server answered and the event stream is open. Fails on the first error; the store retries.
+    async fn connect(&self) -> TransportResult<ServerInfo>;
+    async fn disconnect(&self);
+    /// What the server says about itself, asked now, and on a new connection unless every
+    /// connection is checked for whose it is: what comes next can go over a new one too.
+    async fn server_info(&self) -> TransportResult<ServerInfo>;
+    /// Every event from now on. The store is the only subscriber in practice; each call gets its own receiver.
+    fn subscribe(&self) -> mpsc::UnboundedReceiver<TransportEvent>;
+    /// Last known address book, so names resolve before the server's own list arrives.
+    fn seed_contacts(&self, contacts: &[Contact]);
+
+    async fn list_chats(&self, options: ListChatsOptions) -> TransportResult<Page<Chat>>;
+    async fn get_chat(&self, chat_guid: &str) -> TransportResult<Chat>;
+    async fn load_messages(&self, chat_guid: &str, options: LoadMessagesOptions) -> TransportResult<Page<Message>>;
     /// The messages with these guids, in no order; one the Mac no longer has is left out.
     async fn messages_by_guid(&self, guids: &[String]) -> TransportResult<Vec<Message>>;
     async fn search_messages(&self, query: &str, filters: &SearchFilters) -> TransportResult<Vec<Message>>;
@@ -271,6 +324,12 @@ pub trait Transport: Send + Sync + 'static {
     /// nothing, and can take as long as the disk does.
     async fn prepare_attachment(&self, path: &Path) -> TransportResult<Upload>;
     async fn send_attachment(&self, cleared: Cleared, chat_guid: &str, upload: Upload, options: SendAttachmentOptions) -> TransportResult<Message>;
+    /// What became of a send whose answer was lost, told the way that answer would have been:
+    /// `Queued` is one that is not over, and `Network` that nobody could say. `epoch` is the journal
+    /// it was written for. A server that does not keep track of its sends never knows.
+    async fn send_outcome(&self, _temp_guid: &str, _epoch: Option<&str>) -> TransportResult<Message> {
+        Err(TransportError::Network("the server does not keep track of its sends".into()))
+    }
     /// Downloads into the attachment cache when needed and returns the shared local path.
     async fn attachment_path(&self, attachment_guid: &str, options: AttachmentPathOptions) -> TransportResult<PathBuf>;
 

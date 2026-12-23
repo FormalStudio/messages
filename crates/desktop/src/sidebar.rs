@@ -105,6 +105,7 @@ pub fn preview_text(message: Option<&Message>, chat: &Chat) -> String {
             }
             GroupEvent::Leave => format!("{who} left the conversation"),
             GroupEvent::Photo => format!("{who} changed the group photo"),
+            GroupEvent::Other => format!("{who} changed the conversation"),
         };
     }
     let mut body = message.text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -131,7 +132,7 @@ pub fn preview_text(message: Option<&Message>, chat: &Chat) -> String {
 }
 
 /// A conversation's context menu, shared by its row, its pinned cell and the header.
-pub fn chat_menu(menu: ContextMenu, chat: &Chat, open: bool) -> ContextMenu {
+pub fn chat_menu(menu: ContextMenu, chat: &Chat, open: bool, cx: &App) -> ContextMenu {
     let guid = chat.guid.clone();
     let menu = if open { menu.item("Open Conversation", OpenChat(guid.clone())).separator() } else { menu };
     let menu = menu
@@ -146,10 +147,14 @@ pub fn chat_menu(menu: ContextMenu, chat: &Chat, open: bool) -> ContextMenu {
     } else {
         menu.item("Mark as Unread", MarkChatUnread(guid.clone()))
     };
-    menu.item("Show Details", ShowDetails(guid.clone()))
-        .item("Export Conversation\u{2026}", ExportChat(guid.clone()))
-        .separator()
-        .item_destructive("Delete Conversation", DeleteChat(guid))
+    let menu = menu
+        .item("Show Details", ShowDetails(guid.clone()))
+        .item("Export Conversation\u{2026}", ExportChat(guid.clone()));
+    if bridge::store(cx).is_some_and(|store| store.state().capabilities.delete_chat) {
+        menu.separator().item_destructive("Delete Conversation", DeleteChat(guid))
+    } else {
+        menu
+    }
 }
 
 /// The version a chat row renders at: anything it shows that can change.
@@ -452,7 +457,7 @@ impl Sidebar {
                     )
                 })
                 .on_tap(move |_, window, cx| Self::open(&guid, window, cx))
-                .context_menu(move |menu, _, _| chat_menu(menu, &menu_chat, true))
+                .context_menu(move |menu, _, cx| chat_menu(menu, &menu_chat, true, cx))
                 .child(div().relative().child(ui::chat_avatar(chat, picture)).when(unread, |cell| {
                     cell.child(
                         ui::dot(theme.accent, if look == ui::Look::Mac { 14. } else { 12. })
@@ -608,7 +613,7 @@ fn chat_row(guid: &str, selected: bool, cx: &mut App) -> AnyElement {
         .id(format!("chat-{}", chat.identifier))
         .h(px(ROW_HEIGHT))
         .pr_3()
-        .context_menu(move |menu, _, _| chat_menu(menu, &menu_chat, false))
+        .context_menu(move |menu, _, cx| chat_menu(menu, &menu_chat, false, cx))
         .child(
             // The source list insets the row 16 pt; the dot's centre lands 19 pt from the edge
             // and the avatar 28, as measured in Messages.
@@ -680,7 +685,7 @@ fn list_row(guid: &str, selected: bool, cx: &mut App) -> Option<Div> {
         // Clear of the list's selection inset (4 on WinUI, 6 on libadwaita) by the row's padding.
         .px(px(12.))
         .gap(px(12.))
-        .context_menu(move |menu, _, _| chat_menu(menu, &menu_chat, false))
+        .context_menu(move |menu, _, cx| chat_menu(menu, &menu_chat, false, cx))
         .child(ui::chat_avatar(&chat, AVATAR_ROW))
         .child(
             v_flex()
@@ -978,7 +983,7 @@ mod tests {
         Bridge::install(&mut app);
         let config = messages_core::config::Config { demo: true, ..Default::default() };
         let runtime = crate::rt::handle();
-        let store = crate::root::build_store(&config, runtime.clone(), None);
+        let store = crate::root::build_store(&config, runtime.clone(), None).unwrap();
         let alex = "iMessage;-;+14155550134";
         let family = "iMessage;+;chat240119384759";
         runtime.block_on(async {

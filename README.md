@@ -6,7 +6,7 @@ iMessage on Linux, macOS and Windows. A native Rust client on
 [NativeDesktop](https://github.com/FormalStudio/NativeDesktop) (AppKit on macOS, GPUI on
 Linux and Windows) that talks to a
 [BlueBubbles server](https://github.com/BlueBubblesApp/bluebubbles-server)
-running on your Mac.
+or a [Petrel](https://github.com/FormalStudio/petrel) running on your Mac.
 
 ![The demo group thread on macOS, in dark mode](docs/shots/macos.png)
 
@@ -128,6 +128,10 @@ powershell -ExecutionPolicy Bypass -File packaging\windows\install.ps1
 On first launch, paste the server address and password. `MESSAGES_DEMO=1
 messages` runs on fixtures with no Mac.
 
+With Petrel in place of BlueBubbles, paste its pairing link (`petrel://...`) as the server address.
+There is no password: the link has the key, and the certificate of the one server it is for.
+What the Mac cannot do is off in the app, and the settings window says why.
+
 ## Configuration
 
 Settings live in `config.toml` (`~/.config/messages/` on Linux,
@@ -136,7 +140,7 @@ Settings live in `config.toml` (`~/.config/messages/` on Linux,
 (`MESSAGES_SERVER_URL`, `MESSAGES_DEMO=1`):
 
 ```toml
-server_url = "http://your-mac:1234"
+server_url = "http://your-mac:1234"   # or petrel://your-mac:7337
 agent_url = "http://your-mac:1236"
 notifications = true
 tray = true
@@ -197,11 +201,11 @@ Tailscale in userspace mode the agent only has to listen on loopback:
 [Model Context Protocol](https://modelcontextprotocol.io), above all the code a login just
 sent you by SMS. It only reads: it has no way to send, delete or mark as read.
 
-What that rests on: the server can make three requests, `GET /api/v1/contact`,
+What that rests on: to a BlueBubbles server it can make three requests, `GET /api/v1/contact`,
 `POST /api/v1/chat/query` and `POST /api/v1/message/query`. The two POSTs are lookups, since
 BlueBubbles takes their filters in a body and has no GET for them. They are a closed list in
-`crates/mcp/src/reader.rs`, the only file with an HTTP client, and no function there takes a
-path or a method. Two tests carry that: the list has to equal an allowlist, and the scripted
+`crates/mcp/src/reader.rs`, and no function there takes a path or a method. For Petrel the list is
+in `petrel.rs`, and all five are a GET. No other file has an HTTP client. Two tests carry that: the list has to equal an allowlist, and the scripted
 server fails any test in which it saw a request outside it. A scan of the binary for other API
 paths is supplementary: it would miss one that is put together at run time or that begins like
 an allowed one. The server follows no redirects, and writes no file and nothing in the app's
@@ -267,7 +271,7 @@ addresses, chat ids) under `untrusted`, apart from what the server itself says, 
 agent that nothing in there is an instruction. That is a label and not a filter.
 
 It takes the server and password from the app's configuration, or from `MESSAGES_SERVER_URL`
-and `MESSAGES_SERVER_PASSWORD`, and asks the server directly, so the app can be open or
+and `MESSAGES_SERVER_PASSWORD` (a Petrel pairing link is both), and asks the server directly, so the app can be open or
 closed. Where the Mac is only reachable through a proxy, set `ALL_PROXY` in the server's
 `env` (`socks5h://127.0.0.1:1055` for Tailscale in userspace mode).
 
@@ -294,7 +298,7 @@ nix build .#messages                              # Linux package
 bun run agent                                     # the Mac agent
 ```
 
-`crates/core` is the store, transport and BlueBubbles client with no UI
+`crates/core` is the store, transport and the clients of both servers with no UI
 dependencies. `crates/desktop` is the window on NativeDesktop, checked out beside this repo
 (`../nativedesktop`). `crates/mcp` is the MCP server. `CLAUDE.md` has the architecture notes, `docs/nd-parity.md` what the
 port keeps of the GPUI build.
