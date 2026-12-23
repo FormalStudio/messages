@@ -40,6 +40,10 @@ pub const AVATAR_COLUMN: f32 = 28.;
 /// The transcript's side inset to a bubble's edge: 20 pt in Messages, measured; the row's own
 /// layout adds the rest.
 const THREAD_INSET: f32 = 14.;
+/// How far the quick reactions open from a double click, so a third one that slips stays off them,
+/// and the height they need under it.
+const QUICK_MENU_GAP: f32 = 12.;
+const QUICK_MENU_ROOM: f32 = 60.;
 /// The time beside a hovered row's bubble.
 const TIME_COLUMN: f32 = 54.;
 
@@ -385,6 +389,14 @@ pub(crate) fn retry_label(message: &Message) -> &'static str {
     if message.unconfirmed { "Send Again" } else { "Try Again" }
 }
 
+pub fn can_unsend(message: &Message, now: i64) -> bool {
+    message.from_me
+        && !failed(message)
+        && message.service == Service::IMessage
+        && message.date_retracted.is_none()
+        && now - message.date <= UNSEND_WINDOW_MS
+}
+
 /// Gives `el` the menu of the message, or of one attachment of it.
 fn on_menu<E: SubtreeOverrides>(el: E, data: &MessageRowData, props: &RowProps, attachment: Option<&Attachment>) -> E {
     let (data, props, attachment) = (data.clone(), props.clone(), attachment.cloned());
@@ -455,7 +467,6 @@ pub fn message_menu(menu: ContextMenu, data: &MessageRowData, props: &RowProps) 
     let caps = props.capabilities;
     let failed = failed(message);
     let can_answer = can_answer(message);
-    let age = ui::now_ms() - message.date;
     let mut menu = menu;
     let groups = tapback_groups(&message.tapbacks);
     if !groups.is_empty() {
@@ -501,8 +512,11 @@ pub fn message_menu(menu: ContextMenu, data: &MessageRowData, props: &RowProps) 
             menu = menu.entry(MenuItem::action("Edit", Edit(at(data))).enabled(can_edit(message, ui::now_ms())));
         }
         if caps.unsend {
-            menu = menu
-                .entry(MenuItem::action("Undo Send", Unsend(at(data))).destructive().enabled(age <= UNSEND_WINDOW_MS));
+            menu = menu.entry(
+                MenuItem::action("Undo Send", Unsend(at(data)))
+                    .destructive()
+                    .enabled(can_unsend(message, ui::now_ms())),
+            );
         }
     }
     if failed {
@@ -1259,12 +1273,19 @@ pub fn render(data: &MessageRowData, props: &RowProps, media: &Media, theme: &Th
             let (data, props) = (data.clone(), props.clone());
             col.on_double_tap(move |e: &DoubleTapEvent, window, cx| {
                 let (id, at, row) = (window.id(), e.position, format!("row-{}", data.key));
-                let menu = quick_menu(&data, &props, cx);
+                let mut menu = quick_menu(&data, &props, cx);
+                let mut y = at.y + QUICK_MENU_GAP;
+                if y + QUICK_MENU_ROOM > window.viewport_size().height {
+                    (menu, y) = (menu.above(), at.y - QUICK_MENU_GAP);
+                }
                 // The window tree is borrowed while an event is handled.
                 nd::system::spawn(async {}, move |(), cx| {
-                    if let Some((node, Some(frame))) = cx.node_with_id(id, &row) {
-                        let (x, y) = (at.x - frame.origin.x, at.y - frame.origin.y);
-                        nd::components::services::show_context_menu(cx, id, node, x, y, menu);
+                    let Some((node, _)) = cx.node_with_id(id, &row) else { return };
+                    // The tap is in the window's coordinates and the menu's point in the row's.
+                    let tree = cx.semantic_window(id);
+                    let shown = tree.as_ref().and_then(|t| t.root.iter().find(|n| n.test_id.as_deref() == Some(&*row)));
+                    if let Some(origin) = shown.and_then(|n| n.bounds).map(|b| b.origin) {
+                        nd::components::services::show_context_menu(cx, id, node, at.x - origin.x, y - origin.y, menu);
                     }
                 });
             })

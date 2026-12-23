@@ -5,17 +5,19 @@
 use std::time::Duration;
 
 use messages_core::config::Config;
-use messages_core::conversations::{conversation_chats, conversation_messages};
+use messages_core::conversations::{conversation_chats, conversation_guid, conversation_messages};
+use messages_core::model::takes_reaction;
 use messages_core::petrel;
 use messages_core::transport::{ConnectionStatus, ReactOptions, TransportKind};
-use messages_core::{MessagesStore, StoreOptions, can_answer, chat_title, reaction_part};
+use messages_core::{Capabilities, Message, MessagesStore, StoreOptions, can_answer, chat_title, reaction_part};
 use nd::prelude::*;
 
 use crate::actions::*;
 use crate::bridge::{Bridge, ConfigHandle, StoreHandle, Topic};
 use crate::reactions;
+use crate::rows::can_edit;
 use crate::ui::Look;
-use crate::{composer, connect, details, header, new_chat, sidebar, switcher, thread};
+use crate::{composer, connect, details, header, message, new_chat, sidebar, switcher, thread};
 
 const NO_CONVERSATION: &str = "Open a conversation first, then attach files";
 
@@ -461,84 +463,95 @@ impl Root {
     /// (often the composer), so they land here and go to the thread.
     fn message_actions<E: InteractiveElement>(&self, root: E, cx: &mut Context<Self>) -> E {
         root.on_action(cx.listener(|this, Reply(at): &Reply, _, _| {
-            if let Some(store) = this.store() {
-                store.set_replying_to(&this.primary_of(&at.chat), Some(&at.message));
+            if let Some((store, chat)) = this.target(at, message::can_reply) {
+                store.set_replying_to(&chat, Some(&at.message));
             }
         }))
         .on_action(cx.listener(|this, CopyText(at): &CopyText, _, _| {
-            let text = this.store().and_then(|s| s.state().find_message(&at.chat, &at.message).map(|m| m.text.clone()));
+            let Some((store, _)) = this.target(at, |m, _| m.date_retracted.is_none()) else { return };
+            let text = store.state().find_message(&at.chat, &at.message).map(|m| m.text.clone());
             if let Some(text) = text {
                 nd::system::spawn(nd::system::system().clipboard().write_text(text), |_, _| {});
             }
         }))
         .on_action(cx.listener(|this, Translate(at): &Translate, _, cx| {
-            let guid = at.message.clone();
-            this.thread.update(cx, |thread, cx| thread.toggle_translation(&guid, cx));
+            if this.target(at, |m, _| m.date_retracted.is_none()).is_some() {
+                this.thread.update(cx, |thread, cx| thread.toggle_translation(&at.message, cx));
+            }
         }))
         .on_action(cx.listener(|this, Edit(at): &Edit, _, _| {
-            if let Some(store) = this.store() {
-                store.set_editing(&this.primary_of(&at.chat), Some(&at.message));
+            if let Some((store, chat)) = this.target(at, |m, can| can.edit && can_edit(m, crate::ui::now_ms())) {
+                store.set_editing(&chat, Some(&at.message));
             }
         }))
         .on_action(cx.listener(|this, Unsend(at): &Unsend, _, _| {
-            if let Some(store) = this.store().cloned() {
-                let (chat, message) = (this.primary_of(&at.chat), at.message.clone());
+            let can = |m: &Message, can: &Capabilities| can.unsend && message::can_unsend(m, crate::ui::now_ms());
+            if let Some((store, chat)) = this.target(at, can) {
+                let message = at.message.clone();
                 crate::rt::detach(async move { store.unsend(&chat, &message).await });
             }
         }))
         .on_action(cx.listener(|this, Retry(at): &Retry, _, _| {
-            if let Some(store) = this.store() {
-                store.retry(&this.primary_of(&at.chat), &at.message);
+            if let Some((store, chat)) = this.target(at, |m, _| message::failed(m)) {
+                store.retry(&chat, &at.message);
             }
         }))
         .on_action(cx.listener(|this, Discard(at): &Discard, _, _| {
-            if let Some(store) = this.store() {
-                store.discard(&this.primary_of(&at.chat), &at.message);
+            if let Some((store, chat)) = this.target(at, |m, _| message::failed(m)) {
+                store.discard(&chat, &at.message);
             }
         }))
         .on_action(cx.listener(|this, NotifyAnyway(at): &NotifyAnyway, _, _| {
-            if let Some(store) = this.store().cloned() {
-                let (chat, message) = (this.primary_of(&at.chat), at.message.clone());
+            if let Some((store, chat)) = this.target(at, |m, can| can.notify_anyway && m.date_retracted.is_none()) {
+                let message = at.message.clone();
                 crate::rt::detach(async move { store.notify_silenced(&chat, &message).await });
             }
         }))
         .on_action(cx.listener(|this, OpenThread(at): &OpenThread, _, cx| {
-            let guid = at.message.clone();
-            this.thread.update(cx, |thread, cx| thread.open_reply_thread(&guid, cx));
+            if this.is_open(&at.chat) {
+                this.thread.update(cx, |thread, cx| thread.open_reply_thread(&at.message, cx));
+            }
         }))
-        .on_action(|OpenEmoji { at, part }: &OpenEmoji, window, cx| {
+        .on_action(cx.listener(|this, OpenEmoji { at, part }: &OpenEmoji, window, cx| {
+            if this.target(at, |m, can| can.emoji_reactions && message::can_react(m, can)).is_none() {
+                return;
+            }
             let (id, at, part) = (window.id(), at.clone(), *part);
             emoji_picker_at_menu().open(window, cx, move |picked, cx| {
                 if let Some(glyph) = picked {
                     cx.dispatch_action(id, &reactions::put(&at, part, &glyph));
                 }
             });
-        })
+        }))
         .on_action(cx.listener(|this, JumpTo(at): &JumpTo, _, cx| {
-            let guid = at.message.clone();
-            this.thread.update(cx, |thread, cx| thread.jump_to(&guid, cx));
+            if this.is_open(&at.chat) {
+                this.thread.update(cx, |thread, cx| thread.jump_to(&at.message, cx));
+            }
         }))
         .on_action(cx.listener(|this, action: &React, _, _| {
-            if let Some(store) = this.store().cloned() {
+            if let Some((store, _)) = this.target(&action.at, |m, can| takes_reaction(m, action.kind, can)) {
                 let React { at, kind, emoji, part, remove } = action.clone();
                 let options = ReactOptions { emoji, remove, part_index: (part > 0).then_some(part) };
                 crate::rt::detach(async move { store.react(&at.chat, &at.message, kind, options).await });
             }
         }))
         .on_action(cx.listener(|this, OpenAttachment(r): &OpenAttachment, _, cx| {
-            let r = r.clone();
-            this.thread.update(cx, |thread, cx| thread.open_attachment(&r, cx));
+            if this.has_attachment(r) {
+                this.thread.update(cx, |thread, cx| thread.open_attachment(r, cx));
+            }
         }))
         .on_action(cx.listener(|this, SaveAttachment(r): &SaveAttachment, window, cx| {
-            let r = r.clone();
-            this.thread.update(cx, |thread, cx| thread.save_attachment(&r, window, cx));
+            if this.has_attachment(r) {
+                this.thread.update(cx, |thread, cx| thread.save_attachment(r, window, cx));
+            }
         }))
         .on_action(cx.listener(|this, CopyAttachment(r): &CopyAttachment, _, cx| {
-            let r = r.clone();
-            this.thread.update(cx, |thread, cx| thread.copy_attachment(&r, cx));
+            if this.has_attachment(r) {
+                this.thread.update(cx, |thread, cx| thread.copy_attachment(r, cx));
+            }
         }))
         .on_action(cx.listener(|this, CopyAttachmentName(r): &CopyAttachmentName, _, _| {
-            let name = this.store().and_then(|s| {
+            let name = this.store().filter(|_| this.has_attachment(r)).and_then(|s| {
                 s.state()
                     .find_message(&r.at.chat, &r.at.message)
                     .and_then(|m| m.attachments.iter().find(|a| a.guid == r.attachment).map(|a| a.name.clone()))
@@ -548,12 +561,14 @@ impl Root {
             }
         }))
         .on_action(cx.listener(|this, Download(r): &Download, _, cx| {
-            let r = r.clone();
-            this.thread.update(cx, |thread, cx| thread.download(&r, cx));
+            if this.has_attachment(r) {
+                this.thread.update(cx, |thread, cx| thread.download(r, cx));
+            }
         }))
         .on_action(cx.listener(|this, Transcribe(r): &Transcribe, _, cx| {
-            let r = r.clone();
-            this.thread.update(cx, |thread, cx| thread.transcribe(&r, cx));
+            if this.has_attachment(r) {
+                this.thread.update(cx, |thread, cx| thread.transcribe(r, cx));
+            }
         }))
         .on_action(cx.listener(|this, _: &LightboxPrev, _, cx| {
             this.thread.update(cx, |thread, cx| thread.step_lightbox(-1, cx));
@@ -581,17 +596,40 @@ impl Root {
             });
         }))
         .on_action(cx.listener(|this, ShowAttachment(r): &ShowAttachment, window, cx| {
-            let (r, window) = (r.clone(), window.id());
-            this.thread.update(cx, |thread, cx| thread.show_attachment(&r, window, cx));
+            if this.has_attachment(r) {
+                let window = window.id();
+                this.thread.update(cx, |thread, cx| thread.show_attachment(r, window, cx));
+            }
         }))
     }
 
-    /// The conversation a member chat folds into: replies, drafts and edits key on it.
-    fn primary_of(&self, chat: &str) -> String {
-        match self.store() {
-            Some(store) => messages_core::conversations::conversation_guid(&store.state().grouping, chat).to_owned(),
-            None => chat.to_owned(),
-        }
+    /// Whether `chat` is of the conversation on screen. A menu outlives a switch to another one.
+    fn is_open(&self, chat: &str) -> bool {
+        let Some(store) = self.store().filter(|_| self.new_chat.is_none()) else { return false };
+        let state = store.state();
+        let primary = |guid| conversation_guid(&state.grouping, guid);
+        state.selected_chat.as_deref().is_some_and(|open| primary(open) == primary(chat))
+    }
+
+    /// The store and the conversation a chosen action goes to, which replies, drafts and edits
+    /// key on. `None` once the conversation is no longer open or the message no longer takes it.
+    fn target(
+        &self,
+        at: &MessageRef,
+        takes: impl FnOnce(&Message, &Capabilities) -> bool,
+    ) -> Option<(MessagesStore, String)> {
+        let store = self.store().filter(|_| self.is_open(&at.chat))?;
+        let state = store.state();
+        let message = state.find_message(&at.chat, &at.message)?;
+        takes(message, &state.capabilities)
+            .then(|| (store.clone(), conversation_guid(&state.grouping, &at.chat).to_owned()))
+    }
+
+    fn has_attachment(&self, r: &AttachmentRef) -> bool {
+        let there = |m: &Message, _: &Capabilities| {
+            m.date_retracted.is_none() && m.attachments.iter().any(|a| a.guid == r.attachment)
+        };
+        self.target(&r.at, there).is_some()
     }
 
     fn actions<E: InteractiveElement>(&self, root: E, pairing: bool, cx: &mut Context<Self>) -> E {
