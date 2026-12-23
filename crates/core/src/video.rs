@@ -12,11 +12,12 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use crate::audio::AudioSink;
 
@@ -372,6 +373,11 @@ mod tests {
 
     /// A one second test pattern with a tone, rendered once by ffmpeg under target/.
     fn fixture() -> Option<PathBuf> {
+        static FIXTURE: OnceLock<Option<PathBuf>> = OnceLock::new();
+        FIXTURE.get_or_init(render_fixture).clone()
+    }
+
+    fn render_fixture() -> Option<PathBuf> {
         if !available() {
             return None;
         }
@@ -400,26 +406,44 @@ mod tests {
         (positions, playback.ended())
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    /// On a clock that only moves while nothing is left to do, so how fast ffmpeg gets to run
+    /// decides nothing. Without its sound, which a device would play in real time.
+    #[tokio::test(start_paused = true)]
     async fn plays_a_clip_to_the_end_in_order_and_from_a_seek() {
         let Some(path) = fixture() else { return };
         let info = probe(&path).await.expect("probe");
         assert_eq!((info.width, info.height, info.has_audio), (160, 120, true));
         assert!((info.fps - 30.).abs() < 0.01 && (info.duration - 1.).abs() < 0.1, "{info:?}");
 
+        let silent = VideoInfo { has_audio: false, ..info };
         let runtime = tokio::runtime::Handle::current();
-        let started = std::time::Instant::now();
-        let (positions, ended) = collect(&runtime, &path, &info, 0.).await;
+        let started = Instant::now();
+        let (positions, ended) = collect(&runtime, &path, &silent, 0.).await;
         assert!(ended);
-        assert!(positions.len() >= 15, "{} frames", positions.len());
+        assert_eq!(positions.len(), 30, "{positions:?}");
         assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(positions[0] < 0.01);
-        assert!(started.elapsed().as_secs_f64() > 0.8, "frames were not paced");
+        let took = started.elapsed().as_secs_f64();
+        assert!((0.95..1.05).contains(&took), "one second of frames took {took}");
 
-        let (positions, ended) = collect(&runtime, &path, &info, 0.5).await;
+        let (positions, ended) = collect(&runtime, &path, &silent, 0.5).await;
         assert!(ended);
         assert!((positions[0] - 0.5).abs() < 0.01, "first frame at {}", positions[0]);
-        assert!(positions.len() <= 16, "{} frames after the seek", positions.len());
+        assert!((14..=16).contains(&positions.len()), "{} frames after the seek", positions.len());
+    }
+
+    /// In real time and with the sound, where a busy host makes for late frames that are dropped,
+    /// so it says nothing of how many there are.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plays_a_clip_with_its_sound_to_the_end() {
+        let Some(path) = fixture() else { return };
+        let info = probe(&path).await.expect("probe");
+        for from in [0., 0.5] {
+            let (positions, ended) = collect(&tokio::runtime::Handle::current(), &path, &info, from).await;
+            assert!(ended);
+            assert!((positions[0] - from).abs() < 0.01, "first frame at {}", positions[0]);
+            assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+        }
     }
 
     #[test]
