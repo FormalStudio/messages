@@ -390,12 +390,12 @@ fn real_launch_focuses_the_message_field() {
     assert!(focused.iter().any(|id| id == "composer.field"), "the message field has focus, not {focused:?}");
 }
 
-/// A real two-finger swipe right over a received bubble (posted at the HID tap) opens Reply; a
-/// click elsewhere closes it, with frames across the close so the arrow can be checked for
-/// clipping. A long swipe then runs Reply.
+/// Real two-finger swipes right over a received bubble (posted at the HID tap): a short one
+/// springs back, recorded as it goes so the arrow can be checked for clipping, and one past the
+/// reply distance runs Reply as the fingers lift.
 #[cfg(target_os = "macos")]
 #[test]
-fn real_swipe_to_reply_and_back_is_captured() {
+fn real_swipe_to_reply_is_captured() {
     use ndshell::input::{GesturePhase, scroll_event};
     if !real_allowed() {
         println!("skipped: opens a real window; run with ND_REAL=1");
@@ -431,44 +431,33 @@ fn real_swipe_to_reply_and_back_is_captured() {
     ndshell::input::click(at);
     std::thread::sleep(Duration::from_millis(300));
     shoot("clicked");
-    // Fingers to the right: the row slides right and shows Reply, which stays open once the
-    // fingers lift.
-    post(0, GesturePhase::Began);
-    for _ in 0..15 {
-        post(20, GesturePhase::Changed);
-    }
-    // The fingers rest before they lift, so the release carries no fling into a full swipe.
-    std::thread::sleep(Duration::from_millis(200));
-    post(0, GesturePhase::Changed);
-    post(0, GesturePhase::Ended);
-    std::thread::sleep(Duration::from_millis(700));
-    shoot("open");
-    // A click elsewhere closes it: the row slides back with the arrow whole, recorded as it goes
-    // (a screenshot takes longer than the slide).
+    // A screenshot takes longer than the spring back.
     let video = dir.join("shot-swipe-back.mov");
     let _ = std::fs::remove_file(&video);
-    let rect = format!(
-        "-R{},{},{},{}",
-        frame.origin.x + row.x,
-        frame.origin.y + row.y - 20.,
-        row.width,
-        row.height + 40.
-    );
+    let rect =
+        format!("-R{},{},{},{}", frame.origin.x + row.x, frame.origin.y + row.y - 20., row.width, row.height + 40.);
     let mut recording =
         std::process::Command::new("screencapture").args(["-x", "-v", "-V2", &rect]).arg(&video).spawn().unwrap();
     std::thread::sleep(Duration::from_millis(500));
-    ndshell::input::click((at.0 + 400., at.1));
+    post(0, GesturePhase::Began);
+    for _ in 0..8 {
+        post(5, GesturePhase::Changed);
+    }
+    // The fingers rest before they lift, so the release carries no fling.
+    std::thread::sleep(Duration::from_millis(200));
+    post(0, GesturePhase::Changed);
+    post(0, GesturePhase::Ended);
     let _ = recording.wait();
     println!("recording {}", video.display());
-    shoot("closed");
-    // A long swipe runs Reply and the row slides back on its own.
+    shoot("short");
+    // Past the distance Reply arms, and the row slides back on its own once the fingers lift.
     std::thread::sleep(Duration::from_millis(300));
     post(0, GesturePhase::Began);
     for _ in 0..40 {
         post(20, GesturePhase::Changed);
     }
-    shoot("full");
+    shoot("armed");
     post(0, GesturePhase::Ended);
     std::thread::sleep(Duration::from_millis(700));
-    shoot("full-after");
+    shoot("replied");
 }

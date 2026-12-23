@@ -12,9 +12,8 @@ use messages_core::image::{ImageSize, fit_inside};
 use messages_core::open::{TextSegment, split_links};
 use messages_core::{
     Attachment, Capabilities, DeliveryState, Message, MessagePart, RichRun, Service, TextEffect, can_answer,
-    delivery_state, handle_name, quick_reactions, reaction_part,
+    delivery_state, handle_name, reaction_part,
 };
-use nd::components::ContextMenuRequested;
 use nd::components::media::{BUBBLE, bubble_corners};
 use nd::prelude::*;
 use nd::theme::{FillRole, Preset};
@@ -72,8 +71,6 @@ pub struct RowProps {
     pub replies: Option<String>,
     pub highlighted: bool,
     pub translation: Option<Translation>,
-    /// Numbers what is open over this message (`Thread::popup`); 0 is nothing.
-    pub popup: u32,
     /// The pointer is over the row: its time shows beside the bubble.
     pub hovered: bool,
 }
@@ -388,41 +385,10 @@ pub(crate) fn retry_label(message: &Message) -> &'static str {
     if message.unconfirmed { "Send Again" } else { "Try Again" }
 }
 
-/// What sits over a message: the overlay, and the point of the row it hangs from, or `None` for
-/// the bubble.
-pub struct Popup {
-    pub at: Option<(f32, f32)>,
-    pub overlay: AnyElement,
-}
-
-/// Gives `el` the message's menu: ours with the quick reactions on top, or nd's on macOS and for a
-/// message that takes no reaction.
+/// Gives `el` the menu of the message, or of one attachment of it.
 fn on_menu<E: SubtreeOverrides>(el: E, data: &MessageRowData, props: &RowProps, attachment: Option<&Attachment>) -> E {
-    if reactions::PLATFORM_MENU || !can_react(&data.message, &props.capabilities) {
-        let (data, props, attachment) = (data.clone(), props.clone(), attachment.cloned());
-        return el.context_menu(move |menu, _, cx| menu_of(menu, &data, &props, attachment.as_ref(), cx));
-    }
-    let (at, attachment, row) = (at(data), attachment.map(|a| a.guid.clone()), format!("row-{}", data.key));
-    el.update_scope(|scope| scope.context_menu = true).on_native(move |e: &ContextMenuRequested, window, _| {
-        let (id, row) = (window.id(), row.clone());
-        let mut menu = OpenMessageMenu { at: at.clone(), attachment: attachment.clone(), x: e.x, y: e.y };
-        // The window tree is borrowed while an event is handled.
-        nd::system::spawn(async {}, move |(), cx| {
-            let tree = cx.semantic_window(id);
-            let origin = |key: &str| {
-                let node = tree.as_ref()?.root.iter().find(|node| node.test_id.as_deref() == Some(key))?;
-                node.bounds.map(|bounds| bounds.origin)
-            };
-            // The point is the clicked element's, and the menu hangs in the row.
-            if let Some(guid) = &menu.attachment
-                && let (Some(from), Some(to)) = (origin(&format!("att-{guid}")), origin(&row))
-            {
-                menu.x += from.x - to.x;
-                menu.y += from.y - to.y;
-            }
-            cx.dispatch_action(id, &menu);
-        });
-    })
+    let (data, props, attachment) = (data.clone(), props.clone(), attachment.cloned());
+    el.context_menu(move |menu, _, cx| menu_of(menu, &data, &props, attachment.as_ref(), cx))
 }
 
 pub fn can_react(message: &Message, capabilities: &Capabilities) -> bool {
@@ -433,15 +399,15 @@ pub fn can_reply(message: &Message, capabilities: &Capabilities) -> bool {
     capabilities.replies && can_answer(message)
 }
 
-/// The menu of the message, or of one attachment of it.
-pub fn menu_of(
+fn menu_of(
     menu: ContextMenu,
     data: &MessageRowData,
     props: &RowProps,
     attachment: Option<&Attachment>,
     cx: &App,
 ) -> ContextMenu {
-    let menu = if reactions::PLATFORM_MENU { react_submenu(menu, data, props, attachment, cx) } else { menu };
+    let quick = quick_buttons(data, props, attachment, cx);
+    let menu = if quick.is_empty() { menu } else { menu.buttons("React", quick).separator() };
     let Some(attachment) = attachment else { return message_menu(menu, data, props) };
     let reference = AttachmentRef { at: at(data), attachment: attachment.guid.clone() };
     let menu = if can_reply(&data.message, &props.capabilities) {
@@ -455,31 +421,31 @@ pub fn menu_of(
         .item("Copy File Name", CopyAttachmentName(reference))
 }
 
-/// React for a platform's own menu, which holds rows only.
-fn react_submenu(
-    menu: ContextMenu,
+/// The quick reactions on the message, or on one attachment of it, the ones used most first, and
+/// the button for the rest.
+fn quick_buttons(
     data: &MessageRowData,
     props: &RowProps,
     attachment: Option<&Attachment>,
     cx: &App,
-) -> ContextMenu {
+) -> Vec<MenuButton> {
+    let Some(store) = crate::bridge::store(cx) else { return Vec::new() };
     if !can_react(&data.message, &props.capabilities) {
-        return menu;
+        return Vec::new();
     }
-    let Some(store) = crate::bridge::store(cx) else { return menu };
-    let (at, part) = (at(data), reaction_part(&data.message, attachment.map(|a| a.guid.as_str())));
-    let mine = reactions::mine(&data.message, part);
-    let any = props.capabilities.emoji_reactions;
-    let mut react = Menu::new("React");
-    for glyph in quick_reactions(&store.state().reaction_counts, any, mine.as_deref()) {
-        let action = reactions::react(&at, part, mine.as_deref(), &glyph);
-        let item = MenuItem::action(format!("{glyph}  {}", reactions::name_of(&glyph)), action.clone());
-        react = react.item(item.checked(action.remove));
+    let part = reaction_part(&data.message, attachment.map(|a| a.guid.as_str()));
+    let counts = &store.state().reaction_counts;
+    reactions::quick(&at(data), &data.message, part, counts, props.capabilities.emoji_reactions)
+}
+
+/// The quick reactions on their own, where the message was double-clicked.
+fn quick_menu(data: &MessageRowData, props: &RowProps, cx: &App) -> ContextMenu {
+    let quick = quick_buttons(data, props, None, cx);
+    // A Mac's menu holds the row as a submenu, which alone would only be in the way.
+    if cfg!(target_os = "macos") {
+        return quick.into_iter().map(reactions::as_item).fold(ContextMenu::default(), ContextMenu::entry);
     }
-    if any {
-        react = react.item(MenuItem::separator()).item(MenuItem::action("Other Emoji\u{2026}", OpenEmoji { at, part }));
-    }
-    menu.submenu(react).separator()
+    ContextMenu::default().buttons("React", quick)
 }
 
 /// The message's own commands: who reacted, retry, reply, copy, translate, links, the first
@@ -496,7 +462,7 @@ pub fn message_menu(menu: ContextMenu, data: &MessageRowData, props: &RowProps) 
         let mut who = Menu::new("Reactions");
         for group in groups {
             for name in group.who {
-                who = who.item(MenuItem::action(format!("{}  {name}", group.glyph), CloseTapbacks).enabled(false));
+                who = who.item(MenuItem::action(format!("{}  {name}", group.glyph), JumpTo(at(data))).enabled(false));
             }
         }
         menu = menu.submenu(who).separator();
@@ -1051,13 +1017,7 @@ fn link_card(
 
 /// The whole row: the sender's name and avatar in a group, the quoted message, the blocks with
 /// the tail on the last one at a run's end, reactions, translation, replies and the receipt.
-pub fn render(
-    data: &MessageRowData,
-    props: &RowProps,
-    media: &Media,
-    popup: Option<Popup>,
-    theme: &Theme,
-) -> AnyElement {
+pub fn render(data: &MessageRowData, props: &RowProps, media: &Media, theme: &Theme) -> AnyElement {
     let message = &data.message;
     let from_me = message.from_me;
     let side = if from_me { BubbleSide::Sent } else { BubbleSide::Received };
@@ -1287,14 +1247,6 @@ pub fn render(
     // row to its bounds, so the row makes room for them.
     let lift = if groups.is_empty() { 0. } else { BUBBLE.reaction_lift };
     let can_react = can_react(message, &props.capabilities);
-    let open_picker = OpenTapbacks(at(data));
-    let (over_row, over_bubble) = match popup {
-        Some(Popup { at: Some((x, y)), overlay }) => {
-            (Some(div().absolute().left(px(x)).top(px(y)).child(overlay)), None)
-        }
-        Some(Popup { at: None, overlay }) => (None, Some(overlay)),
-        None => (None, None),
-    };
     v_flex()
         .id(format!("row-{}", data.key))
         .w_full()
@@ -1302,14 +1254,21 @@ pub fn render(
         .pt(px(gap + lift))
         .when(from_me, |col| col.items_end())
         .when(props.highlighted, |col| col.bg(theme.selection))
-        .relative()
         .map(|row| on_menu(row, data, props, None))
         .when(can_react, |col| {
-            col.on_double_tap(move |_: &DoubleTapEvent, window, cx| {
-                crate::ui::dispatch(window, cx, open_picker.clone())
+            let (data, props) = (data.clone(), props.clone());
+            col.on_double_tap(move |e: &DoubleTapEvent, window, cx| {
+                let (id, at, row) = (window.id(), e.position, format!("row-{}", data.key));
+                let menu = quick_menu(&data, &props, cx);
+                // The window tree is borrowed while an event is handled.
+                nd::system::spawn(async {}, move |(), cx| {
+                    if let Some((node, Some(frame))) = cx.node_with_id(id, &row) {
+                        let (x, y) = (at.x - frame.origin.x, at.y - frame.origin.y);
+                        nd::components::services::show_context_menu(cx, id, node, x, y, menu);
+                    }
+                });
             })
         })
-        .children(over_row)
         .children(sender)
         .child(
             h_flex()
@@ -1326,8 +1285,7 @@ pub fn render(
                         .gap_1()
                         .when(from_me, |col| col.items_end())
                         .when(!from_me, |col| col.items_start())
-                        .children(column)
-                        .children(over_bubble),
+                        .children(column),
                 )
                 .when(!from_me, |row| row.child(time_column(&time, false, props.hovered, theme))),
         )

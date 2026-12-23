@@ -78,21 +78,12 @@ message_actions!(
     Discard,
     NotifyAnyway,
     OpenThread,
-    JumpTo,
-    OpenTapbacks
+    JumpTo
 );
 
 actions!(
     messages,
     [
-        CloseTapbacks,
-        PopupUp,
-        PopupDown,
-        PopupLeft,
-        PopupRight,
-        PopupNext,
-        PopupPrevious,
-        PopupPick,
         LightboxPrev,
         LightboxNext,
         LightboxCopy,
@@ -120,17 +111,6 @@ pub struct React {
 pub struct OpenEmoji {
     pub at: MessageRef,
     pub part: u32,
-}
-
-/// A message's context menu, at a point of its row.
-#[derive(Clone, PartialEq, Debug, Action)]
-#[action(namespace = messages, no_json)]
-pub struct OpenMessageMenu {
-    pub at: MessageRef,
-    /// The attachment that was clicked.
-    pub attachment: Option<String>,
-    pub x: f32,
-    pub y: f32,
 }
 
 /// An attachment of a message: open it, copy it, copy its name.
@@ -237,14 +217,6 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("secondary-c", LightboxCopy, Some("Lightbox")),
         KeyBinding::new("space", LightboxPlay, Some("Lightbox")),
         KeyBinding::new("m", LightboxMute, Some("Lightbox")),
-        KeyBinding::new("up", PopupUp, Some("MessagePopup")),
-        KeyBinding::new("down", PopupDown, Some("MessagePopup")),
-        KeyBinding::new("left", PopupLeft, Some("MessagePopup")),
-        KeyBinding::new("right", PopupRight, Some("MessagePopup")),
-        KeyBinding::new("tab", PopupNext, Some("MessagePopup")),
-        KeyBinding::new("shift-tab", PopupPrevious, Some("MessagePopup")),
-        KeyBinding::new("enter", PopupPick, Some("MessagePopup")),
-        KeyBinding::new("space", PopupPick, Some("MessagePopup")),
         KeyBinding::new("backspace", RemoveLastRecipient, Some("NewChatTo")),
     ]);
     cx.bind_keys(bindings);

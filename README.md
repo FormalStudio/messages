@@ -48,7 +48,7 @@ On Linux with the Adwaita look, and on Windows:
 | Scheduled sends, notifications, Markdown export | yes | yes |
 | Pin, mute, draft sync between clients | yes | yes |
 | Tapbacks | receive | yes |
-| Tapbacks with any emoji | receive | BlueBubbles 2.0 on macOS 15 or later |
+| Tapbacks with any emoji | receive | Petrel, or BlueBubbles 2.0 on macOS 15 or later |
 | Typing indicators, read receipts, replies, unsend, effects | no | yes |
 | Rename groups, add and remove people | no | yes |
 

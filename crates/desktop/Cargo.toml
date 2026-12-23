@@ -19,7 +19,6 @@ base64 = "0.22"
 emojis = "0.9"
 nd = { git = "https://github.com/FormalStudio/NativeDesktop", branch = "main", features = ["settings-ui"] }
 nd-settings = { git = "https://github.com/FormalStudio/NativeDesktop", branch = "main" }
-nd-ui = { git = "https://github.com/FormalStudio/NativeDesktop", branch = "main" }
 nd-ipc = { git = "https://github.com/FormalStudio/NativeDesktop", branch = "main" }
 
 [target.'cfg(unix)'.dependencies]
@@ -28,6 +27,7 @@ rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
 nd = { git = "https://github.com/FormalStudio/NativeDesktop", branch = "main", features = ["test", "audit"] }
+nd-ui = { git = "https://github.com/FormalStudio/NativeDesktop", branch = "main" }
 nd-test = { git = "https://github.com/FormalStudio/NativeDesktop", branch = "main" }
 ndshell = { git = "https://github.com/FormalStudio/NativeDesktop", branch = "main" }
 nd-backend-gpui = { git = "https://github.com/FormalStudio/NativeDesktop", branch = "main", features = ["capture"] }

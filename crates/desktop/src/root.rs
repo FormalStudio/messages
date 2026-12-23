@@ -13,7 +13,7 @@ use nd::prelude::*;
 
 use crate::actions::*;
 use crate::bridge::{Bridge, ConfigHandle, StoreHandle, Topic};
-use crate::reactions::Page;
+use crate::reactions;
 use crate::ui::Look;
 use crate::{composer, connect, details, header, new_chat, sidebar, switcher, thread};
 
@@ -506,21 +506,14 @@ impl Root {
             let guid = at.message.clone();
             this.thread.update(cx, |thread, cx| thread.open_reply_thread(&guid, cx));
         }))
-        .on_action(cx.listener(|this, OpenTapbacks(at): &OpenTapbacks, _, cx| {
-            let guid = at.message.clone();
-            this.thread.update(cx, |thread, cx| thread.open_reactions(&guid, None, Page::Quick, cx));
-        }))
-        .on_action(cx.listener(|this, OpenEmoji { at, part }: &OpenEmoji, _, cx| {
-            let (guid, part) = (at.message.clone(), Some(*part));
-            this.thread.update(cx, |thread, cx| thread.open_reactions(&guid, part, Page::Emoji, cx));
-        }))
-        .on_action(cx.listener(|this, menu: &OpenMessageMenu, _, cx| {
-            let menu = menu.clone();
-            this.thread.update(cx, |thread, cx| thread.open_menu(&menu, cx));
-        }))
-        .on_action(cx.listener(|this, _: &CloseTapbacks, _, cx| {
-            this.thread.update(cx, |thread, cx| thread.close_popup(cx));
-        }))
+        .on_action(|OpenEmoji { at, part }: &OpenEmoji, window, cx| {
+            let (id, at, part) = (window.id(), at.clone(), *part);
+            emoji_picker_at_menu().open(window, cx, move |picked, cx| {
+                if let Some(glyph) = picked {
+                    cx.dispatch_action(id, &reactions::put(&at, part, &glyph));
+                }
+            });
+        })
         .on_action(cx.listener(|this, JumpTo(at): &JumpTo, _, cx| {
             let guid = at.message.clone();
             this.thread.update(cx, |thread, cx| thread.jump_to(&guid, cx));

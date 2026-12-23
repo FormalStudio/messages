@@ -15,16 +15,12 @@ use messages_core::conversations::{
     conversation_focus, conversation_handles, conversation_has_older, conversation_key, conversation_loading,
     conversation_messages, conversation_typing,
 };
-use messages_core::{
-    Capabilities, Chat, ConnectionStatus, FocusStatus, Handle, Message, MessagesStore, Service, handle_name,
-    quick_reactions, reaction_part,
-};
+use messages_core::{Chat, ConnectionStatus, FocusStatus, Handle, Message, MessagesStore, Service, handle_name};
 use nd::prelude::*;
 
 use crate::actions::*;
 use crate::bridge::{self, Bridge, Topic};
 use crate::message::{self, Kind, Media, Quote, RowProps, Translation};
-use crate::reactions::{self, MessagePopup, Offer, Page};
 use crate::rows::{BuildOptions, MessageRowData, Row, build_rows};
 use crate::ui;
 
@@ -40,42 +36,8 @@ const ENTER_SLACK_MS: i64 = 5000;
 /// How long after its first render a new row still mounts with the fade.
 const ENTER_WINDOW: f64 = 0.4;
 const ENTER: Duration = Duration::from_millis(180);
-/// The share of nd's page swipe past which it completes when the fingers lift, which replies.
-const REPLY_AT: f32 = 0.5;
-/// How far a pulled message stays under the fingers.
-const FOLLOW: f32 = 64.;
-/// How much of the pull past that still moves the message.
-const RESIST: f32 = 0.2;
-
-/// Where a message pulled `travel` to the right shows.
-fn pull(travel: f32) -> f32 {
-    travel.clamp(0., FOLLOW) + (travel - FOLLOW).max(0.) * RESIST
-}
-
-/// Whether what opened over a message under `opened` still says what can be done with it.
-fn still_offered(opened: &Capabilities, now: &Capabilities, message: Option<&Message>) -> bool {
-    opened == now && message.is_some_and(|m| message::can_react(m, now))
-}
-
-/// A message being pulled to reply to it, or springing back.
-struct Pull {
-    key: String,
-    /// How far of nd's page swipe the fingers are, to the right.
-    progress: f32,
-    held: bool,
-}
-
-/// What is open over a message.
-struct Popup {
-    message: String,
-    /// The point of the row it hangs from; `None` for the bubble.
-    at: Option<(f32, f32)>,
-    view: Entity<MessagePopup>,
-    /// What the server took when it opened.
-    capabilities: Capabilities,
-    /// Tells one from the next, so the row renders again.
-    serial: u32,
-}
+/// How far a message is pulled to the right for letting go to reply to it.
+const REPLY_AT: f32 = 64.;
 
 #[derive(Clone)]
 pub struct Assistant {
@@ -130,9 +92,6 @@ pub struct Thread {
     /// The root of the reply thread shown instead of the conversation.
     thread_for: Option<String>,
     lightbox: Option<crate::lightbox::Lightbox>,
-    popup: Option<Popup>,
-    popups: u32,
-    pull: Option<Pull>,
     assistant: Option<Assistant>,
     assistant_loaded: bool,
     requested_older: bool,
@@ -172,9 +131,6 @@ impl Thread {
             pending_jump: None,
             thread_for: None,
             lightbox: None,
-            popup: None,
-            popups: 0,
-            pull: None,
             assistant: None,
             assistant_loaded: false,
             requested_older: false,
@@ -285,18 +241,11 @@ impl Thread {
             self.media.compact_attachments.clear();
             self.entering.clear();
             self.hovered = None;
-            self.popup = None;
-            self.pull = None;
         }
         let is_group = chat.as_ref().is_some_and(|chat| chat.is_group);
         self.is_group = is_group;
         self.typing_who = chat.as_ref().and_then(|chat| chat.participants.first().cloned());
         self.fetch_media(&store, &messages, cx);
-        // What it offers may be gone by now: the message was unsent, or the server lost the means.
-        self.popup.take_if(|popup| {
-            let message = messages.iter().find(|m| m.guid == popup.message);
-            !still_offered(&popup.capabilities, &capabilities, message.map(|m| &**m))
-        });
         let props = PropsInput {
             primary: guid.clone(),
             is_group,
@@ -412,11 +361,6 @@ impl Thread {
                         },
                         highlighted: self.highlight.as_deref() == Some(message.guid.as_str()),
                         translation: self.translations.get(&message.guid).cloned(),
-                        popup: self
-                            .popup
-                            .as_ref()
-                            .filter(|popup| popup.message == message.guid)
-                            .map_or(0, |p| p.serial),
                         hovered: self.hovered.as_deref() == Some(data.key.as_str()),
                     };
                     (data.key.clone(), Slot::Message { data: data.clone(), props })
@@ -812,84 +756,6 @@ impl Thread {
         );
     }
 
-    /// Opens the quick reactions, or every emoji, over a message that can take one.
-    pub fn open_reactions(&mut self, guid: &str, part: Option<u32>, page: Page, cx: &mut Context<Self>) {
-        let Some((data, props)) = self.shown(guid) else { return };
-        if message::can_react(&data.message, &props.capabilities) {
-            let part = part.unwrap_or_else(|| reaction_part(&data.message, None));
-            self.open_popup(&data, &props, part, page, None, Vec::new(), cx);
-        }
-    }
-
-    pub fn open_menu(&mut self, menu: &OpenMessageMenu, cx: &mut Context<Self>) {
-        let Some((data, props)) = self.shown(&menu.at.message) else { return };
-        let attachment =
-            menu.attachment.as_ref().and_then(|guid| data.message.attachments.iter().find(|a| a.guid == *guid));
-        let items = message::menu_of(ContextMenu::default(), &data, &props, attachment, cx).items;
-        let part = reaction_part(&data.message, menu.attachment.as_deref());
-        self.open_popup(&data, &props, part, Page::Menu, Some((menu.x, menu.y)), items, cx);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn open_popup(
-        &mut self,
-        data: &MessageRowData,
-        props: &RowProps,
-        part: u32,
-        page: Page,
-        at: Option<(f32, f32)>,
-        items: Vec<MenuItem>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(store) = bridge::store(cx) else { return };
-        let (mine, any_emoji) = (reactions::mine(&data.message, part), props.capabilities.emoji_reactions);
-        let counts = store.state().reaction_counts.clone();
-        let offer = Offer {
-            at: message::at(data),
-            part,
-            quick: quick_reactions(&counts, any_emoji, mine.as_deref()),
-            mine,
-            any_emoji,
-            items,
-            frequent: reactions::by_use(&counts),
-        };
-        self.popups += 1;
-        let view = cx.new(|cx| MessagePopup::new(offer, page, cx));
-        self.popup = Some(Popup {
-            message: data.message.guid.clone(),
-            at,
-            view,
-            capabilities: props.capabilities,
-            serial: self.popups,
-        });
-        cx.notify();
-    }
-
-    pub fn close_popup(&mut self, cx: &mut Context<Self>) {
-        if self.popup.take().is_some() {
-            cx.notify();
-        }
-    }
-
-    /// The row a message shows in.
-    fn shown(&self, guid: &str) -> Option<(MessageRowData, RowProps)> {
-        self.slots.borrow().values().find_map(|slot| match slot {
-            Slot::Message { data, props } if data.message.guid == guid => Some((data.clone(), props.clone())),
-            _ => None,
-        })
-    }
-
-    /// Follows the fingers with the message, and lets it spring back when they lift. True when
-    /// that completed the swipe, which replies. nd says `Cancelled` for a swipe let go too early
-    /// and for one that was interrupted, so neither does.
-    pub fn swiped(&mut self, key: &str, event: &SwipePageEvent, cx: &mut Context<Self>) -> bool {
-        let held = matches!(event.phase, GesturePhase::Began | GesturePhase::Changed);
-        let back = event.direction == SwipeDirection::Back;
-        self.pull = Some(Pull { key: key.to_owned(), progress: if held && back { event.progress } else { 0. }, held });
-        self.list.invalidate(&key.to_owned(), cx);
-        back && event.phase == GesturePhase::Ended
-    }
-
     pub fn open_reply_thread(&mut self, guid: &str, cx: &mut Context<Self>) {
         self.thread_for = Some(guid.to_owned());
         cx.notify();
@@ -973,17 +839,7 @@ impl Thread {
                     None => false,
                 };
                 let hover_key = key.clone();
-                let popup = self.popup.as_ref().filter(|popup| popup.message == data.message.guid).map(|popup| {
-                    let overlay = popover(format!("popup-{}", popup.serial))
-                        .placement(if popup.at.is_some() { Placement::Below } else { Placement::Above })
-                        .on_dismiss(|_, window, cx| ui::dispatch(window, cx, CloseTapbacks))
-                        .child(popup.view.clone())
-                        .into_any_element();
-                    message::Popup { at: popup.at, overlay }
-                });
-                let swipes = !reactions::PLATFORM_MENU && message::can_reply(&data.message, &props.capabilities);
-                let content = message::render(&data, &props, &self.media, popup, &theme);
-                let content = if swipes { self.pulled(&key, &data, content, &theme, cx) } else { content };
+                let content = message::render(&data, &props, &self.media, &theme);
                 div()
                     .w_full()
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.hover_row(&hover_key, *hovered, cx)))
@@ -992,58 +848,6 @@ impl Thread {
                     .into_any_element()
             }
         }
-    }
-
-    /// A message that follows a two-finger swipe to the right, over the arrow that says letting go
-    /// replies.
-    fn pulled(
-        &self,
-        key: &str,
-        data: &MessageRowData,
-        content: AnyElement,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let pull_now = self.pull.as_ref().filter(|pull| pull.key == key);
-        let progress = pull_now.map_or(0., |pull| pull.progress);
-        // nd's swipe is as long as the row is wide, on Linux 400 at most.
-        let width = self.width.unwrap_or(0.);
-        let travel = progress * if cfg!(target_os = "linux") { width.min(400.) } else { width };
-        let motion =
-            pull_now.map(|now| if now.held { Animation::linear(Duration::ZERO) } else { Animation::spring(0.3, 0.85) });
-        let arrow = motion.map(|motion| {
-            let ink = if progress > REPLY_AT { theme.accent } else { theme.text.secondary };
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(px(18.))
-                .flex()
-                .items_center()
-                .opacity((progress / REPLY_AT).min(1.))
-                .animate(motion)
-                .child(icon(Icon::Reply, 20.).text_color(ink))
-        });
-        let (thread, row, reply) = (cx.weak_entity(), key.to_owned(), Reply(message::at(data)));
-        div()
-            .id(format!("swipe-{key}"))
-            .relative()
-            .w_full()
-            .on_swipe_page(move |event, window, cx| {
-                if thread.update(cx, |thread, cx| thread.swiped(&row, event, cx)) == Some(true) {
-                    ui::dispatch(window, cx, reply.clone());
-                }
-            })
-            .children(arrow)
-            .child(
-                div()
-                    .id(format!("pull-{key}"))
-                    .w_full()
-                    .offset(px(pull(travel)), px(0.))
-                    .when_some(motion, |row, motion| row.animate(motion))
-                    .child(content),
-            )
-            .into_any_element()
     }
 
     fn hover_row(&mut self, key: &str, hovered: bool, cx: &mut Context<Self>) {
@@ -1130,16 +934,12 @@ fn reply_rows(messages: &[Arc<Message>], root: &str, is_group: bool) -> Vec<Row>
         .collect()
 }
 
-/// Swiping a message right replies to it, as in Messages: on macOS the table's leading row action,
-/// run by a full swipe, drawn as a bare arrow with no fill. Elsewhere `Thread::pulled`.
+/// Swiping a message right replies to it, as in Messages.
 fn reply_action(slots: &HashMap<String, Slot>, key: &str) -> RowActions {
     match slots.get(key) {
         Some(Slot::Message { data, props }) if message::can_reply(&data.message, &props.capabilities) => {
-            RowActions::new()
-                .leading(
-                    row_action("Reply").icon("reply").tint(gpui::transparent_black()).dispatch(Reply(message::at(data))),
-                )
-                .full_swipe(RowEdge::Leading)
+            let reply = row_action("Reply").icon("reply").dispatch(Reply(message::at(data)));
+            RowActions::new().swipe_to_act(px(REPLY_AT)).leading(reply)
         }
         _ => RowActions::new(),
     }
@@ -1156,8 +956,7 @@ fn version(slot: &Slot, media: &Media) -> u64 {
             (Arc::as_ptr(&data.message) as usize).hash(&mut h);
             (format!("{:?}", data.position), data.show_sender, data.notify, data.show_quote).hash(&mut h);
             data.receipt.as_ref().map(|r| (&r.text, r.failed)).hash(&mut h);
-            (&props.quote, &props.replies, props.highlighted, &props.translation, props.assistant, props.popup)
-                .hash(&mut h);
+            (&props.quote, &props.replies, props.highlighted, &props.translation, props.assistant).hash(&mut h);
             (props.hovered, message::sized_by_width(&data.message).then_some(props.max_width)).hash(&mut h);
             format!("{:?}", props.capabilities).hash(&mut h);
             for attachment in &data.message.attachments {
@@ -1228,9 +1027,7 @@ impl Render for Thread {
             let slots = self.slots.clone();
             list("thread", &self.list, cx.processor(Self::row))
                 .estimated_row_height(px(44.))
-                .when(reactions::PLATFORM_MENU, |list| {
-                    list.row_actions(move |key: String, _| reply_action(&slots.borrow(), &key))
-                })
+                .row_actions(move |key: String, _| reply_action(&slots.borrow(), &key))
                 .on_near_start({
                     let weak = cx.weak_entity();
                     move |_, cx| {
@@ -1269,27 +1066,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_message_follows_the_fingers_until_letting_go_replies() {
-        assert_eq!(pull(-30.), 0.);
-        assert_eq!(pull(40.), 40.);
-        assert_eq!(pull(FOLLOW), FOLLOW);
-        assert_eq!(pull(FOLLOW + 100.), FOLLOW + 20.);
-    }
-
-    #[test]
-    fn what_is_open_over_a_message_closes_when_it_no_longer_holds() {
-        let named = Capabilities { reactions: true, ..Capabilities::default() };
-        let any = Capabilities { emoji_reactions: true, ..named };
-        let message = Message::default();
-        assert!(still_offered(&any, &any, Some(&message)));
-        assert!(!still_offered(&any, &named, Some(&message)), "the server no longer takes every emoji");
-        assert!(!still_offered(&any, &Capabilities::default(), Some(&message)));
-        assert!(!still_offered(&any, &any, None), "the message is gone");
-        let unsent = Message { date_retracted: Some(1), ..Message::default() };
-        assert!(!still_offered(&any, &any, Some(&unsent)));
-    }
-
-    #[test]
     fn a_new_width_versions_only_the_rows_it_resizes() {
         let row = |text: &str, max_width: u32| {
             let message = Arc::new(Message { text: text.into(), ..Message::default() });
@@ -1313,7 +1089,6 @@ mod tests {
                     replies: None,
                     highlighted: false,
                     translation: None,
-                    popup: 0,
                     hovered: false,
                 };
                 version(&Slot::Message { data, props }, &Media::default())
