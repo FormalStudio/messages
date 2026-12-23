@@ -37,8 +37,8 @@ fn env(name: &str) -> Option<String> {
 fn combine(stored: Option<ServerConfig>, url: Option<String>, password: Option<String>) -> Result<ServerConfig, String> {
     let (stored_url, stored_password) = stored.map_or((None, None), |server| (filled(&server.url), filled(&server.password)));
     // The secret of one kind of server is none of the other's business.
-    let kind = |url: &Option<String>| url.as_deref().map(is_petrel);
-    let stored_password = stored_password.filter(|_| url.is_none() || kind(&url) == kind(&stored_url));
+    let petrel = |url: &Option<String>| url.as_deref().is_some_and(is_petrel);
+    let stored_password = stored_password.filter(|_| url.is_none() || petrel(&url) == petrel(&stored_url));
     let url = url.or(stored_url).ok_or("No server address: set server_url in the config.toml of Messages, or MESSAGES_SERVER_URL.")?;
     if let Some(server) = split_link(&url) {
         return Ok(server);
@@ -68,6 +68,8 @@ mod tests {
     fn the_settings_name_the_server_and_config_json_has_the_password() {
         assert_eq!(combine(Some(server("http://old", "pw")), Some("http://new".into()), None), Ok(server("http://new", "pw")));
         assert_eq!(combine(Some(server("http://old", "pw")), None, Some("other".into())), Ok(server("http://old", "other")));
+        assert_eq!(combine(Some(server("", "pw")), Some("http://new".into()), None), Ok(server("http://new", "pw")));
+        assert!(combine(Some(server("", "pw")), Some("petrel://mac.example:7337".into()), None).unwrap_err().contains("password"));
         assert!(combine(Some(server("http://old", "")), None, None).unwrap_err().contains("password"));
         assert!(combine(None, None, Some("pw".into())).unwrap_err().contains("address"));
     }

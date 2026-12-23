@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
-use crate::model::{Chat, Contact, FocusStatus, Handle, MacMark, Message, Millis, ScheduledMessage, ServerInfo, ServerMarks, Service, TapbackKind};
+use crate::model::{Chat, Contact, FocusStatus, Handle, MacMark, Message, Millis, ScheduledMessage, ServerFeatures, ServerInfo, ServerMarks, Service, TapbackKind};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ConnectionStatus {
@@ -63,6 +63,8 @@ pub struct StreamPoint {
 pub enum TransportEvent {
     Connection { status: ConnectionStatus, error: Option<String> },
     Server(ServerInfo),
+    /// What the server can do from now on.
+    Features(ServerFeatures),
     /// A new message. Reactions arrive here too, with `reaction` set.
     Message(Message),
     /// A new message on a stream that misses none, when it reached the Mac, and whether it came
@@ -326,8 +328,8 @@ pub trait Transport: Send + Sync + 'static {
     async fn send_attachment(&self, cleared: Cleared, chat_guid: &str, upload: Upload, options: SendAttachmentOptions) -> TransportResult<Message>;
     /// What became of a send whose answer was lost, told the way that answer would have been:
     /// `Queued` is one that is not over, and `Network` that nobody could say. `epoch` is the journal
-    /// it was written for. A server that does not keep track of its sends never knows.
-    async fn send_outcome(&self, _temp_guid: &str, _epoch: Option<&str>) -> TransportResult<Message> {
+    /// it was written for, and `written` when. A server that does not keep track of its sends never knows.
+    async fn send_outcome(&self, _temp_guid: &str, _epoch: Option<&str>, _written: Millis) -> TransportResult<Message> {
         Err(TransportError::Network("the server does not keep track of its sends".into()))
     }
     /// Downloads into the attachment cache when needed and returns the shared local path.

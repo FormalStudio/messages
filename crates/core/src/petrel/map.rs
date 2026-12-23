@@ -249,40 +249,44 @@ fn feature_name(feature: Feature) -> Option<&'static str> {
 }
 
 pub fn to_server_info(raw: &proto::Info) -> ServerInfo {
-    let can = |feature| raw.can(feature);
-    let off = raw.features.iter().filter(|state| !state.available);
     ServerInfo {
         version: raw.version.clone(),
         macos_version: Some(raw.macos.clone()),
         icloud_account: raw.account.clone(),
-        features: Some(ServerFeatures {
-            can: Capabilities {
-                send_text: can(Feature::SendText),
-                send_files: can(Feature::SendFile),
-                new_chat: can(Feature::NewChat),
-                reactions: can(Feature::React),
-                emoji_reactions: can(Feature::ReactEmoji),
-                typing: can(Feature::Typing),
-                read_receipts: can(Feature::MarkRead),
-                edit: can(Feature::Edit),
-                unsend: can(Feature::Unsend),
-                replies: can(Feature::Reply),
-                rename_group: can(Feature::GroupName),
-                group_members: can(Feature::GroupMembers),
-                leave_group: can(Feature::LeaveGroup),
-                delete_chat: can(Feature::DeleteChat),
-                mark_unread: can(Feature::MarkUnread),
-                scheduled_messages: can(Feature::Schedule),
-                notify_anyway: can(Feature::Notify),
-                // No request of Petrel's does these.
-                effects: false,
-                facetime: false,
-                focus_status: false,
-            },
-            off: off
-                .filter_map(|state| Some(FeatureOff { name: feature_name(state.feature)?.to_owned(), reason: state.reason.clone().unwrap_or_default() }))
-                .collect(),
-        }),
+        features: Some(to_features(&raw.features)),
         ..ServerInfo::default()
+    }
+}
+
+pub fn to_features(raw: &[proto::FeatureState]) -> ServerFeatures {
+    let can = |feature| raw.iter().any(|state| state.feature == feature && state.available);
+    let off = raw.iter().filter(|state| !state.available);
+    ServerFeatures {
+        can: Capabilities {
+            send_text: can(Feature::SendText),
+            send_files: can(Feature::SendFile),
+            new_chat: can(Feature::NewChat),
+            reactions: can(Feature::React),
+            emoji_reactions: can(Feature::ReactEmoji),
+            typing: can(Feature::Typing),
+            read_receipts: can(Feature::MarkRead),
+            edit: can(Feature::Edit),
+            unsend: can(Feature::Unsend),
+            replies: can(Feature::Reply),
+            rename_group: can(Feature::GroupName),
+            group_members: can(Feature::GroupMembers),
+            leave_group: can(Feature::LeaveGroup),
+            delete_chat: can(Feature::DeleteChat),
+            mark_unread: can(Feature::MarkUnread),
+            scheduled_messages: can(Feature::Schedule),
+            notify_anyway: can(Feature::Notify),
+            // No request of Petrel's does these.
+            effects: false,
+            facetime: false,
+            focus_status: false,
+        },
+        off: off
+            .filter_map(|state| Some(FeatureOff { name: feature_name(state.feature)?.to_owned(), reason: state.reason.clone().unwrap_or_default() }))
+            .collect(),
     }
 }

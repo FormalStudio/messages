@@ -109,10 +109,10 @@ stream instead (`petrel/stream.rs`), and with it nothing is polled:
 - An event that cannot be read starts over with a sync: skipping it would leave a hole nobody sees.
 - A stream that is silent for 45 s by the wall clock is dead: the server pings every 20 s.
 
-What the server says it cannot do (`Info.features`) is `ServerInfo::features`, and
-`capabilities_for` hands that on instead of deriving it. The settings window lists what is off
-with the server's reasons. `AppleLink` is the Mac's own connection to Apple, and shows in the
-footer while the server itself is there.
+What the server says it cannot do (`Info.features`, and a `features` event when that changes) is
+`ServerInfo::features`, and `capabilities_for` hands that on instead of deriving it. The settings
+window lists what is off with the server's reasons. `AppleLink` is the Mac's own connection to
+Apple, and shows in the footer while the server itself is there.
 
 chat.db keeps one chat per address, so one person can be two rows. The store
 folds one-to-one chats that share a contact (or an address) into one
@@ -187,6 +187,7 @@ connection is back and while it waits. Nothing is ever sent again for it. The te
 | Failed, and it did not reach anyone | Failed | `a_slow_send_ends_over_the_stream` |
 | Failed, and it may have | Unconfirmed | `a_slow_send_ends_over_the_stream` |
 | Never heard of it | the id is closed with a `DELETE`, so that a request still under way does nothing, and then Failed | `a_send_that_never_arrived_...` |
+| The same, of a send written 25 days ago or more | waits, then Unconfirmed: Petrel forgets a send that is over after 30 days, so nothing is closed either | `a_send_from_long_ago_...` |
 | The same, from another journal (`epoch`) than the send was attempted under | waits, then Unconfirmed: the record can be lost and the message sent | `a_new_journal_cannot_say_...` |
 
 Deleting a chat is one DELETE for one click, while there is a connection. The chat goes from

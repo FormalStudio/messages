@@ -811,12 +811,16 @@ impl Drop for Preparation {
 struct PageRequest<'a> {
     store: &'a MessagesStore,
     chat_guid: &'a str,
+    /// How much the stream had told by then. The page has all of that.
+    tells: usize,
 }
 
 impl<'a> PageRequest<'a> {
     fn new(store: &'a MessagesStore, chat_guid: &'a str) -> Self {
-        store.inner.private.lock().paging.entry(chat_guid.to_owned()).or_default().pages += 1;
-        Self { store, chat_guid }
+        let mut private = store.inner.private.lock();
+        let paging = private.paging.entry(chat_guid.to_owned()).or_default();
+        paging.pages += 1;
+        Self { store, chat_guid, tells: paging.tells }
     }
 
     /// Puts a page asked for at `epoch` in its thread, whose rows and reach
@@ -836,8 +840,12 @@ impl<'a> PageRequest<'a> {
             // a row that is here already: if it is news, the socket or the sweep says so.
             let history = behind.is_some() || reach.is_none();
             let mut followups: Vec<Followup> = Vec::with_capacity(page.len());
-            let told = inner.private.lock().paging.get_mut(self.chat_guid).map(|paging| std::mem::take(&mut paging.told)).unwrap_or_default();
-            for message in page.into_iter().filter(|message| !told.contains(&message.guid)) {
+            let page: Vec<Message> = {
+                let private = inner.private.lock();
+                let told = |guid: &str| private.paging.get(self.chat_guid).and_then(|paging| paging.told.get(guid)).is_some_and(|tell| *tell > self.tells);
+                page.into_iter().filter(|message| !told(&message.guid)).collect()
+            };
+            for message in page {
                 let known = history || state.find_message(self.chat_guid, &message.guid).is_some();
                 followups.push(inner.apply_message(state, events, message, if known { Arrival::History } else { Arrival::CatchUp }));
             }
@@ -876,8 +884,17 @@ struct Paging {
     pages: usize,
     /// What the sweep or the stream found meanwhile that only has a place once they are here.
     held: Vec<Message>,
-    /// The messages the stream told about meanwhile. It knows more than the pages do.
-    told: HashSet<String>,
+    /// The messages the stream told about meanwhile, each with the number of its last tell. It knows
+    /// more than the pages asked for before that.
+    told: HashMap<String, usize>,
+    tells: usize,
+}
+
+impl Paging {
+    fn tell(&mut self, guid: &str) {
+        self.tells += 1;
+        self.told.insert(guid.to_owned(), self.tells);
+    }
 }
 
 /// How a message got here.
@@ -1448,7 +1465,7 @@ impl MessagesStore {
             match self.inner.transport.connect().await {
                 Ok(info) => {
                     self.sync_events().await;
-                    self.know_server(info.clone());
+                    self.read_server(info.clone());
                     return Some(info);
                 }
                 Err(error) => {
@@ -1464,6 +1481,12 @@ impl MessagesStore {
             }
         }
         None
+    }
+
+    /// An answer that was asked for. A stream has told of the features by itself, maybe after this was read.
+    fn read_server(&self, info: ServerInfo) {
+        let told = self.inner.state.read().server.as_ref().and_then(|known| known.features.clone()).filter(|_| self.inner.transport.table().is_none());
+        self.know_server(ServerInfo { features: told.or(info.features), ..info });
     }
 
     fn know_server(&self, info: ServerInfo) {
@@ -1713,6 +1736,12 @@ impl MessagesStore {
                 }
             }
             TransportEvent::Server(info) => self.know_server(info),
+            TransportEvent::Features(features) => {
+                let known = self.inner.state.read().server.clone();
+                if let Some(info) = known {
+                    self.know_server(ServerInfo { features: Some(features), ..info });
+                }
+            }
             TransportEvent::Contacts(contacts) => self.set_contacts(contacts),
             // iCloud stores messages from years ago on a new Mac, and the server announces them like any other.
             TransportEvent::Message(message) => self.apply_event(message, Arrival::Socket),
@@ -1788,10 +1817,10 @@ impl MessagesStore {
     fn apply_event(&self, message: Message, arrival: Arrival) {
         let followup = self.inner.update(|state, events| {
             let streams = self.inner.transport.table().is_none();
+            if streams && let Some(paging) = self.inner.private.lock().paging.get_mut(&message.chat_guid) {
+                paging.tell(&message.guid);
+            }
             if !state.before_window(&message) || self.inner.awaits(&message) {
-                if streams && let Some(paging) = self.inner.private.lock().paging.get_mut(&message.chat_guid) {
-                    paging.told.insert(message.guid.clone());
-                }
                 return Some(self.inner.apply_message(state, events, message, arrival));
             }
             if !streams {
@@ -2937,7 +2966,7 @@ impl MessagesStore {
     }
 
     async fn looks_the_same(&self, meant: Option<&ServerMarks>) -> TransportResult<Cleared> {
-        crate::transport::looks_the_same(&*self.inner.transport, meant, |info| self.know_server(info)).await
+        crate::transport::looks_the_same(&*self.inner.transport, meant, |info| self.read_server(info)).await
     }
 
     /// Leave for something that was clicked just now, so meant for the server that is shown:
@@ -2960,7 +2989,7 @@ impl MessagesStore {
             };
             let (info, mac) = tokio::try_join!(transport.server_info(), mac).ok()?;
             let account = info.account().cloned();
-            self.know_server(info);
+            self.read_server(info);
             Some(ServerMarks { account: account?, mac: mac? })
         };
         let here = if self.online() { here.await } else { None };
@@ -3090,7 +3119,7 @@ impl MessagesStore {
             if self.stopped() || !self.online() {
                 return;
             }
-            let answer = self.inner.transport.send_outcome(&item.temp_guid, item.epoch.as_deref()).await;
+            let answer = self.inner.transport.send_outcome(&item.temp_guid, item.epoch.as_deref(), item.optimistic.date).await;
             let settled = !matches!(answer, Err(TransportError::Queued(_) | TransportError::Network(_)));
             self.take_answer(item, answer);
             if settled {
@@ -4169,7 +4198,7 @@ impl Inner {
             private.unplaced.retain(|waiting| waiting.message.guid != guid);
             for paging in private.paging.values_mut() {
                 paging.held.retain(|held| held.guid != guid);
-                paging.told.insert(guid.to_owned());
+                paging.tell(guid);
             }
         }
         let of_list = state.chats.iter().find(|chat| chat.last_message.as_ref().is_some_and(|last| last.guid == guid)).map(|chat| chat.guid.clone());
@@ -8141,6 +8170,39 @@ mod tests {
             assert!(halfway(&|| store.apply_swept(vec![message("b", "swept", 5000, false)], Arrival::CatchUp)));
             assert!(halfway(&|| assert!(request.commit(0, vec![message("b", "paged", 1000, false)], None, |_| Reach::From(1000)))));
             assert_eq!(texts(&store, "b"), ["paged", "swept"]);
+        }
+
+        #[tokio::test]
+        async fn what_the_stream_told_outlasts_every_page_from_before_it() {
+            let link = petrel_proto::Pairing { address: "127.0.0.1:1".into(), token: "t".into(), fingerprint: [0; 32] }.to_string();
+            let server = crate::petrel::Server::new(&link, "").unwrap();
+            let options = crate::petrel::PetrelOptions { server, attachments_dir: crate::testing::temp_dir("told") };
+            let store = MessagesStore::new(Arc::new(crate::petrel::PetrelTransport::new(options).unwrap()), StoreOptions::default(), tokio::runtime::Handle::current());
+            let row = |guid: &str, text: &str, date| Message { guid: guid.into(), ..message("b", text, date, false) };
+            let page = || vec![row("edited", "before", 1000), row("removed", "gone", 1001)];
+            let pages = [PageRequest::new(&store, "b"), PageRequest::new(&store, "b")];
+            store.handle(TransportEvent::MessageChanged(row("edited", "after", 1000)));
+            store.handle(TransportEvent::MessageRemoved { guid: "removed".into() });
+            for request in &pages {
+                assert!(request.commit(0, page(), None, |_| Reach::From(1000)));
+                assert_eq!(texts(&store, "b"), ["after"]);
+            }
+
+            // One in front of the thread waits for the page that reaches it.
+            let older = [PageRequest::new(&store, "b"), PageRequest::new(&store, "b")];
+            store.handle(TransportEvent::MessageChanged(row("old", "after too", 500)));
+            assert_eq!(texts(&store, "b"), ["after"]);
+            for request in &older {
+                let reach = store.state().reach["b"];
+                assert!(request.commit(0, vec![row("old", "before", 500)], matches!(reach, Reach::From(1000)).then_some(1000), |_| Reach::From(500)));
+                assert_eq!(texts(&store, "b"), ["after too", "after"]);
+            }
+
+            // A page asked for since has what was told, and what came after that.
+            let since = PageRequest::new(&store, "b");
+            drop((pages, older));
+            assert!(since.commit(0, vec![row("edited", "after that", 1000)], None, |_| Reach::From(500)));
+            assert_eq!(texts(&store, "b"), ["after too", "after that"]);
         }
 
         #[tokio::test(start_paused = true)]

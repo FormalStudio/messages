@@ -10,11 +10,11 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message as Frame;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
-use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config};
+use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config, tungstenite};
 
 use super::client::Inner;
-use super::explain;
-use super::map::{to_reaction, to_server_info};
+use super::{WRONG_SERVER, explain};
+use super::map::{to_features, to_reaction, to_server_info};
 use crate::model::{Message, Millis, ServerInfo};
 use crate::store::now_ms;
 use crate::transport::{ConnectionStatus, StreamPoint, TransportError, TransportEvent, TransportResult};
@@ -45,22 +45,31 @@ enum Ended {
     Unreadable(String),
 }
 
+const CLOSED: &str = "The server closed the connection";
+
+/// What to show of an error. The certificate is refused with one that only its debug form names.
+fn shown(error: &tungstenite::Error) -> String {
+    use std::io::ErrorKind::*;
+    match error {
+        tungstenite::Error::Io(error) if matches!(error.kind(), UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe) => CLOSED.into(),
+        _ if explain(format!("{error:?}")) == WRONG_SERVER => WRONG_SERVER.into(),
+        error => error.to_string(),
+    }
+}
+
 impl Inner {
     pub(super) async fn open(&self) -> TransportResult<Opened> {
         let point = self.reached.lock().clone();
-        let info = async { self.read::<proto::Info>(&["info"], &[]).await.map(|info| to_server_info(&info)) };
-        let (info, (socket, hello), mut sync) = match point {
-            Some(point) => {
-                let (info, opened) = tokio::try_join!(info, self.listen(&point))?;
-                (info, opened, None)
-            }
+        let ((socket, hello), mut sync) = match point {
+            Some(point) => (self.listen(&point).await?, None),
             None => {
                 let sync: proto::Sync = self.read(&["sync"], &[]).await?;
                 let from = StreamPoint { epoch: sync.epoch.clone(), seq: sync.seq };
-                let (info, opened) = tokio::try_join!(info, self.listen(&from))?;
-                (info, opened, Some(sync))
+                (self.listen(&from).await?, Some(sync))
             }
         };
+        // With the stream open: a feature that changes after this is told over it.
+        let info = to_server_info(&self.read(&["info"], &[]).await?);
         let behind = self.reached.lock().as_ref().is_some_and(|point| hello.seq - point.seq > BACKLOG);
         if !hello.resumed || behind {
             // Taken with the stream open: whatever comes after it comes over that.
@@ -81,14 +90,14 @@ impl Inner {
         let token = format!("Bearer {}", self.server.token()).parse().map_err(|_| failed("the pairing link is damaged".into()))?;
         request.headers_mut().insert(AUTHORIZATION, token);
         let opening = async {
-            let (mut socket, _) = connect_async_tls_with_config(request, None, true, Some(Connector::Rustls(self.server.tls()))).await.map_err(|error| failed(format!("{error}: {error:?}")))?;
+            let (mut socket, _) = connect_async_tls_with_config(request, None, true, Some(Connector::Rustls(self.server.tls()))).await.map_err(|error| failed(shown(&error)))?;
             while let Some(frame) = socket.next().await {
-                if let Frame::Text(text) = frame.map_err(|error| failed(error.to_string()))? {
+                if let Frame::Text(text) = frame.map_err(|error| failed(shown(&error)))? {
                     let hello = serde_json::from_str(&text).map_err(|error| failed(format!("Unexpected greeting from the server: {error}")))?;
                     return Ok((socket, hello));
                 }
             }
-            Err(failed("The server closed the connection".into()))
+            Err(failed(CLOSED.into()))
         };
         tokio::time::timeout(OPEN_TIMEOUT, opening).await.map_err(|_| failed("The server did not answer".into()))?
     }
@@ -132,6 +141,7 @@ impl Inner {
                 }
             }
             EventBody::Link { link } => self.emit(TransportEvent::AppleLink { up: link.connected.unwrap_or(true) }),
+            EventBody::Features { features } => self.emit(TransportEvent::Features(to_features(&features))),
             EventBody::Typing { chat, typing } => self.emit(TransportEvent::Typing { chat_guid: chat, typing }),
             EventBody::Unknown => {}
         }
@@ -202,9 +212,9 @@ async fn follow(inner: &Weak<Inner>, opened: Opened) -> Ended {
         heard = now_ms();
         let text = match frame {
             Some(Ok(Frame::Text(text))) => text,
-            Some(Ok(Frame::Close(_))) | None => return Ended::Lost("The server closed the connection".into()),
+            Some(Ok(Frame::Close(_))) | None => return Ended::Lost(CLOSED.into()),
             Some(Ok(_)) => continue,
-            Some(Err(error)) => return Ended::Lost(error.to_string()),
+            Some(Err(error)) => return Ended::Lost(shown(&error)),
         };
         let event: Event = match serde_json::from_str(&text) {
             Ok(event) => event,

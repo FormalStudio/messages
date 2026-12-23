@@ -416,6 +416,10 @@ fn answer(world: &mut World, request: &Request) -> Answer {
         ("POST", ["chats", guid, "messages"]) => {
             let new: NewMessage = serde_json::from_slice(&request.body).unwrap();
             let upload = new.upload.map(|upload| (upload, new.name.unwrap_or_default()));
+            let usable = |name: &str| (1..=200).contains(&name.len()) && !name.starts_with('.') && !name.contains(['/', '\\', ':']) && !name.contains(char::is_control);
+            if upload.as_ref().is_some_and(|(_, name)| !usable(name)) {
+                return refused(400, ErrorCode::Invalid, "the file has no name that can be used");
+            }
             send(world, &new.id, guid, new.text, upload, now)
         }
         ("POST", ["chats"]) => {

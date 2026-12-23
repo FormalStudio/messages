@@ -20,6 +20,7 @@ use crate::attachments::{AttachmentCache, AttachmentSource, TRANSFER_TIMEOUT, av
 use crate::contacts::ContactIndex;
 use crate::dedupe::sha1_hex;
 use crate::model::{Chat, Contact, FocusStatus, Message, Millis, ScheduledMessage, ServerInfo, Service, TapbackKind};
+use crate::store::now_ms;
 use crate::transport::*;
 
 #[derive(Clone)]
@@ -36,6 +37,11 @@ const ASK_AGAIN: Duration = Duration::from_secs(1);
 /// The most messages one page of the server holds, and the most guids or addresses one request names.
 const SERVER_PAGE: u32 = 500;
 const SERVER_LIST: usize = 200;
+/// The longest name of a file the server takes, in bytes.
+const FILE_NAME: usize = 200;
+/// The server forgets a send that is over after 30 days. Nearly that long ago, one it does not know
+/// can have been sent.
+const REMEMBERED: Millis = 25 * 24 * 3_600_000;
 /// Every photo is a full RGBA bitmap while it is cut square.
 const PICTURES: usize = 4;
 
@@ -316,9 +322,12 @@ impl Inner {
 
     /// Asks for a send by its id. Where the server never heard of it, it is told to refuse it from now
     /// on, so that a request still on its way cannot make a liar of the answer.
-    async fn send_outcome(&self, id: &str, epoch: Option<&str>) -> TransportResult<Message> {
+    async fn send_outcome(&self, id: &str, epoch: Option<&str>, written: Millis) -> TransportResult<Message> {
         let nobody_said = |error: TransportError| TransportError::Network(error.to_string());
         let send = match self.read::<proto::Send>(&["sends", id], &[]).await {
+            Err(TransportError::Server { status: 404, .. }) if now_ms() - written >= REMEMBERED => {
+                return Err(TransportError::Network("The server may have forgotten this message by now".into()));
+            }
             Err(TransportError::Server { status: 404, .. }) => self.change_for(Method::DELETE, &["sends", id], &()).await,
             known => known,
         }
@@ -368,6 +377,20 @@ fn unavailable<T>(what: &str) -> TransportResult<T> {
 
 fn new_id() -> String {
     format!("{:016x}{:016x}", fastrand::u64(..), fastrand::u64(..))
+}
+
+/// The server makes a path on the Mac of it, and refuses a name that cannot be one.
+fn file_name(name: &str) -> String {
+    let mut safe: String = name.chars().map(|c| if matches!(c, '/' | '\\' | ':') || c.is_control() { '-' } else { c }).collect();
+    if safe.starts_with('.') {
+        safe.replace_range(..1, "_");
+    }
+    if safe.len() <= FILE_NAME {
+        return safe;
+    }
+    let end = safe.rfind('.').filter(|dot| safe.len() - dot <= 20).map_or(String::new(), |dot| safe.split_off(dot));
+    safe.truncate(safe.floor_char_boundary(FILE_NAME - end.len()));
+    safe + &end
 }
 
 /// Every connection is checked against the pinned certificate, so one can be used again. The
@@ -579,12 +602,12 @@ impl Transport for PetrelTransport {
         answer(self.inner.request(Method::PUT, &["uploads", &id], &[]).timeout(UPLOAD_TIMEOUT).body(upload.bytes))
             .await
             .map_err(|error| TransportError::Unsent(error.to_string()))?;
-        let body = proto::NewMessage { id: id.clone(), upload: Some(id), name, ..Default::default() };
+        let body = proto::NewMessage { id: id.clone(), upload: Some(id), name: name.as_deref().map(file_name), ..Default::default() };
         self.inner.send(&["chats", chat_guid, "messages"], &body).await
     }
 
-    async fn send_outcome(&self, temp_guid: &str, epoch: Option<&str>) -> TransportResult<Message> {
-        self.inner.send_outcome(temp_guid, epoch).await
+    async fn send_outcome(&self, temp_guid: &str, epoch: Option<&str>, written: Millis) -> TransportResult<Message> {
+        self.inner.send_outcome(temp_guid, epoch, written).await
     }
 
     async fn attachment_path(&self, attachment_guid: &str, options: AttachmentPathOptions) -> TransportResult<PathBuf> {
@@ -592,14 +615,14 @@ impl Transport for PetrelTransport {
     }
 
     async fn create_chat(&self, _: Cleared, addresses: &[String], first_message: &str, _service: Option<Service>) -> TransportResult<Chat> {
-        let id = new_id();
+        let (id, written) = (new_id(), now_ms());
         let epoch = self.inner.reached.lock().as_ref().map(|point| point.epoch.clone());
         let body = proto::NewChat { id: id.clone(), addresses: addresses.to_vec(), text: first_message.to_owned() };
         let mut sent = self.inner.send(&["chats"], &body).await;
         let end = tokio::time::Instant::now() + SEND_TEXT_TIMEOUT;
         while matches!(sent, Err(TransportError::Queued(_) | TransportError::Network(_))) && tokio::time::Instant::now() < end {
             tokio::time::sleep(ASK_AGAIN).await;
-            sent = self.inner.send_outcome(&id, epoch.as_deref()).await;
+            sent = self.inner.send_outcome(&id, epoch.as_deref(), written).await;
         }
         let sent = sent?;
         self.get_chat(&sent.chat_guid).await.map_err(|error| TransportError::Network(error.to_string()))

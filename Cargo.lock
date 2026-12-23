@@ -6198,7 +6198,7 @@ dependencies = [
 [[package]]
 name = "petrel-proto"
 version = "0.1.0"
-source = "git+https://github.com/FormalStudio/petrel?branch=main#561a231d7b41163187becd4a6f20daa36ab8ab0c"
+source = "git+https://github.com/FormalStudio/petrel?branch=main#227632faab448ca0a8427342aa841e57f6785f92"
 dependencies = [
  "serde",
 ]

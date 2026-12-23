@@ -172,6 +172,7 @@ async fn a_dropped_stream_goes_on_where_it_was() {
         world.arrives(fake::message("late", "a", "late", now_ms() - 2 * HOUR), Some(2 * HOUR));
     }
     let again = told(&mut events, caught_up).await;
+    assert!(again.contains(&TransportEvent::Connection { status: ConnectionStatus::Offline, error: Some("The server closed the connection".into()) }));
     assert_eq!(messages(&again), [("missed".into(), true), ("late".into(), true)]);
     assert!(!again.iter().any(|event| matches!(event, TransportEvent::Synced { .. })));
     petrel.world.lock().arrives(fake::message("after", "a", "after", now_ms()), None);
@@ -290,12 +291,27 @@ async fn a_new_journal_cannot_say_that_a_send_never_arrived() {
     let petrel = petrel().await;
     let transport = transport(&petrel.link);
     petrel.world.lock().info.epoch = "second".into();
-    assert!(matches!(transport.send_outcome("lost", Some("first")).await, Err(TransportError::Network(_))));
-    assert!(matches!(transport.send_outcome("lost", None).await, Err(TransportError::Network(_))));
-    assert!(matches!(transport.send_outcome("other", Some("second")).await, Err(TransportError::Server { .. })));
+    assert!(matches!(transport.send_outcome("lost", Some("first"), now_ms()).await, Err(TransportError::Network(_))));
+    assert!(matches!(transport.send_outcome("lost", None, now_ms()).await, Err(TransportError::Network(_))));
+    assert!(matches!(transport.send_outcome("other", Some("second"), now_ms()).await, Err(TransportError::Server { .. })));
     petrel.world.lock().down = true;
     let away = self::transport(&petrel.link);
-    assert!(matches!(away.send_outcome("lost", Some("second")).await, Err(TransportError::Network(_))));
+    assert!(matches!(away.send_outcome("lost", Some("second"), now_ms()).await, Err(TransportError::Network(_))));
+}
+
+#[tokio::test]
+async fn a_send_from_long_ago_may_have_been_forgotten() {
+    let petrel = petrel().await;
+    let transport = transport(&petrel.link);
+    let ago = |days: Millis| now_ms() - days * 24 * HOUR;
+    for days in [25, 40] {
+        assert!(matches!(transport.send_outcome("old", Some("first"), ago(days)).await, Err(TransportError::Network(_))));
+    }
+    // Nothing says from now on that it was never sent.
+    assert!(petrel.world.lock().sends.is_empty());
+    assert!(matches!(transport.send_outcome("younger", Some("first"), ago(24)).await, Err(TransportError::Server { .. })));
+    // One it still knows is as good as ever.
+    assert!(matches!(transport.send_outcome("younger", Some("first"), ago(28)).await, Err(TransportError::Server { .. })));
 }
 
 #[tokio::test]
@@ -459,6 +475,30 @@ async fn what_the_mac_cannot_do_is_off_with_its_reason() {
     assert_eq!(capabilities_for(Some(&map::to_server_info(&info))), all);
 }
 
+#[tokio::test]
+async fn what_the_owner_allows_is_on_at_once() {
+    let petrel = petrel().await;
+    petrel.world.lock().info.features = features(false, Some("Accessibility is off"));
+    let app = App::open(&petrel).await;
+    assert!(!app.store.state().capabilities.send_text);
+    let change = |available, reason| petrel.world.lock().say(&proto::Event { seq: None, body: EventBody::Features { features: features(available, reason) } });
+    change(true, None);
+    until("the features", || app.store.state().capabilities.send_text).await;
+    {
+        let state = app.store.state();
+        let server = state.server.as_ref().unwrap();
+        assert_eq!((server.features.as_ref().unwrap().off.len(), server.macos_version.as_deref()), (0, Some("27.3")));
+    }
+    assert_eq!(petrel.world.lock().count("GET info"), 1);
+    // What is asked before a send can be an answer from before the change.
+    app.store.send("a", "hello", None);
+    until("the send", || petrel.world.lock().messages.len() == 4).await;
+    assert!(petrel.world.lock().count("GET info") > 1 && app.store.state().capabilities.send_text);
+    change(false, Some("Not any more"));
+    until("the end of them", || !app.store.state().capabilities.send_text).await;
+    assert_eq!(app.store.state().off_message("Reactions"), "Reactions: Not any more");
+}
+
 fn all_on() -> Capabilities {
     let names = serde_json::to_value(Capabilities::default()).unwrap();
     let on: serde_json::Map<_, _> = names.as_object().unwrap().keys().map(|name| (name.clone(), true.into())).collect();
@@ -543,6 +583,21 @@ async fn a_file_goes_up_under_the_id_of_its_send() {
     let state = app.store.state();
     let sent = state.messages["a"].last().unwrap();
     assert_eq!((sent.error.as_ref(), sent.attachments[0].name.as_str(), sent.attachments[0].local_path.as_ref()), (None, "photo.png", Some(&file)));
+}
+
+#[tokio::test]
+async fn a_file_with_a_name_the_mac_cannot_use_gets_another() {
+    let petrel = petrel().await;
+    let app = App::open(&petrel).await;
+    let dir = temp_dir("petrel-names");
+    let long = format!("{}.png", "é".repeat(120));
+    for (count, (name, sent)) in [("at 12:30.png", "at 12-30.png"), (".hidden", "_hidden"), (&long, &format!("{}.png", "é".repeat(98)))].into_iter().enumerate() {
+        std::fs::write(dir.join(name), b"x").unwrap();
+        app.store.send_attachment("a", &dir.join(name), None);
+        until("the send", || app.store.pending_sends() == 0 && petrel.world.lock().messages.len() == 4 + count).await;
+        let world = petrel.world.lock();
+        assert!(matches!(&world.messages.last().unwrap().parts[0], Part::Attachment { attachment, .. } if attachment.name == *sent), "{name}");
+    }
 }
 
 #[tokio::test]
