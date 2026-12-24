@@ -57,6 +57,16 @@ pub fn download_plan(name: Option<&str>, mime: Option<&str>, sticker: bool) -> D
     DownloadPlan { original: !is_image, extension: ext, sticker: false }
 }
 
+/// Whether a server may send another file than the one in chat.db, with a size nobody knows before.
+pub(crate) fn may_be_converted(name: Option<&str>, mime: Option<&str>) -> bool {
+    let name = name.unwrap_or_default().to_lowercase();
+    // BlueBubbles lists a photo it converts as `IMG_1.HEIC.jpeg`, still with the size of the HEIC.
+    let ext = extname(name.strip_suffix(".jpeg").unwrap_or(&name));
+    let mime = mime.unwrap_or_default().to_lowercase();
+    matches!(ext, ".heic" | ".heif" | ".heics" | ".tif" | ".tiff" | ".caf")
+        || ["image/heic", "image/heif", "image/tiff", "audio/x-caf"].iter().any(|kind| mime.starts_with(kind))
+}
+
 /// Where the files come from.
 #[async_trait]
 pub(crate) trait AttachmentSource: Send + Sync + 'static {
@@ -70,6 +80,21 @@ pub(crate) struct AttachmentCache {
     dir: PathBuf,
     downloads: Mutex<HashMap<String, Download>>,
     ffmpeg: tokio::sync::OnceCell<bool>,
+}
+
+/// Ends a download, also one that panicked.
+struct End {
+    cache: Arc<AttachmentCache>,
+    guid: String,
+    progress: OnProgress,
+}
+
+impl Drop for End {
+    fn drop(&mut self) {
+        // Before the entry goes: after it a new download can start and tell of itself.
+        (self.progress)(None);
+        self.cache.downloads.lock().remove(&self.guid);
+    }
 }
 
 fn io_error(err: std::io::Error) -> TransportError {
@@ -116,11 +141,8 @@ impl AttachmentCache {
                     let wanted = guid.to_owned();
                     // Spawned so a caller that goes away does not stall the others waiting on it.
                     let task = tokio::spawn(async move {
-                        let result = cache.fill(&*source, &wanted, plan, &progress).await;
-                        // Before the entry goes: after it a new download can start and tell of itself.
-                        progress(None);
-                        cache.downloads.lock().remove(&wanted);
-                        result
+                        let _end = End { cache: cache.clone(), guid: wanted.clone(), progress: progress.clone() };
+                        cache.fill(&*source, &wanted, plan, &progress).await
                     });
                     let job = async move { task.await.unwrap_or_else(|err| Err(TransportError::Network(err.to_string()))) }.boxed().shared();
                     downloads.insert(guid.to_owned(), job.clone());
@@ -174,6 +196,23 @@ impl AttachmentCache {
     }
 }
 
+/// Counts what came in, and says when it is time to tell.
+struct Meter {
+    at: DownloadProgress,
+    told: Instant,
+}
+
+impl Meter {
+    fn add(&mut self, bytes: usize, now: Instant) -> Option<DownloadProgress> {
+        self.at.received += bytes as u64;
+        let due = now.duration_since(self.told) >= PROGRESS_EVERY || Some(self.at.received) == self.at.total;
+        due.then(|| {
+            self.told = now;
+            self.at
+        })
+    }
+}
+
 /// Streams straight to disk: the warm pass fetches sixty megabyte videos in the background.
 pub(crate) async fn stream_to(
     response: reqwest::Response,
@@ -181,20 +220,16 @@ pub(crate) async fn stream_to(
     progress: &OnProgress,
     network: impl Fn(reqwest::Error) -> TransportError,
 ) -> TransportResult<()> {
-    let total = response.content_length();
-    let mut received = 0;
-    progress(Some(DownloadProgress { received, total }));
-    let mut told = Instant::now();
+    let mut meter = Meter { at: DownloadProgress { received: 0, total: response.content_length() }, told: Instant::now() };
+    progress(Some(meter.at));
     let file = tokio::fs::File::create(target).await.map_err(io_error)?;
     let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, file);
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(&network)?;
         writer.write_all(&chunk).await.map_err(io_error)?;
-        received += chunk.len() as u64;
-        if told.elapsed() >= PROGRESS_EVERY || Some(received) == total {
-            progress(Some(DownloadProgress { received, total }));
-            told = Instant::now();
+        if let Some(at) = meter.add(chunk.len(), Instant::now()) {
+            progress(Some(at));
         }
     }
     writer.flush().await.map_err(io_error)?;
@@ -225,6 +260,7 @@ mod tests {
 
     struct Source {
         fails: bool,
+        panics: bool,
         go: tokio::sync::Semaphore,
     }
 
@@ -233,6 +269,7 @@ mod tests {
         async fn download(&self, _guid: &str, _original: bool, target: &Path, progress: &OnProgress) -> TransportResult<()> {
             progress(Some(DownloadProgress { received: 1, total: Some(4) }));
             self.go.acquire().await.unwrap().forget();
+            assert!(!self.panics, "a download that panics");
             if self.fails {
                 return Err(TransportError::Network("gone".into()));
             }
@@ -250,9 +287,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_download_tells_its_first_caller_how_far_it_is_and_when_it_is_over() {
-        for fails in [false, true] {
-            let cache = AttachmentCache::new(std::env::temp_dir().join(format!("messages-progress-{}-{fails}-{}", std::process::id(), fastrand::u64(..))));
-            let source = Arc::new(Source { fails, go: tokio::sync::Semaphore::new(0) });
+        for (fails, panics) in [(false, false), (true, false), (true, true)] {
+            let cache = AttachmentCache::new(std::env::temp_dir().join(format!("messages-progress-{}-{fails}-{panics}-{}", std::process::id(), fastrand::u64(..))));
+            let source = Arc::new(Source { fails, panics, go: tokio::sync::Semaphore::new(0) });
             let options = || AttachmentPathOptions { name: Some("a.bin".into()), ..Default::default() };
             let ((first, tell_first), (second, tell_second)) = (listener(), listener());
             let go = async {
@@ -265,6 +302,7 @@ mod tests {
                 tokio::join!(cache.fetch(source.clone(), "a", options(), tell_first), cache.fetch(source.clone(), "a", options(), tell_second), go);
             assert_eq!((one.is_err(), two.is_err()), (fails, fails));
             assert_eq!((first.lock().clone(), second.lock().clone()), (vec![Some(1), None], vec![]));
+            assert!(cache.downloads.lock().is_empty());
             if !fails {
                 let (again, tell_again) = listener();
                 cache.fetch(source, "a", options(), tell_again).await.unwrap();
@@ -272,6 +310,24 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(cache.dir());
         }
+    }
+
+    #[test]
+    fn a_download_is_told_of_now_and_then_and_when_it_is_whole() {
+        let start = Instant::now();
+        let mut meter = Meter { at: DownloadProgress { received: 0, total: Some(50) }, told: start };
+        let told: Vec<_> =
+            [30, 90, 120, 150, 230].into_iter().map(|ms| meter.add(10, start + Duration::from_millis(ms)).map(|at| at.received)).collect();
+        assert_eq!(told, [None, None, Some(30), None, Some(50)]);
+        let mut whole = Meter { at: DownloadProgress { received: 0, total: Some(10) }, told: start };
+        assert_eq!(whole.add(10, start).map(|at| at.received), Some(10));
+    }
+
+    #[test]
+    fn only_the_formats_a_server_converts_have_no_size_beforehand() {
+        assert!(may_be_converted(Some("IMG_1.HEIC"), None) && may_be_converted(None, Some("image/heic-sequence")) && may_be_converted(Some("a.caf"), None));
+        assert!(may_be_converted(Some("IMG_1.HEIC.jpeg"), Some("image/jpeg")) && !may_be_converted(Some("a.jpeg"), Some("image/jpeg")));
+        assert!(!may_be_converted(Some("clip.mov"), Some("video/quicktime")) && !may_be_converted(Some("a.jpg"), Some("image/jpeg")));
     }
 
     #[test]
