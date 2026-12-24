@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::model::{Chat, Contact, EITHER, GroupEvent, Handle, Message};
+use crate::model::{Chat, Contact, GroupEvent, Handle, Message};
 
 /// Shorter numbers (a local number, a short code) only match digit for digit.
 const NATIONAL_DIGITS: usize = 8;
@@ -86,13 +86,12 @@ fn same_name(a: &str, b: &str) -> bool {
     a.split_whitespace().map(str::to_lowercase).eq(b.split_whitespace().map(str::to_lowercase))
 }
 
-/// What an address on all of `cards` shows, in whatever order they came.
-fn either_of(mut cards: Vec<&Entry>) -> Entry {
+/// What an address on all of `cards` shows, in whatever order they came: one name, as in Messages.
+fn shown_of(mut cards: Vec<&Entry>) -> Entry {
     cards.sort_by(|a, b| (a.name.trim(), &a.id).cmp(&(b.name.trim(), &b.id)));
-    let avatar = cards.iter().find_map(|card| card.avatar.clone());
-    cards.dedup_by(|a, b| same_name(&a.name, &b.name));
-    let name = cards.iter().map(|card| card.name.trim()).collect::<Vec<_>>().join(EITHER);
-    Entry { id: None, name, avatar: avatar.filter(|_| cards.len() == 1) }
+    let name = cards[0].name.trim().to_owned();
+    let avatar = cards.iter().filter(|card| same_name(&card.name, &name)).find_map(|card| card.avatar.clone());
+    Entry { id: None, name, avatar }
 }
 
 fn tail(digits: &str) -> Option<&str> {
@@ -167,9 +166,9 @@ pub struct ContactIndex {
 
 impl ContactIndex {
     /// An address on several cards could be any of those people, a landline at home
-    /// say. It gets all their names and is owned by none of them, so no two
+    /// say. It shows the first of their names and is owned by none of them, so no two
     /// conversations are taken for one person's. The same name does not make two
-    /// cards one person, a father and a son say; it only makes their photo no worse a guess.
+    /// cards one person, a father and a son say.
     pub fn new(contacts: &[Contact]) -> Self {
         let mut index = ContactIndex::default();
         let mut cards_of: HashMap<String, Vec<usize>> = HashMap::new();
@@ -188,7 +187,7 @@ impl ContactIndex {
                 let entry = match cards.as_slice() {
                     [one] => *one,
                     several => *shared.entry(several.to_vec()).or_insert_with(|| {
-                        index.entries.push(either_of(several.iter().map(|card| &index.entries[*card]).collect()));
+                        index.entries.push(shown_of(several.iter().map(|card| &index.entries[*card]).collect()));
                         index.entries.len() - 1
                     }),
                 };
@@ -375,18 +374,22 @@ mod tests {
     }
 
     #[test]
-    fn an_address_on_the_cards_of_two_people_names_both_and_belongs_to_neither() {
+    fn an_address_on_the_cards_of_two_people_shows_one_name_and_belongs_to_neither() {
         let ana = contact("1", "Ana Ruiz", &["+34 922 123 456", "home@example.com", "+34600000001"], Some("/ana.jpg"));
         let ben = contact("2", "Ben Ruiz", &["0034922123456", "Home@example.com"], Some("/ben.jpg"));
         for cards in [[ana.clone(), ben.clone()], [ben, ana.clone()]] {
             let contacts = ContactIndex::new(&cards);
             for address in ["+34922123456", "922123456", "home@example.com"] {
-                assert_eq!(contacts.resolve(address), Some("Ana Ruiz or Ben Ruiz"), "{address}");
-                assert_eq!((contacts.owner(address), contacts.avatar(address)), (None, None));
+                assert_eq!(contacts.resolve(address), Some("Ana Ruiz"), "{address}");
+                assert_eq!((contacts.owner(address), contacts.avatar(address)), (None, Some("/ana.jpg")));
             }
             assert_eq!((contacts.resolve("+34600000001"), contacts.owner("+34600000001")), (Some("Ana Ruiz"), Some("1")));
         }
-        // The same name twice reads as one, and is still two cards.
+        // The photo is never that of somebody else than the name.
+        let bare = contact("1", "Ana Ruiz", &["+34922123456"], None);
+        let photographed = contact("2", "Ben Ruiz", &["+34922123456"], Some("/ben.jpg"));
+        assert_eq!(ContactIndex::new(&[photographed, bare]).avatar("+34922123456"), None);
+        // The same name twice is still two cards.
         let again = contact("3", " ana  ruiz", &["+34922123456"], None);
         for cards in [[again.clone(), ana.clone()], [ana, again]] {
             let contacts = ContactIndex::new(&cards);

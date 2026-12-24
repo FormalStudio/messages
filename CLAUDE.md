@@ -88,9 +88,9 @@ that is not in the list yet waits in `Private.unplaced` until it is. Names are n
 row either: `ContactIndex` (`contacts.rs`) labels rows as they enter the store
 and labels them all again when the address book changed. A card's number without a
 country code that two people in the chats could have names neither of them
-(`ContactIndex::contested`). An address on several cards reads "Ana or Ben" and is
-owned by neither, so there is no photo and no merged conversation. Two cards of the same
-name are still two cards: the name shows once, and nothing is merged.
+(`ContactIndex::contested`). An address on several cards shows one name, as in
+Messages ("Ana", never "Ana or Ben"): here the first in order, with a photo only from a card
+of that name. It is owned by neither, so no conversation is merged, also when the cards share a name.
 Grouping goes by the same lookup.
 
 All of that is for a server with a `Transport::table()`, which is BlueBubbles. Petrel has a
