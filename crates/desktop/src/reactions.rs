@@ -9,11 +9,14 @@ use nd::prelude::*;
 
 use crate::actions::*;
 
+/// `glyph` with the selector that asks for the colour form, which a platform's own picker leaves out.
+fn whole(glyph: &str) -> &str {
+    emojis::get(glyph).map_or(glyph, |emoji| emoji.as_str())
+}
+
 /// `glyph` as the action that puts it on that part of the message.
 pub fn put(at: &MessageRef, part: u32, glyph: &str) -> React {
-    // A platform's own picker leaves out the selector that asks for the colour form.
-    let glyph = emojis::get(glyph).map_or(glyph, |emoji| emoji.as_str());
-    let (kind, emoji) = TapbackKind::for_emoji(glyph);
+    let (kind, emoji) = TapbackKind::for_emoji(whole(glyph));
     React { at: at.clone(), kind, emoji, part, remove: false }
 }
 
@@ -36,17 +39,25 @@ pub fn open_picker(
     window: &Window,
     cx: &mut App,
 ) {
-    let there = mine(message, part).map(|t| (tapback_glyph(t.kind, t.emoji.as_deref()).to_owned(), take_off(at, t)));
-    let selected = there.as_ref().map(|(glyph, _)| SharedString::from(glyph.clone()));
+    let there = mine(message, part).cloned();
+    let selected = there.as_ref().map(|t| SharedString::from(glyph_of(t).to_owned()));
     let (id, at) = (window.id(), at.clone());
     emoji_picker_at_menu().selected(selected).recents(by_use(counts)).open(window, cx, move |picked, cx| {
         let Some(glyph) = picked else { return };
-        let react = match there {
-            Some((there, off)) if there == *glyph => off,
-            _ => put(&at, part, &glyph),
-        };
-        cx.dispatch_action(id, &react);
+        cx.dispatch_action(id, &picked_on(&at, there.as_ref(), part, &glyph));
     });
+}
+
+fn glyph_of(tapback: &Tapback) -> &str {
+    whole(tapback_glyph(tapback.kind, tapback.emoji.as_deref()))
+}
+
+/// What picking `glyph` does where `there` is on the message already: the same one comes off.
+fn picked_on(at: &MessageRef, there: Option<&Tapback>, part: u32, glyph: &str) -> React {
+    match there {
+        Some(there) if glyph_of(there) == whole(glyph) => take_off(at, there),
+        _ => put(at, part, glyph),
+    }
 }
 
 /// What was used, most first.
@@ -165,6 +176,21 @@ mod tests {
         let row = quick(&at(), &message, 0, &HashMap::new(), true);
         let like = does(row.iter().find(|button| button.selected == Some(true)).unwrap());
         assert_eq!((like.kind, like.emoji.as_deref(), like.remove), (TapbackKind::Emoji, Some("\u{1F44D}"), true));
+    }
+
+    #[test]
+    fn picking_the_one_there_takes_it_off_with_or_without_its_selector() {
+        let heart = mine(TapbackKind::Love, None, 0);
+        let held_bare = mine(TapbackKind::Emoji, Some("\u{2764}"), 0);
+        for glyph in ["\u{2764}", "\u{2764}\u{FE0F}"] {
+            let off = picked_on(&at(), heart.tapbacks.first(), 0, glyph);
+            assert_eq!((off.kind, off.emoji.as_deref(), off.remove), (TapbackKind::Love, None, true), "{glyph:?}");
+            let off = picked_on(&at(), held_bare.tapbacks.first(), 0, glyph);
+            assert_eq!((off.kind, off.emoji.as_deref(), off.remove), (TapbackKind::Emoji, Some("\u{2764}"), true));
+        }
+        let other = picked_on(&at(), heart.tapbacks.first(), 0, "\u{1F44D}");
+        assert_eq!((other.kind, other.remove), (TapbackKind::Like, false));
+        assert!(!picked_on(&at(), None, 0, "\u{2764}").remove);
     }
 
     #[test]
