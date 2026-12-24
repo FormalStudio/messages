@@ -855,14 +855,14 @@ impl Inner {
 /// Socket events in arrival order; only the chat refetch after a group event runs beside it.
 #[async_trait]
 impl AttachmentSource for Inner {
-    async fn download(&self, guid: &str, original: bool, target: &Path) -> TransportResult<()> {
+    async fn download(&self, guid: &str, original: bool, target: &Path, progress: &OnProgress) -> TransportResult<()> {
         let url = self.url(&format!("/attachment/{}/download", enc(guid)), &[("original", original.to_string())]);
         let response = self.http.get(url).timeout(TRANSFER_TIMEOUT).send().await.map_err(network)?;
         let status = response.status();
         if !status.is_success() {
             return Err(TransportError::Server { status: status.as_u16(), message: format!("Failed to download attachment (status {})", status.as_u16()) });
         }
-        stream_to(response, target, network).await
+        stream_to(response, target, progress, network).await
     }
 }
 
@@ -1211,8 +1211,8 @@ impl Transport for BlueBubblesTransport {
         Ok(self.inner.map_message(&raw, Some(chat_guid)).await)
     }
 
-    async fn attachment_path(&self, attachment_guid: &str, options: AttachmentPathOptions) -> TransportResult<PathBuf> {
-        self.inner.attachments.fetch(self.inner.clone(), attachment_guid, options).await
+    async fn attachment_path(&self, attachment_guid: &str, options: AttachmentPathOptions, progress: OnProgress) -> TransportResult<PathBuf> {
+        self.inner.attachments.fetch(self.inner.clone(), attachment_guid, options, progress).await
     }
 
     async fn create_chat(&self, _: Cleared, addresses: &[String], first_message: &str, service: Option<Service>) -> TransportResult<Chat> {
@@ -1843,7 +1843,7 @@ mod tests {
             .find(|attachment| attachment.bytes < 20_000_000);
         if let Some(attachment) = attachment {
             let options = AttachmentPathOptions { name: Some(attachment.name.clone()), mime: Some(attachment.mime.clone()), sticker: attachment.is_sticker };
-            let path = transport.attachment_path(&attachment.guid, options).await.unwrap();
+            let path = transport.attachment_path(&attachment.guid, options, Arc::new(|_| {})).await.unwrap();
             let size = std::fs::metadata(&path).unwrap().len();
             let header = crate::image::image_size(&path.to_string_lossy()).await;
             println!("attachment {} ({}): {size} bytes, header size {header:?}, server size {:?}x{:?}", attachment.mime, attachment.bytes, attachment.width, attachment.height);

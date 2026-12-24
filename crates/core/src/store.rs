@@ -42,8 +42,8 @@ use crate::model::{
     TapbackKind, capabilities_for, handle_name, takes_reaction, tapback_glyph,
 };
 use crate::transport::{
-    AttachmentPathOptions, Cleared, ConnectionStatus, EditOptions, FaceTimeStatus, ListChatsOptions, LoadMessagesOptions, Page, ReactOptions, RowCursor,
-    SEND_ATTACHMENT_TIMEOUT, SEND_TEXT_TIMEOUT, SendAttachmentOptions, SendTextOptions, StoredMessage, StreamPoint, Transport, TransportError, TransportEvent, TransportKind,
+    AttachmentPathOptions, Cleared, ConnectionStatus, DownloadProgress, EditOptions, FaceTimeStatus, ListChatsOptions, LoadMessagesOptions, OnProgress, Page,
+    ReactOptions, RowCursor, SEND_ATTACHMENT_TIMEOUT, SEND_TEXT_TIMEOUT, SendAttachmentOptions, SendTextOptions, StoredMessage, StreamPoint, Transport, TransportError, TransportEvent, TransportKind,
     TransportResult, Upload,
 };
 
@@ -96,6 +96,8 @@ pub struct AppState {
     pub reach: HashMap<String, Reach>,
     pub loading: HashSet<String>,
     pub typing: HashSet<String>,
+    /// How far the attachments on their way are, by attachment guid. Gone once one is here, or failed.
+    pub downloads: HashMap<String, DownloadProgress>,
     pub selected_chat: Option<String>,
     pub drafts: HashMap<String, String>,
     pub contacts: Arc<Vec<Contact>>,
@@ -160,6 +162,7 @@ impl AppState {
             reach: HashMap::new(),
             loading: HashSet::new(),
             typing: HashSet::new(),
+            downloads: HashMap::new(),
             selected_chat: None,
             drafts: HashMap::new(),
             contacts: Arc::new(Vec::new()),
@@ -234,6 +237,8 @@ pub enum StoreEvent {
     /// One message changed in place without moving: tapbacks, local path, measured size, receipts, edit, unsend, error.
     Message { chat_guid: String, message_guid: String },
     Typing(String),
+    /// `downloads` for the attachment with this guid.
+    Download(String),
     Selection,
     Draft(String),
     /// `replying_to` or `editing` for this chat.
@@ -3946,7 +3951,21 @@ impl MessagesStore {
             mime: mime.map(str::to_owned),
             sticker: current.as_ref().is_some_and(|attachment| attachment.is_sticker),
         };
-        let local = self.inner.transport.attachment_path(attachment_guid, options).await?;
+        let inner = Arc::downgrade(&self.inner);
+        let guid = attachment_guid.to_owned();
+        let progress: OnProgress = Arc::new(move |progress| {
+            let Some(inner) = inner.upgrade() else { return };
+            inner.update(|state, events| {
+                let before = match progress {
+                    Some(progress) => state.downloads.insert(guid.clone(), progress),
+                    None => state.downloads.remove(&guid),
+                };
+                if before != progress {
+                    push_event(events, StoreEvent::Download(guid.clone()));
+                }
+            });
+        });
+        let local = self.inner.transport.attachment_path(attachment_guid, options, progress).await?;
         // chat.db often has no pixel size for an attachment, and the one the server
         // reports ignores EXIF orientation. The file header settles both.
         let is_image = current.as_ref().is_some_and(|attachment| mime.unwrap_or(&attachment.mime).starts_with("image/"));
@@ -5229,7 +5248,9 @@ mod tests {
             self.send_text(cleared, chat_guid, &upload.path.to_string_lossy(), SendTextOptions { temp_guid: options.temp_guid, ..SendTextOptions::default() }).await
         }
 
-        async fn attachment_path(&self, attachment_guid: &str, _options: AttachmentPathOptions) -> TransportResult<PathBuf> {
+        async fn attachment_path(&self, attachment_guid: &str, _options: AttachmentPathOptions, progress: OnProgress) -> TransportResult<PathBuf> {
+            progress(Some(DownloadProgress { received: 1, total: Some(2) }));
+            progress(None);
             let mut fake = self.lock();
             fake.attachment_calls.push(attachment_guid.into());
             Ok(PathBuf::from(fake.attachment_source.clone().unwrap_or_else(|| format!("/cache/{attachment_guid}.jpg"))))
@@ -9287,6 +9308,24 @@ mod tests {
             let again = shown(&store);
             assert_eq!((again.width, again.height), (Some(240), Some(180)));
             assert_eq!(again.local_path, Some(PathBuf::from(source)));
+            store.stop().await;
+        }
+    }
+
+    mod downloads {
+        use super::*;
+
+        #[tokio::test(start_paused = true)]
+        async fn says_that_an_attachment_got_further_and_keeps_nothing_once_it_is_over() {
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            let message = media("a", "att-1", 5000, 1000, "video/mp4");
+            transport.lock().messages = vec![message.clone()];
+            let store = started(&transport, StoreOptions { warm_chats: Some(0), ..options() }).await;
+            store.select_chat(Some("a")).await;
+            let mut events = store.events();
+            store.attachment_src("a", &message.guid, "att-1", "clip.mp4", Some("video/mp4")).await.unwrap();
+            let told = drain(&mut events).into_iter().filter(|event| *event == StoreEvent::Download("att-1".into())).count();
+            assert_eq!((told, store.state().downloads.len()), (2, 0));
             store.stop().await;
         }
     }

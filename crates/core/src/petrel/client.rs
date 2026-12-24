@@ -359,7 +359,7 @@ impl Inner {
 
 #[async_trait]
 impl AttachmentSource for Inner {
-    async fn download(&self, guid: &str, original: bool, target: &Path) -> TransportResult<()> {
+    async fn download(&self, guid: &str, original: bool, target: &Path, progress: &OnProgress) -> TransportResult<()> {
         let form = if original { "original" } else { "web" };
         let request = self.request(Method::GET, &["attachments", guid], &[("as", form.to_owned())]).timeout(TRANSFER_TIMEOUT);
         let response = request.send().await.map_err(lost).map_err(unanswered)?;
@@ -367,7 +367,7 @@ impl AttachmentSource for Inner {
         if !status.is_success() {
             return Err(refusal(status, &response.bytes().await.unwrap_or_default()));
         }
-        stream_to(response, target, |error| TransportError::Network(describe(error))).await
+        stream_to(response, target, progress, |error| TransportError::Network(describe(error))).await
     }
 }
 
@@ -610,8 +610,8 @@ impl Transport for PetrelTransport {
         self.inner.send_outcome(temp_guid, epoch, written).await
     }
 
-    async fn attachment_path(&self, attachment_guid: &str, options: AttachmentPathOptions) -> TransportResult<PathBuf> {
-        self.inner.attachments.fetch(self.inner.clone(), attachment_guid, options).await
+    async fn attachment_path(&self, attachment_guid: &str, options: AttachmentPathOptions, progress: OnProgress) -> TransportResult<PathBuf> {
+        self.inner.attachments.fetch(self.inner.clone(), attachment_guid, options, progress).await
     }
 
     async fn create_chat(&self, _: Cleared, addresses: &[String], first_message: &str, _service: Option<Service>) -> TransportResult<Chat> {

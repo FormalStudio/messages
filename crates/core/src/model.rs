@@ -589,15 +589,10 @@ pub fn chat_title(chat: &Chat) -> String {
     }
 }
 
-/// Between the names of people who share an address.
-pub(crate) const EITHER: &str = " or ";
-
-/// A contact's first name, or the whole address when the handle has no name. An
-/// address several people share has the first name of each.
+/// A contact's first name, or the whole address when the handle has no name.
 pub fn given_name(handle: &Handle) -> String {
-    let first = |name: &str| name.split_whitespace().next().unwrap_or(name).to_owned();
     match handle.name.as_deref().map(str::trim) {
-        Some(name) if !name.is_empty() => name.split(EITHER).map(first).collect::<Vec<_>>().join(EITHER),
+        Some(name) if !name.is_empty() => name.split_whitespace().next().unwrap_or(name).to_owned(),
         _ => handle.address.clone(),
     }
 }
@@ -743,9 +738,7 @@ mod tests {
         assert_eq!(chat_title(&group(vec![ana.clone(), ben.clone(), cleo, dan, ana.clone()])), "Ana, Ben, Cleo & 2 more");
         let named = Chat { display_name: Some("Family".into()), ..group(vec![ana.clone(), ben]) };
         assert_eq!(chat_title(&named), "Family");
-        assert_eq!(chat_title(&Chat { participants: vec![ana.clone()], ..Chat::default() }), "Ana Ruiz");
-        let home = person(Some("Ana Ruiz or Ben Okafor"), "home@x");
-        assert_eq!(chat_title(&group(vec![home, ana])), "Ana or Ben & Ana");
+        assert_eq!(chat_title(&Chat { participants: vec![ana], ..Chat::default() }), "Ana Ruiz");
     }
 
     #[test]

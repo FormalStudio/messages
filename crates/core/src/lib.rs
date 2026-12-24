@@ -37,4 +37,4 @@ pub mod windows;
 
 pub use model::*;
 pub use store::{AppState, MessagesStore, StoreEvent, StoreOptions};
-pub use transport::{ConnectionStatus, Transport, TransportError, TransportEvent};
+pub use transport::{ConnectionStatus, DownloadProgress, Transport, TransportError, TransportEvent};
