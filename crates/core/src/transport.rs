@@ -198,6 +198,26 @@ pub struct SearchFilters {
     pub links: bool,
 }
 
+/// How far the download of an attachment is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DownloadProgress {
+    pub received: u64,
+    /// None when the server did not say.
+    pub total: Option<u64>,
+}
+
+impl DownloadProgress {
+    /// From 0 to 1.
+    pub fn fraction(self) -> Option<f32> {
+        let total = self.total.filter(|total| *total > 0)?;
+        Some((self.received as f64 / total as f64).min(1.) as f32)
+    }
+}
+
+/// Told how far a download is a few times a second, and None once it is over, whether it worked or
+/// not. For a file that is here already that None is all.
+pub type OnProgress = std::sync::Arc<dyn Fn(Option<DownloadProgress>) + Send + Sync>;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AttachmentPathOptions {
     pub name: Option<String>,
@@ -333,7 +353,8 @@ pub trait Transport: Send + Sync + 'static {
         Err(TransportError::Network("the server does not keep track of its sends".into()))
     }
     /// Downloads into the attachment cache when needed and returns the shared local path.
-    async fn attachment_path(&self, attachment_guid: &str, options: AttachmentPathOptions) -> TransportResult<PathBuf>;
+    /// A second call for a file that is on its way joins the first, and only the first one's `progress` is told.
+    async fn attachment_path(&self, attachment_guid: &str, options: AttachmentPathOptions, progress: OnProgress) -> TransportResult<PathBuf>;
 
     async fn create_chat(&self, cleared: Cleared, addresses: &[String], first_message: &str, service: Option<Service>) -> TransportResult<Chat>;
     async fn mark_read(&self, cleared: Cleared, chat_guid: &str) -> TransportResult<()>;
