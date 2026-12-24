@@ -59,9 +59,11 @@ pub fn download_plan(name: Option<&str>, mime: Option<&str>, sticker: bool) -> D
 
 /// Whether a server may send another file than the one in chat.db, with a size nobody knows before.
 pub(crate) fn may_be_converted(name: Option<&str>, mime: Option<&str>) -> bool {
-    let ext = name.map(|name| extname(name).to_lowercase()).unwrap_or_default();
+    let name = name.unwrap_or_default().to_lowercase();
+    // BlueBubbles lists a photo it converts as `IMG_1.HEIC.jpeg`, still with the size of the HEIC.
+    let ext = extname(name.strip_suffix(".jpeg").unwrap_or(&name));
     let mime = mime.unwrap_or_default().to_lowercase();
-    matches!(ext.as_str(), ".heic" | ".heif" | ".heics" | ".tif" | ".tiff" | ".caf")
+    matches!(ext, ".heic" | ".heif" | ".heics" | ".tif" | ".tiff" | ".caf")
         || ["image/heic", "image/heif", "image/tiff", "audio/x-caf"].iter().any(|kind| mime.starts_with(kind))
 }
 
@@ -324,6 +326,7 @@ mod tests {
     #[test]
     fn only_the_formats_a_server_converts_have_no_size_beforehand() {
         assert!(may_be_converted(Some("IMG_1.HEIC"), None) && may_be_converted(None, Some("image/heic-sequence")) && may_be_converted(Some("a.caf"), None));
+        assert!(may_be_converted(Some("IMG_1.HEIC.jpeg"), Some("image/jpeg")) && !may_be_converted(Some("a.jpeg"), Some("image/jpeg")));
         assert!(!may_be_converted(Some("clip.mov"), Some("video/quicktime")) && !may_be_converted(Some("a.jpg"), Some("image/jpeg")));
     }
 
