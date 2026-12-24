@@ -28,6 +28,7 @@ use tokio::task::AbortHandle;
 use tokio::time::MissedTickBehavior;
 
 use crate::agent::{AgentConfig, AgentError, ChatPrefs, MacAgentClient, SharedPrefs, is_pinned};
+use crate::attachments::may_be_converted;
 use crate::cache::{CachedState, Snapshot, StateCache, snapshot_for_cache};
 use crate::contacts::ContactIndex;
 use crate::conversations::{
@@ -3953,8 +3954,11 @@ impl MessagesStore {
         };
         let inner = Arc::downgrade(&self.inner);
         let guid = attachment_guid.to_owned();
+        // BlueBubbles streams a file without saying how large it is. chat.db does.
+        let size = current.as_ref().map(|attachment| attachment.bytes).filter(|bytes| *bytes > 0 && !may_be_converted(Some(name), mime));
         let progress: OnProgress = Arc::new(move |progress| {
             let Some(inner) = inner.upgrade() else { return };
+            let progress = progress.map(|at| DownloadProgress { total: at.total.or(size.filter(|size| *size >= at.received)), ..at });
             inner.update(|state, events| {
                 let before = match progress {
                     Some(progress) => state.downloads.insert(guid.clone(), progress),
@@ -5249,7 +5253,8 @@ mod tests {
         }
 
         async fn attachment_path(&self, attachment_guid: &str, _options: AttachmentPathOptions, progress: OnProgress) -> TransportResult<PathBuf> {
-            progress(Some(DownloadProgress { received: 1, total: Some(2) }));
+            progress(Some(DownloadProgress { received: 250, total: None }));
+            self.delay().await;
             progress(None);
             let mut fake = self.lock();
             fake.attachment_calls.push(attachment_guid.into());
@@ -9322,10 +9327,20 @@ mod tests {
             transport.lock().messages = vec![message.clone()];
             let store = started(&transport, StoreOptions { warm_chats: Some(0), ..options() }).await;
             store.select_chat(Some("a")).await;
+            transport.lock().action_delay_ms = 100;
             let mut events = store.events();
-            store.attachment_src("a", &message.guid, "att-1", "clip.mp4", Some("video/mp4")).await.unwrap();
-            let told = drain(&mut events).into_iter().filter(|event| *event == StoreEvent::Download("att-1".into())).count();
-            assert_eq!((told, store.state().downloads.len()), (2, 0));
+            let mut told = || drain(&mut events).into_iter().filter(|event| *event == StoreEvent::Download("att-1".into())).count();
+            for (name, mime, total) in [("clip.mp4", "video/mp4", Some(1000)), ("photo.heic", "image/heic", None)] {
+                let download = store.attachment_src("a", &message.guid, "att-1", name, Some(mime));
+                let look = async {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    store.state().downloads.get("att-1").copied()
+                };
+                let (done, halfway) = tokio::join!(download, look);
+                done.unwrap();
+                assert_eq!(halfway, Some(DownloadProgress { received: 250, total }), "{name}");
+                assert_eq!((told(), store.state().downloads.len()), (2, 0));
+            }
             store.stop().await;
         }
     }
