@@ -70,7 +70,8 @@ export function pinnedOnMac(): MacPins {
 
     return { identifiers: resolvePinned(identifiers, groups), updatedAt: Number.isFinite(updatedAt) ? updatedAt : null }
   } catch (error) {
-    warnOnce(String(error))
+    // A parser's message can quote the pins, which are phone numbers and addresses.
+    warnOnce(error instanceof Error ? error.name : 'unreadable')
     return { identifiers: [], updatedAt: null }
   }
 }

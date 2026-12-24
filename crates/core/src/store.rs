@@ -42,6 +42,7 @@ use crate::model::{
     Attachment, Capabilities, Chat, Contact, FocusStatus, Handle, MacMark, Message, Millis, ScheduledMessage, ServerInfo, ServerMarks, Service, Tapback,
     TapbackKind, capabilities_for, handle_name, takes_reaction, tapback_glyph,
 };
+use crate::private::{scrub, tag};
 use crate::transport::{
     AttachmentPathOptions, Cleared, ConnectionStatus, DownloadProgress, EditOptions, FaceTimeStatus, ListChatsOptions, LoadMessagesOptions, OnProgress, Page,
     ReactOptions, RowCursor, SEND_ATTACHMENT_TIMEOUT, SEND_TEXT_TIMEOUT, SendAttachmentOptions, SendTextOptions, StoredMessage, StreamPoint, Transport, TransportError, TransportEvent, TransportKind,
@@ -2031,7 +2032,7 @@ impl MessagesStore {
         for chat_guid in open {
             match self.load_newest(&chat_guid).await {
                 // One thread the server refuses must not keep the rest from catching up.
-                Err(error @ TransportError::Server { .. }) => tracing::warn!("{chat_guid}: {error}"),
+                Err(error @ TransportError::Server { .. }) => tracing::warn!("{}: {}", tag(&chat_guid), scrub(error)),
                 other => other?,
             }
         }
@@ -2189,7 +2190,7 @@ impl MessagesStore {
             let chat = match self.inner.transport.get_chat(&message.chat_guid).await {
                 Ok(chat) => chat,
                 Err(error) => {
-                    tracing::debug!("{}: {error}", message.chat_guid);
+                    tracing::debug!("{}: {}", tag(&message.chat_guid), scrub(error));
                     continue;
                 }
             };
@@ -2207,7 +2208,7 @@ impl MessagesStore {
         for guids in self.inner.waiting_for(chat_guid).chunks(PENDING_BATCH) {
             match self.inner.transport.messages_by_guid(guids).await {
                 Ok(found) => self.inner.drop_read(found.iter()),
-                Err(error) => tracing::debug!("{chat_guid}: {error}"),
+                Err(error) => tracing::debug!("{}: {}", tag(chat_guid), scrub(error)),
             }
         }
     }

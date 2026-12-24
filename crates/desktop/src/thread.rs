@@ -15,6 +15,7 @@ use messages_core::conversations::{
     conversation_focus, conversation_handles, conversation_has_older, conversation_key, conversation_loading,
     conversation_messages, conversation_typing,
 };
+use messages_core::private::{scrub, tag};
 use messages_core::{Chat, ConnectionStatus, FocusStatus, Handle, Message, MessagesStore, Service, handle_name};
 use nd::prelude::*;
 
@@ -473,7 +474,7 @@ impl Thread {
                 match path {
                     Ok(path) => then(this, path, mime, cx),
                     Err(error) => {
-                        tracing::warn!("attachment {key}: {error}");
+                        tracing::warn!("attachment {}: {}", tag(&key), scrub(&error));
                         this.media.failed.insert(key.clone());
                         this.media.errors.insert(key, format!("Could not download: {error}"));
                     }
@@ -484,7 +485,7 @@ impl Thread {
     }
 
     fn attachment_error(&mut self, guid: String, error: String, cx: &mut Context<Self>) {
-        tracing::warn!("attachment {guid}: {error}");
+        tracing::warn!("attachment {}: {}", tag(&guid), scrub(&error));
         self.media.errors.insert(guid, error);
         cx.notify();
     }

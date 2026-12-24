@@ -112,7 +112,8 @@ export async function loadPrefs(configDir: string): Promise<PrefsState> {
     const parsed = (await file.json()) as { chats?: Record<string, unknown>; gifs?: Record<string, unknown> }
     return mergePrefs(emptyPrefs(), { chats: parsed.chats ?? {}, gifs: parsed.gifs ?? {} })
   } catch (error) {
-    console.error(`prefs: ignoring ${prefsPath(configDir)}: ${String(error)}`)
+    // A parser's message can quote the file, whose keys are chat guids.
+    console.error(`prefs: ignoring ${prefsPath(configDir)}: ${error instanceof Error ? error.name : 'unreadable'}`)
     return emptyPrefs()
   }
 }

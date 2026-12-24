@@ -161,7 +161,7 @@ impl StateCache {
 
     async fn keep_copy(&self, error: &(dyn std::fmt::Display + Sync)) {
         let file = self.shared.file.clone();
-        tracing::warn!("cache: {} cannot be used, a copy stays beside it: {error}", file.display());
+        tracing::warn!("cache: {} cannot be used, a copy stays beside it: {}", file.display(), crate::private::scrub(error));
         let copy = file.with_extension("json.unreadable");
         let link = move || {
             std::fs::remove_file(&copy).ok();

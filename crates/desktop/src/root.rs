@@ -8,6 +8,7 @@ use messages_core::config::Config;
 use messages_core::conversations::{conversation_chats, conversation_guid, conversation_key, conversation_messages};
 use messages_core::model::takes_reaction;
 use messages_core::petrel;
+use messages_core::private::{link, scrub};
 use messages_core::transport::{ConnectionStatus, ReactOptions, TransportKind};
 use messages_core::{Capabilities, Message, MessagesStore, StoreOptions, can_answer, chat_title, reaction_part};
 use nd::prelude::*;
@@ -401,7 +402,7 @@ impl Root {
         if self.toast.as_ref().is_some_and(|(shown, _)| *shown == raw) {
             return;
         }
-        tracing::warn!("transport: {raw}");
+        tracing::warn!("transport: {}", scrub(&raw));
         self.show_toast(raw, cx);
     }
 
@@ -755,7 +756,7 @@ impl Root {
         )
         .on_action(cx.listener(|_, OpenLink(url): &OpenLink, _, _| {
             if let Err(error) = nd::system::open_url(url) {
-                tracing::warn!("open {url}: {error}");
+                tracing::warn!("open {}: {}", link(url), scrub(error));
             }
         }))
         .on_action(cx.listener(|_, CopyAddress(address): &CopyAddress, _, _| {

@@ -188,7 +188,7 @@ fn apply_env(config: &mut Config, env: impl Fn(&str) -> Option<String>) {
 /// MESSAGES_KLIPY_KEY, MESSAGES_CANARYLLM_KEY. An unreadable file logs and loads defaults.
 pub async fn load_config() -> Config {
     let mut config = read_stored_config(&config_file()).await.unwrap_or_else(|error| {
-        tracing::warn!("config: {error}");
+        tracing::warn!("config: {}", crate::private::scrub(error));
         Config::default()
     });
     whole_link(&mut config);

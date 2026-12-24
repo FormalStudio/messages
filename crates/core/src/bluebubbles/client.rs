@@ -26,6 +26,7 @@ use crate::attachments::{AttachmentCache, AttachmentSource, TRANSFER_TIMEOUT, av
 use crate::contacts::ContactIndex;
 use crate::dedupe::sha1_hex;
 use crate::model::{Chat, Contact, FocusStatus, Message, Millis, ScheduledMessage, ServerInfo, Service, TapbackKind, macos_major};
+use crate::private::scrub;
 use crate::transport::*;
 
 #[derive(Clone, Debug)]
@@ -466,7 +467,7 @@ impl Inner {
                 people.gone.extend(rows.iter().filter(|row| !by_row.contains_key(row)));
                 people.by_row = by_row;
             }
-            Err(err) => tracing::warn!("BlueBubbles: failed to load the handles: {err}"),
+            Err(err) => tracing::warn!("BlueBubbles: failed to load the handles: {}", scrub(err)),
         }
         known(&self.people.read())
     }
@@ -586,7 +587,7 @@ impl Inner {
             // extraProperties=avatar is an opt-in some server builds reject.
             Ok(None) | Err(TransportError::Server { .. }) => Ok((self.data(reqwest::Method::GET, "/contact", &[], Body::None).await?, false)),
             Err(err) => {
-                tracing::warn!("BlueBubbles: contact photos failed ({err}), keeping the cached ones");
+                tracing::warn!("BlueBubbles: contact photos failed ({}), keeping the cached ones", scrub(&err));
                 Ok((self.data(reqwest::Method::GET, "/contact", &[], Body::None).await?, false))
             }
         }
@@ -737,7 +738,7 @@ impl Inner {
                 *self.server_info.write() = Some(info.clone());
                 self.emit(TransportEvent::Server(info));
             }
-            Err(err) => tracing::error!("BlueBubbles: failed to refresh server info: {err}"),
+            Err(err) => tracing::error!("BlueBubbles: failed to refresh server info: {}", scrub(err)),
         }
     }
 
@@ -782,7 +783,7 @@ impl Inner {
             let raw: RawMessage = match serde_json::from_value(data) {
                 Ok(raw) => raw,
                 Err(err) => {
-                    tracing::error!("BlueBubbles: failed to handle \"{name}\": {err}");
+                    tracing::error!("BlueBubbles: failed to handle \"{name}\": {}", scrub(err));
                     return;
                 }
             };
@@ -798,7 +799,7 @@ impl Inner {
                 tokio::spawn(async move {
                     match inner.get_chat(&chat_guid).await {
                         Ok(chat) => inner.emit(TransportEvent::Chat(chat)),
-                        Err(err) => tracing::error!("BlueBubbles: failed to handle \"{name}\": {err}"),
+                        Err(err) => tracing::error!("BlueBubbles: failed to handle \"{name}\": {}", scrub(err)),
                     }
                 });
             }
@@ -1056,7 +1057,7 @@ impl Transport for BlueBubblesTransport {
             let contacts = tokio::spawn(async move {
                 let mut read = loader.contacts_read.lock().await;
                 if let Err(err) = loader.read_contacts(&mut read).await {
-                    tracing::error!("BlueBubbles: failed to load contacts: {err}");
+                    tracing::error!("BlueBubbles: failed to load contacts: {}", scrub(err));
                 }
             });
             if !inner.contacts_seeded.load(Ordering::Acquire) {

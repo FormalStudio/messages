@@ -25,6 +25,7 @@ pub mod model;
 pub mod notify;
 pub mod open;
 pub mod petrel;
+pub mod private;
 pub mod process;
 pub mod search;
 pub mod store;

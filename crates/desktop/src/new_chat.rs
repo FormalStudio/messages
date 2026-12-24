@@ -156,7 +156,7 @@ impl NewChat {
                         }
                     }
                     Err(error) => {
-                        tracing::warn!("new chat: {error}");
+                        tracing::warn!("new chat: {}", messages_core::private::scrub(&error));
                         this.error = Some(error);
                     }
                 }
