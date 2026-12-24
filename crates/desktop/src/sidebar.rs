@@ -13,6 +13,7 @@ use messages_core::search::{SearchContext, parse_search_query, resolve_search_qu
 use messages_core::transport::{ConnectionStatus, TransportKind};
 use messages_core::{Chat, FocusStatus, GroupEvent, Message, chat_title, given_name, handle_name};
 use nd::prelude::*;
+use nd::theme::Ground;
 
 use crate::actions::*;
 use crate::bridge::{self, Bridge, Topic};
@@ -361,7 +362,7 @@ impl Sidebar {
             state.chat(&guid).cloned()
         };
         let Some(chat) = chat else { return div().into_any_element() };
-        let theme = cx.theme().clone();
+        let theme = cx.theme().on(Ground::Sidebar);
         let (chat_guid, target) = (chat.guid.clone(), message.guid.clone());
         let row = v_flex()
             .id(format!("result-{message_guid}"))
@@ -507,7 +508,7 @@ impl Sidebar {
     /// The connection line. GNOME apps keep settings in the primary menu and speak up about the
     /// connection only when it needs attention, so there it shows only then.
     fn footer(&self, look: ui::Look, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let theme = cx.theme().clone();
+        let theme = cx.theme().on(Ground::Sidebar);
         let (status, error, host, pending) = match bridge::store(cx) {
             Some(store) => {
                 let state = store.state();
@@ -598,7 +599,7 @@ fn chat_row(guid: &str, selected: bool, cx: &mut App) -> AnyElement {
             conversation_focus(&state, guid) == FocusStatus::Silenced,
         )
     };
-    let theme = cx.theme().clone();
+    let theme = cx.theme().on(Ground::Sidebar);
     let preview = if typing {
         "Typing\u{2026}".to_owned()
     } else {
@@ -669,7 +670,7 @@ fn list_row(guid: &str, selected: bool, cx: &mut App) -> Option<Div> {
             conversation_focus(&state, guid) == FocusStatus::Silenced,
         )
     };
-    let theme = cx.theme().clone();
+    let theme = cx.theme().on(Ground::Sidebar);
     let preview = if typing {
         "Typing\u{2026}".to_owned()
     } else {
@@ -875,7 +876,7 @@ impl Render for Sidebar {
             }
         });
 
-        let theme = cx.theme().clone();
+        let theme = cx.theme().on(Ground::Sidebar);
         let show_tips = look != ui::Look::Adwaita
             && has_query
             && !has_filter(&parsed)
