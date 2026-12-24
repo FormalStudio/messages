@@ -235,6 +235,7 @@ impl Thread {
             self.pending_jump = None;
             self.translations.clear();
             self.lightbox = None;
+            self.follow_download(cx);
             self.requested_older = false;
             self.opened_at = ui::now_ms();
             self.known.clear();
@@ -659,8 +660,26 @@ impl Thread {
     /// Downloads what the lightbox shows when the thread left it for a click.
     pub fn fetch_lightbox(&mut self, cx: &mut Context<Self>) {
         let current = self.lightbox.as_ref().and_then(|l| l.current(&self.media));
-        if let Some(item) = current.filter(|item| item.wants_download()) {
+        // One the store started itself is joined, so that its failure is told here too.
+        if let Some(item) = current.filter(|item| !item.is_here() && !self.media.fetching.contains(item.guid())) {
             self.download(&item.reference, cx);
+        }
+        self.follow_download(cx);
+    }
+
+    /// Repaints with the download of what the lightbox shows, and of nothing else.
+    fn follow_download(&mut self, cx: &mut Context<Self>) {
+        let current = self.lightbox_reference().map(|reference| Topic::Download(reference.attachment));
+        let id = cx.entity_id();
+        self.watched.retain(|topic| {
+            let keep = !matches!(topic, Topic::Download(_)) || Some(topic) == current.as_ref();
+            if !keep {
+                Bridge::unwatch(cx, topic, id);
+            }
+            keep
+        });
+        if let Some(topic) = current {
+            self.watch(topic, cx);
         }
     }
 
@@ -684,6 +703,7 @@ impl Thread {
 
     pub fn close_lightbox(&mut self, cx: &mut Context<Self>) {
         self.lightbox = None;
+        self.follow_download(cx);
         cx.notify();
     }
 

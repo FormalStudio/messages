@@ -24,6 +24,8 @@ const BAR: f32 = 64.;
 /// The previous and next buttons.
 const STEP: f32 = 40.;
 const TRANSPORT: f32 = 640.;
+/// The bar of a picture on its way.
+const LOADING: f32 = 200.;
 const OPEN_GRACE: Duration = Duration::from_millis(600);
 const FADE: Duration = Duration::from_millis(180);
 
@@ -68,7 +70,8 @@ impl Lightbox {
     }
 
     fn items(&self, media: &Media) -> Vec<Preview> {
-        previews(&conversation_messages(&self.store.state(), &self.chat), media)
+        let state = self.store.state();
+        previews(&conversation_messages(&state, &self.chat), media, &state.downloads)
     }
 
     pub fn step(&mut self, delta: isize, media: &Media) {
@@ -134,6 +137,13 @@ impl Lightbox {
                         button("lightbox-retry", "Try Again")
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.fetch_lightbox(cx))),
                     )
+                    .into_any_element(),
+                (PreviewContent::Loading(Some(fraction)), None) => look
+                    .notice("Loading\u{2026}")
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(progress(Some(*fraction)).id("lightbox-progress").w(px(LOADING)))
                     .into_any_element(),
                 _ => look.notice("Loading\u{2026}").into_any_element(),
             },

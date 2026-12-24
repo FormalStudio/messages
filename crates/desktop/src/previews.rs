@@ -2,15 +2,19 @@
 //! order they were sent, each with where its content stands. A viewer keeps the current one by
 //! its attachment's guid, as messages arrive, load and go while it is open.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use messages_core::{Attachment, Message};
+use messages_core::{Attachment, DownloadProgress, Message};
 use nd::components::media::ImageSource;
 
 use crate::actions::{AttachmentRef, MessageRef};
 use crate::message::Media;
 use crate::ui;
+
+/// How far the downloads under way are, by attachment guid.
+pub type Downloads = HashMap<String, DownloadProgress>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreviewKind {
@@ -22,7 +26,8 @@ pub enum PreviewKind {
 pub enum PreviewContent {
     /// On the server only; nothing fetches it.
     Remote,
-    Loading,
+    /// How much is here, from 0 to 1, where the server gave the size.
+    Loading(Option<f32>),
     Failed(String),
     File(PathBuf),
     /// A picture that came as bytes and has no file.
@@ -46,7 +51,7 @@ pub struct Preview {
 }
 
 impl Preview {
-    fn of(message: &Message, attachment: &Attachment, media: &Media) -> Option<Self> {
+    fn of(message: &Message, attachment: &Attachment, media: &Media, downloads: &Downloads) -> Option<Self> {
         let kind = match attachment.mime.split('/').next() {
             _ if attachment.hidden => return None,
             Some("image") => PreviewKind::Image,
@@ -66,7 +71,7 @@ impl Preview {
             duration_ms: attachment.duration_ms,
             // An empty path marks a poster still being made, or one that could not be.
             poster: media.posters.get(&attachment.guid).filter(|p| !p.as_os_str().is_empty()).cloned(),
-            content: PreviewContent::of(attachment, media),
+            content: PreviewContent::of(attachment, media, downloads),
         })
     }
 
@@ -82,13 +87,13 @@ impl Preview {
         }
     }
 
-    pub fn wants_download(&self) -> bool {
-        matches!(self.content, PreviewContent::Remote | PreviewContent::Failed(_))
+    pub fn is_here(&self) -> bool {
+        matches!(self.content, PreviewContent::File(_) | PreviewContent::Bytes(_))
     }
 }
 
 impl PreviewContent {
-    fn of(attachment: &Attachment, media: &Media) -> Self {
+    fn of(attachment: &Attachment, media: &Media, downloads: &Downloads) -> Self {
         let guid = &attachment.guid;
         if let Some(path) = &attachment.local_path {
             // The error of a failed save or open is under the same guid and is not about this.
@@ -100,8 +105,11 @@ impl PreviewContent {
                 },
             };
         }
-        if media.fetching.contains(guid) {
-            Self::Loading
+        // A download has no progress before its first bytes and between its last and the path.
+        if let Some(progress) = downloads.get(guid) {
+            Self::Loading(progress.fraction())
+        } else if media.fetching.contains(guid) {
+            Self::Loading(None)
         } else if media.failed.contains(guid) {
             Self::Failed(media.errors.get(guid).cloned().unwrap_or_else(|| "Could not download.".into()))
         } else {
@@ -111,8 +119,8 @@ impl PreviewContent {
 }
 
 /// Everything `messages` has to preview, in their order.
-pub fn previews(messages: &[Arc<Message>], media: &Media) -> Vec<Preview> {
-    messages.iter().flat_map(|m| m.attachments.iter().filter_map(|a| Preview::of(m, a, media))).collect()
+pub fn previews(messages: &[Arc<Message>], media: &Media, downloads: &Downloads) -> Vec<Preview> {
+    messages.iter().flat_map(|m| m.attachments.iter().filter_map(|a| Preview::of(m, a, media, downloads))).collect()
 }
 
 /// The item `delta` along from `current`, wrapping at the ends; the first when `current` is gone.
@@ -148,7 +156,7 @@ mod tests {
     }
 
     fn content(attachment: Attachment, media: &Media) -> PreviewContent {
-        previews(&[message("m", vec![attachment])], media).remove(0).content
+        previews(&[message("m", vec![attachment])], media, &Downloads::new()).remove(0).content
     }
 
     #[test]
@@ -159,7 +167,7 @@ mod tests {
             message("2", vec![hidden, file("note", "audio/mp4", None)]),
             message("3", vec![file("b", "video/mp4", None), file("c", "image/gif", None)]),
         ];
-        let items = previews(&messages, &Media::default());
+        let items = previews(&messages, &Media::default(), &Downloads::new());
         assert_eq!(items.iter().map(Preview::guid).collect::<Vec<_>>(), ["a", "b", "c"]);
         assert_eq!(items[1].kind, PreviewKind::Video);
         assert_eq!(items[2].reference.at, MessageRef { chat: "c".into(), message: "3".into() });
@@ -175,7 +183,7 @@ mod tests {
         media.errors.insert("a".into(), "offline".into());
         assert_eq!(content(absent(), &media), PreviewContent::Failed("offline".into()));
         media.fetching.insert("a".into());
-        assert_eq!(content(absent(), &media), PreviewContent::Loading);
+        assert_eq!(content(absent(), &media), PreviewContent::Loading(None));
         assert_eq!(
             content(file("a", "image/png", Some("/cache/a.png")), &media),
             PreviewContent::File("/cache/a.png".into())
@@ -183,11 +191,27 @@ mod tests {
     }
 
     #[test]
+    fn a_download_under_way_says_how_much_is_here_when_the_size_is_known() {
+        let messages = [message("m", vec![file("a", "image/png", None)])];
+        let at = |received, total| {
+            let downloads = Downloads::from([("a".into(), DownloadProgress { received, total })]);
+            previews(&messages, &Media::default(), &downloads).remove(0)
+        };
+        assert_eq!(at(25, Some(100)).content, PreviewContent::Loading(Some(0.25)));
+        assert_eq!(at(25, None).content, PreviewContent::Loading(None));
+        assert!(!at(100, Some(100)).is_here());
+        let again = Media { failed: ["a".into()].into(), ..Media::default() };
+        let downloads = Downloads::from([("a".into(), DownloadProgress { received: 1, total: Some(2) })]);
+        assert_eq!(previews(&messages, &again, &downloads)[0].content, PreviewContent::Loading(Some(0.5)));
+    }
+
+    #[test]
     fn a_picture_without_a_file_is_its_bytes() {
         let media = Media::default();
-        let items = previews(&[message("m", vec![file("a", "image/png", Some("data:image/png;base64,aGk="))])], &media);
+        let bytes = file("a", "image/png", Some("data:image/png;base64,aGk="));
+        let items = previews(&[message("m", vec![bytes])], &media, &Downloads::new());
         assert!(matches!(items[0].content, PreviewContent::Bytes(_)));
-        assert!(items[0].picture().is_some() && !items[0].wants_download());
+        assert!(items[0].picture().is_some() && items[0].is_here());
         let broken = content(file("a", "image/png", Some("data:image/png;base64,?")), &media);
         assert!(matches!(broken, PreviewContent::Failed(_)));
     }
@@ -197,9 +221,9 @@ mod tests {
         let mut media = Media::default();
         let clip = [message("m", vec![file("v", "video/mp4", Some("/cache/v.mp4"))])];
         media.posters.insert("v".into(), PathBuf::new());
-        assert_eq!(previews(&clip, &media)[0].poster, None);
+        assert_eq!(previews(&clip, &media, &Downloads::new())[0].poster, None);
         media.posters.insert("v".into(), "/cache/v.jpg".into());
-        let item = &previews(&clip, &media)[0];
+        let item = &previews(&clip, &media, &Downloads::new())[0];
         assert_eq!(item.poster.as_deref(), Some(std::path::Path::new("/cache/v.jpg")));
         assert_eq!(item.picture(), None);
     }
@@ -207,7 +231,7 @@ mod tests {
     #[test]
     fn stepping_wraps_and_survives_the_current_one_going() {
         let all: Vec<_> = ["a", "b", "c"].map(|g| file(g, "image/png", None)).into();
-        let items = previews(&[message("m", all)], &Media::default());
+        let items = previews(&[message("m", all)], &Media::default(), &Downloads::new());
         let at = |current: &str, delta| neighbour(&items, current, delta).map(Preview::guid);
         assert_eq!((at("a", -1), at("c", 1), at("a", 1)), (Some("c"), Some("a"), Some("b")));
         assert_eq!(at("gone", 1), Some("a"));
