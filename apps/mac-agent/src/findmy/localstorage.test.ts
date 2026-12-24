@@ -5,6 +5,8 @@ import path from 'node:path'
 import { Database } from 'bun:sqlite'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { PAGE_SIZE, candidateDbPaths, decryptPage, readFriendLocations } from './localstorage'
+import { APPLE_EPOCH_OFFSET_MS } from './plist'
+import { writeBinaryPlist } from './plist.fixture'
 
 const KEY = new Uint8Array(32)
 for (let index = 0; index < 32; index += 1) KEY[index] = (index * 7 + 3) % 256
@@ -39,8 +41,15 @@ function encryptWholeFile(bytes: Uint8Array, key: Uint8Array): Uint8Array {
   return out
 }
 
-const FRIEND1_LOCATION = path.join(__dirname, '../../../desktop/tmp/friend1-location.plist')
-const FRIEND2_LOCATION = path.join(__dirname, '../../../desktop/tmp/friend2-location.plist')
+const MOVED_AT = new Date('2030-01-02T03:04:05.000Z')
+/** One share with its time as seconds since 2001, the other as a plist date: both are read. */
+const FRIEND1_LOCATION = writeBinaryPlist({
+  latitude: 10.5,
+  longitude: -20.25,
+  horizontalAccuracy: 12.5,
+  timestamp: (MOVED_AT.getTime() - APPLE_EPOCH_OFFSET_MS) / 1000,
+})
+const FRIEND2_LOCATION = writeBinaryPlist({ latitude: -30.125, longitude: 40.75, horizontalAccuracy: 5.5, timestamp: MOVED_AT })
 
 let workDir: string
 
@@ -61,8 +70,8 @@ function buildPlainDb(dbPath: string): void {
   db.exec('CREATE TABLE secureLocations (serverUserID TEXT, value BLOB)')
   db.run('INSERT INTO friends VALUES (?, ?, ?, ?, ?)', ['server-1', 'Ana', 'ana@example.com', '+14155551234', 'friend'])
   db.run('INSERT INTO friends VALUES (?, ?, ?, ?, ?)', ['server-2', null, null, '+442071234567', 'friend'])
-  db.run('INSERT INTO secureLocations VALUES (?, ?)', ['server-1', new Uint8Array(readFileSync(FRIEND1_LOCATION))])
-  db.run('INSERT INTO secureLocations VALUES (?, ?)', ['server-2', new Uint8Array(readFileSync(FRIEND2_LOCATION))])
+  db.run('INSERT INTO secureLocations VALUES (?, ?)', ['server-1', FRIEND1_LOCATION])
+  db.run('INSERT INTO secureLocations VALUES (?, ?)', ['server-2', FRIEND2_LOCATION])
   db.close()
 }
 
@@ -114,18 +123,18 @@ describe('readFriendLocations', () => {
     const ana = friends.find((friend) => friend.id === 'server-1')!
     expect(ana.name).toBe('Ana')
     expect(ana.addresses).toEqual(['+14155551234'])
-    expect(ana.latitude).toBeCloseTo(37.334722, 5)
-    expect(ana.longitude).toBeCloseTo(-122.008889, 5)
-    expect(ana.accuracy).toBeCloseTo(8.5, 5)
-    // 773700000 CFAbsoluteTime seconds -> 2025-07-08T20:40:00.000Z
-    expect(new Date(ana.timestamp).toISOString()).toBe('2025-07-08T20:40:00.000Z')
+    expect(ana.latitude).toBe(10.5)
+    expect(ana.longitude).toBe(-20.25)
+    expect(ana.accuracy).toBe(12.5)
+    expect(new Date(ana.timestamp)).toEqual(MOVED_AT)
     expect(ana.isSharing).toBe(true)
 
     const other = friends.find((friend) => friend.id === 'server-2')!
     // No pretty name or contact identifier on this row: falls back to undefined, not the raw handle.
     expect(other.name).toBeUndefined()
     expect(other.addresses).toEqual(['+442071234567'])
-    expect(other.latitude).toBeCloseTo(51.5072, 4)
+    expect(other.latitude).toBe(-30.125)
+    expect(new Date(other.timestamp)).toEqual(MOVED_AT)
   })
 
   test('returns nothing when no candidate database exists', async () => {
@@ -156,7 +165,7 @@ describe('readFriendLocations', () => {
     const db = new Database(plainPath)
     db.exec('PRAGMA journal_mode = WAL')
     db.exec('PRAGMA wal_autocheckpoint = 0')
-    db.run('UPDATE secureLocations SET value = ? WHERE serverUserID = ?', [new Uint8Array(readFileSync(FRIEND2_LOCATION)), 'server-1'])
+    db.run('UPDATE secureLocations SET value = ? WHERE serverUserID = ?', [FRIEND2_LOCATION, 'server-1'])
     expect(existsSync(`${plainPath}-wal`)).toBe(true)
 
     // Only the 4096-byte page payload inside each frame is enciphered; the
@@ -188,7 +197,7 @@ describe('readFriendLocations', () => {
     const friends = await readFriendLocations(dbPaths, KEY, path.join(workDir, 'out-wal.sqlite'))
     const ana = friends.find((friend) => friend.id === 'server-1')!
     // Ana's location was overwritten with friend2's coordinates via the WAL.
-    expect(ana.latitude).toBeCloseTo(51.5072, 4)
-    expect(ana.longitude).toBeCloseTo(-0.1276, 4)
+    expect(ana.latitude).toBe(-30.125)
+    expect(ana.longitude).toBe(40.75)
   })
 })

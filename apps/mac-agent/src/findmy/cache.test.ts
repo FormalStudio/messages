@@ -1,32 +1,48 @@
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { decryptCacheFile, extractSymmetricKey, loadSymmetricKey } from './cache'
+import { chacha20Poly1305Encrypt } from './chacha'
 import { asRecord, parseBinaryPlist } from './plist'
+import { type Writable, writeBinaryPlist } from './plist.fixture'
 
-// `key-flat.plist`, `key-nested.plist` and `devices-cache.plist` are real
-// bplists (`plutil -convert binary1`) sealed with the same 32-byte key,
-// generated once and checked in as fixtures; see devices-cache-key.txt for
-// the plaintext key this was built against.
-const FIXTURE_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '../../../desktop/tmp')
+const KEY = Uint8Array.from({ length: 32 }, (_, index) => (index * 5 + 1) % 256)
+const EXPECTED_KEY_B64 = Buffer.from(KEY).toString('base64')
 
-function fixturePath(name: string): string {
-  return path.join(FIXTURE_DIR, name)
+let workDir: string
+
+beforeEach(() => {
+  workDir = mkdtempSync(path.join(tmpdir(), 'findmy-cache-'))
+})
+
+afterEach(() => {
+  rmSync(workDir, { recursive: true, force: true })
+})
+
+function plistFile(name: string, value: Writable): string {
+  const file = path.join(workDir, name)
+  writeFileSync(file, writeBinaryPlist(value), { mode: 0o600 })
+  return file
 }
 
-const EXPECTED_KEY_B64 = readFileSync(fixturePath('devices-cache-key.txt'), 'utf8').trim().replace('KEY_B64=', '')
+/** A cache as Find My seals one: nonce, ciphertext and tag in one piece, beside a signature. */
+function sealedFile(payload: Uint8Array): string {
+  const nonce = Uint8Array.from({ length: 12 }, (_, index) => index + 1)
+  const encryptedData = new Uint8Array([...nonce, ...chacha20Poly1305Encrypt(KEY, nonce, payload)])
+  return plistFile('devices-cache.plist', { signature: new Uint8Array(64), encryptedData })
+}
 
 describe('extractSymmetricKey', () => {
   test('reads a raw 32-byte key stored directly under symmetricKey', () => {
-    const plist = parseBinaryPlist(new Uint8Array(readFileSync(fixturePath('key-flat.plist'))))
+    const plist = parseBinaryPlist(writeBinaryPlist({ symmetricKey: KEY }))
     const key = extractSymmetricKey(plist)
     expect(key).not.toBeNull()
     expect(Buffer.from(key!).toString('base64')).toBe(EXPECTED_KEY_B64)
   })
 
   test('reads a key nested under symmetricKey.key.data', () => {
-    const plist = parseBinaryPlist(new Uint8Array(readFileSync(fixturePath('key-nested.plist'))))
+    const plist = parseBinaryPlist(writeBinaryPlist({ symmetricKey: { key: { data: KEY } } }))
     const key = extractSymmetricKey(plist)
     expect(key).not.toBeNull()
     expect(Buffer.from(key!).toString('base64')).toBe(EXPECTED_KEY_B64)
@@ -49,29 +65,31 @@ describe('extractSymmetricKey', () => {
 
 describe('loadSymmetricKey', () => {
   test('loads the flat form from a bplist file', () => {
-    const key = loadSymmetricKey(fixturePath('key-flat.plist'))
-    expect(key).not.toBeNull()
-    expect(key!.length).toBe(32)
+    expect(loadSymmetricKey(plistFile('key-flat.plist', { symmetricKey: KEY }))).toEqual(KEY)
   })
 })
 
 describe('decryptCacheFile', () => {
-  test('decrypts a real {signature, encryptedData} bplist and parses the JSON plaintext', () => {
-    const key = loadSymmetricKey(fixturePath('key-flat.plist'))!
-    const payload = decryptCacheFile(fixturePath('devices-cache.plist'), key)
-    expect(Array.isArray(payload)).toBe(true)
-    const devices = payload as unknown[]
-    expect(devices).toHaveLength(2)
-    const first = asRecord(devices[0] as never)
-    expect(first!.baUUID).toBe('AAAA-1111')
-    expect(first!.name).toBe('AirPods Pro')
-    const location = asRecord(first!.location as never)
-    expect(location!.latitude).toBeCloseTo(37.7749, 4)
-    expect(location!.longitude).toBeCloseTo(-122.4194, 4)
+  const devices: Writable[] = [
+    { baUUID: 'TEST-0001', name: 'Test Headphones', location: { latitude: 10.5, longitude: -20.25 } },
+    { baUUID: 'TEST-0002', name: 'Test Keys' },
+  ]
+
+  test('decrypts a {signature, encryptedData} bplist and parses the plist or JSON inside', () => {
+    for (const payload of [writeBinaryPlist(devices), new TextEncoder().encode(JSON.stringify(devices))]) {
+      const read = decryptCacheFile(sealedFile(payload), KEY) as unknown[]
+      expect(Array.isArray(read)).toBe(true)
+      expect(read).toHaveLength(2)
+      const first = asRecord(read[0] as never)
+      expect(first!.baUUID).toBe('TEST-0001')
+      expect(first!.name).toBe('Test Headphones')
+      expect(first!.location).toEqual({ latitude: 10.5, longitude: -20.25 })
+    }
   })
 
   test('throws when the key is wrong (authentication failure)', () => {
     const wrongKey = new Uint8Array(32).fill(7)
-    expect(() => decryptCacheFile(fixturePath('devices-cache.plist'), wrongKey)).toThrow(/authentication failed/)
+    const file = sealedFile(writeBinaryPlist(devices))
+    expect(() => decryptCacheFile(file, wrongKey)).toThrow(/authentication failed/)
   })
 })
