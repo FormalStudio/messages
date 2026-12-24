@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use messages_core::{Message, TapbackKind, quick_reactions, tapback_glyph};
+use messages_core::{Message, Tapback, TapbackKind, quick_reactions, tapback_glyph};
 use nd::components::MenuButtonFace;
 use nd::prelude::*;
 
@@ -15,6 +15,45 @@ pub fn put(at: &MessageRef, part: u32, glyph: &str) -> React {
     let glyph = emojis::get(glyph).map_or(glyph, |emoji| emoji.as_str());
     let (kind, emoji) = TapbackKind::for_emoji(glyph);
     React { at: at.clone(), kind, emoji, part, remove: false }
+}
+
+fn take_off(at: &MessageRef, there: &Tapback) -> React {
+    // The kind it came with: a server can hold a named one's glyph as an emoji.
+    React { at: at.clone(), kind: there.kind, emoji: there.emoji.clone(), part: there.part, remove: true }
+}
+
+fn mine(message: &Message, part: u32) -> Option<&Tapback> {
+    message.tapbacks.iter().find(|t| t.from_me && t.part == part)
+}
+
+/// The picker of every emoji, in place of the menu it was chosen from: on the reaction of mine
+/// that is there, which picking it again takes off, and with the ones used most first.
+pub fn open_picker(
+    at: &MessageRef,
+    message: &Message,
+    part: u32,
+    counts: &HashMap<String, u32>,
+    window: &Window,
+    cx: &mut App,
+) {
+    let there = mine(message, part).map(|t| (tapback_glyph(t.kind, t.emoji.as_deref()).to_owned(), take_off(at, t)));
+    let selected = there.as_ref().map(|(glyph, _)| SharedString::from(glyph.clone()));
+    let (id, at) = (window.id(), at.clone());
+    emoji_picker_at_menu().selected(selected).recents(by_use(counts)).open(window, cx, move |picked, cx| {
+        let Some(glyph) = picked else { return };
+        let react = match there {
+            Some((there, off)) if there == *glyph => off,
+            _ => put(&at, part, &glyph),
+        };
+        cx.dispatch_action(id, &react);
+    });
+}
+
+/// What was used, most first.
+fn by_use(counts: &HashMap<String, u32>) -> Vec<String> {
+    let mut used: Vec<(&String, u32)> = counts.iter().map(|(glyph, count)| (glyph, *count)).collect();
+    used.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    used.into_iter().map(|(glyph, _)| glyph.clone()).collect()
 }
 
 fn name_of(glyph: &str) -> &'static str {
@@ -34,15 +73,14 @@ pub fn quick(
     counts: &HashMap<String, u32>,
     any_emoji: bool,
 ) -> Vec<MenuButton> {
-    let mine = message.tapbacks.iter().find(|t| t.from_me && t.part == part);
+    let mine = mine(message, part);
     let there = mine.map(|t| tapback_glyph(t.kind, t.emoji.as_deref()));
     let mut buttons: Vec<MenuButton> = quick_reactions(counts, any_emoji, there)
         .into_iter()
         .map(|glyph| {
             let on = there == Some(glyph.as_str());
             let react = match mine.filter(|_| on) {
-                // The kind it came with: a server can hold a named one's glyph as an emoji.
-                Some(t) => React { at: at.clone(), kind: t.kind, emoji: t.emoji.clone(), part, remove: true },
+                Some(t) => take_off(at, t),
                 None => put(at, part, &glyph),
             };
             MenuButton::emoji(name_of(&glyph), glyph, react).selected(on)
@@ -61,13 +99,20 @@ pub fn as_item(button: MenuButton) -> MenuItem {
         MenuButtonFace::Icon(_) => button.label,
     };
     let checked = button.selected;
-    MenuItem::Action { label, action: button.action, icon: None, destructive: false, enabled: button.enabled, checked }
+    MenuItem::Action {
+        label,
+        action: button.action,
+        icon: None,
+        image: None,
+        destructive: false,
+        enabled: button.enabled,
+        checked,
+        radio: false,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use messages_core::Tapback;
-
     use super::*;
 
     fn at() -> MessageRef {
@@ -97,6 +142,13 @@ mod tests {
         assert!(row[..6].iter().all(|button| does(button).part == 1));
         let other = quick(&at(), &message, 0, &counts, true);
         assert!(other.iter().all(|button| button.selected != Some(true)), "it is on another part");
+    }
+
+    #[test]
+    fn the_picker_lists_what_was_used_most_first() {
+        let counts = [("\u{1F525}", 3), ("\u{1F602}", 5), ("\u{1F389}", 3)];
+        let counts = counts.map(|(glyph, count)| (glyph.to_owned(), count)).into();
+        assert_eq!(by_use(&counts), ["\u{1F602}", "\u{1F389}", "\u{1F525}"]);
     }
 
     #[test]

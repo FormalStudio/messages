@@ -146,17 +146,12 @@ fn menu(host: &GpuiHost, window: WindowId) -> Vec<(String, Option<bool>)> {
     items.into_iter().map(|item| (item.name.to_string(), item.checked)).collect()
 }
 
-/// The centre of the button called `name` in the row the open menu starts with. The tree has no
-/// bounds for it, so this is its place among the seven side by side.
-fn menu_button(host: &GpuiHost, window: WindowId, name: &str) -> Point {
-    let menu = open_menu(host, window).expect("a menu");
-    let at = menu.children.iter().position(|item| item.name == name).filter(|at| *at < 7);
-    let at = at.unwrap_or_else(|| panic!("no {name} in {:?}", self::menu(host, window)));
-    let bounds = menu.bounds.expect("the menu is laid out");
-    // The menu's edge and padding, then half a button.
-    let first = 5. + 19.;
-    let step = (bounds.size.width - 2. * first) / 6.;
-    Point { x: bounds.origin.x + first + step * at as f32, y: bounds.origin.y + first }
+/// The centre of the item called `name` in the open menu.
+fn menu_item(host: &GpuiHost, window: WindowId, name: &str) -> Point {
+    let item = open_menu(host, window).and_then(|menu| menu.children.into_iter().find(|item| item.name == name));
+    let at = item.and_then(|item| item.bounds);
+    let at = at.unwrap_or_else(|| panic!("no {name} in {:?}", menu(host, window)));
+    Point { x: at.origin.x + at.size.width / 2., y: at.origin.y + at.size.height / 2. }
 }
 
 fn press(cx: &mut HeadlessAppContext, host: &GpuiHost, window: WindowId, keys: &'static str) {
@@ -278,23 +273,24 @@ fn react_and_reply() {
     right_click(cx, host, window, bubble);
     assert_eq!(names(&quick()), ["Love", "Like", "Dislike", "Laugh", "Emphasize", "Question"]);
     assert_eq!(names(&menu(host, window))[7..], ["Reply", "Copy"]);
-    let laugh = menu_button(host, window, "Laugh");
+    let laugh = menu_item(host, window, "Laugh");
     click(cx, host, window, laugh);
     expect(cx, Some("\u{1F602}"));
     right_click(cx, host, window, bubble);
     assert_eq!(quick()[0], ("Laugh".to_owned(), Some(true)), "what is used most comes first, and is on");
     assert!(quick()[1..].iter().all(|(_, on)| *on == Some(false)));
-    let laugh = menu_button(host, window, "Laugh");
+    let laugh = menu_item(host, window, "Laugh");
     click(cx, host, window, laugh);
     expect(cx, None);
 
     // The button for the rest, a search, and Return takes the first match.
     let more = |cx: &mut HeadlessAppContext| {
         right_click(cx, host, window, bubble);
-        let at = menu_button(host, window, "More Reactions");
+        let at = menu_item(host, window, "More Reactions");
         click(cx, host, window, at);
     };
-    more(cx);
+    right_click(cx, host, window, bubble);
+    press(cx, host, window, "right left enter");
     assert!(host.backend().picker_open(window), "more opens the picker");
     press(cx, host, window, "f i r e enter");
     expect(cx, Some("\u{1F525}"));
@@ -302,7 +298,10 @@ fn react_and_reply() {
     right_click(cx, host, window, bubble);
     assert!(quick().contains(&("fire".to_owned(), Some(true))), "the reaction of mine is in the quick row");
     press(cx, host, window, "escape");
-    // Picking it again leaves it: the picker does not show what is there.
+    // The picker opens on it, and picking it again takes it off.
+    more(cx);
+    press(cx, host, window, "enter");
+    expect(cx, None);
     more(cx);
     press(cx, host, window, "f i r e enter");
     expect(cx, Some("\u{1F525}"));
@@ -315,14 +314,12 @@ fn react_and_reply() {
     right_click(cx, host, window, bubble);
     let like = quick().iter().position(|(name, _)| name == "Like").unwrap();
     assert_eq!(quick()[like].1, Some(false));
-    let at = menu_button(host, window, "Like");
+    let at = menu_item(host, window, "Like");
     react(cx, host, &guid, "\u{1F44D}");
     click(cx, host, window, at);
     expect(cx, Some("\u{1F44D}"));
 
-    // A message unsent under its open menu takes no reaction.
-    right_click(cx, host, window, bubble);
-    let at = menu_button(host, window, "Love");
+    // A menu and a picker close once their message is unsent.
     let sent = (**store.state().find_message(ALEX, &guid).unwrap()).clone();
     let unsent = messages_core::Message { date_retracted: Some(messages::ui::now_ms()), ..sent.clone() };
     let becomes = |cx: &mut HeadlessAppContext, message| {
@@ -331,18 +328,28 @@ fn react_and_reply() {
         time.set(time.get() + 1.);
         settle(cx, host);
     };
+    right_click(cx, host, window, bubble);
+    assert!(!menu(host, window).is_empty());
+    becomes(cx, unsent.clone());
+    assert!(menu(host, window).is_empty(), "it was for the message as it was");
+    becomes(cx, sent.clone());
+    more(cx);
+    assert!(host.backend().picker_open(window));
     becomes(cx, unsent);
-    click(cx, host, window, at);
+    assert!(!host.backend().picker_open(window));
     expect(cx, Some("\u{1F44D}"));
     becomes(cx, sent);
 
     // A double click brings the reactions alone, a picture's menu its own commands under them.
-    let opened_at = || open_menu(host, window).and_then(|menu| menu.bounds).expect("a menu").origin;
+    // A preset can set its menu a pixel off, for the border.
+    let opened_at = |x: f32, y: f32| {
+        let at = open_menu(host, window).and_then(|menu| menu.bounds).expect("a menu").origin;
+        assert!((at.x - x).abs() < 2. && (at.y - y).abs() < 2., "{at:?}, not at {x}, {y}");
+    };
     double_click(cx, host, window, bubble);
     assert_eq!(menu(host, window).len(), 7);
-    let at = opened_at();
-    assert_eq!((at.x, at.y), (bubble.x.round(), (bubble.y + 12.).round()), "just under the pointer");
-    let at = menu_button(host, window, "More Reactions");
+    opened_at(bubble.x, bubble.y + 12.);
+    let at = menu_item(host, window, "More Reactions");
     click(cx, host, window, at);
     assert!(host.backend().picker_open(window), "more opens the picker from there too");
     press(cx, host, window, "escape");
@@ -350,8 +357,7 @@ fn react_and_reply() {
     let video = bounds(host, window, "att-demo-video-1").unwrap().origin;
     let video = Point { x: video.x + 40., y: video.y + 20. };
     right_click(cx, host, window, video);
-    let at = opened_at();
-    assert_eq!((at.x, at.y), (video.x.round(), video.y.round()), "at the pointer");
+    opened_at(video.x, video.y);
     assert_eq!(quick().len(), 6);
     assert_eq!(names(&menu(host, window))[7..], ["Reply", "Open", "Save As\u{2026}", "Copy", "Copy File Name"]);
     press(cx, host, window, "escape");
@@ -427,6 +433,7 @@ fn react_and_reply() {
     let late = |cx: &mut HeadlessAppContext, choose: &dyn Fn(&mut HeadlessAppContext)| {
         let before = store.state().messages[ALEX].clone();
         show(cx, FAMILY);
+        assert!(menu(host, window).is_empty() && !host.backend().picker_open(window), "it closes with the chat");
         choose(cx);
         std::thread::sleep(std::time::Duration::from_millis(200));
         refresh(cx, host);
@@ -436,14 +443,15 @@ fn react_and_reply() {
     };
     let (_, bubble) = from_alex(host, window);
     right_click(cx, host, window, bubble);
-    let at = menu_button(host, window, "Love");
+    let at = menu_item(host, window, "Love");
     late(cx, &|cx| click(cx, host, window, at));
     let (_, bubble) = from_alex(host, window);
     right_click(cx, host, window, bubble);
-    late(cx, &|cx| press(cx, host, window, "down down down enter"));
+    let at = menu_item(host, window, "Reply");
+    late(cx, &|cx| click(cx, host, window, at));
     let (_, bubble) = from_alex(host, window);
     right_click(cx, host, window, bubble);
-    let at = menu_button(host, window, "More Reactions");
+    let at = menu_item(host, window, "More Reactions");
     click(cx, host, window, at);
     assert!(host.backend().picker_open(window));
     late(cx, &|cx| press(cx, host, window, "f i r e enter"));
@@ -765,7 +773,7 @@ fn main() {
                     react(&mut cx, &host, &guid, "\u{1F525}");
                     right_click(&mut cx, &host, window, at);
                     if matches!(scene, Scene::EmojiPicker) {
-                        let more = menu_button(&host, window, "More Reactions");
+                        let more = menu_item(&host, window, "More Reactions");
                         click(&mut cx, &host, window, more);
                         assert!(host.backend().picker_open(window), "the button for the rest opens the picker");
                     }

@@ -15,6 +15,7 @@ use messages_core::{
     delivery_state, handle_name, reaction_part,
 };
 use nd::components::media::{BUBBLE, bubble_corners};
+use nd::core::WindowId;
 use nd::prelude::*;
 use nd::theme::{FillRole, Preset};
 
@@ -397,10 +398,60 @@ pub fn can_unsend(message: &Message, now: i64) -> bool {
         && now - message.date <= UNSEND_WINDOW_MS
 }
 
+/// What decides which commands a message's menu holds.
+#[derive(Clone, Copy, PartialEq)]
+struct Offer {
+    capabilities: Capabilities,
+    can_answer: bool,
+    failed: bool,
+    unsent: bool,
+}
+
+impl Offer {
+    fn of(message: &Message, capabilities: Capabilities) -> Self {
+        let (can_answer, failed) = (can_answer(message), failed(message));
+        Self { capabilities, can_answer, failed, unsent: message.date_retracted.is_some() }
+    }
+}
+
+/// The message the last menu opened over, and what it offered.
+#[derive(Default)]
+struct LastMenu(std::cell::RefCell<Option<(MessageRef, Offer)>>);
+
+fn note_menu(data: &MessageRowData, props: &RowProps, cx: &mut App) {
+    if !cx.has_global::<LastMenu>() {
+        cx.set_global(LastMenu::default());
+    }
+    let offer = Offer::of(&data.message, props.capabilities);
+    cx.global::<LastMenu>().0.replace(Some((at(data), offer)));
+}
+
+/// Closes the menu over a message, or the picker opened from it, once the message is gone or
+/// takes something else than the menu says.
+pub fn close_stale_menu(window: WindowId, cx: &App) {
+    let (Some(last), Some(store)) = (cx.try_global::<LastMenu>(), crate::bridge::store(cx)) else { return };
+    let stale = last.0.borrow_mut().take_if(|(at, offer)| {
+        let state = store.state();
+        let now = state.find_message(&at.chat, &at.message).map(|m| Offer::of(m, state.capabilities));
+        now != Some(*offer)
+    });
+    if stale.is_some() {
+        dismiss_menus(window);
+    }
+}
+
+pub fn dismiss_menus(window: WindowId) {
+    // The window tree is borrowed while it renders.
+    nd::system::spawn(async {}, move |(), cx| nd::chrome::dismiss_menus(cx, window));
+}
+
 /// Gives `el` the menu of the message, or of one attachment of it.
 fn on_menu<E: SubtreeOverrides>(el: E, data: &MessageRowData, props: &RowProps, attachment: Option<&Attachment>) -> E {
     let (data, props, attachment) = (data.clone(), props.clone(), attachment.cloned());
-    el.context_menu(move |menu, _, cx| menu_of(menu, &data, &props, attachment.as_ref(), cx))
+    el.context_menu(move |menu, _, cx| {
+        note_menu(&data, &props, cx);
+        menu_of(menu, &data, &props, attachment.as_ref(), cx)
+    })
 }
 
 pub fn can_react(message: &Message, capabilities: &Capabilities) -> bool {
@@ -1273,6 +1324,7 @@ pub fn render(data: &MessageRowData, props: &RowProps, media: &Media, theme: &Th
             let (data, props) = (data.clone(), props.clone());
             col.on_double_tap(move |e: &DoubleTapEvent, window, cx| {
                 let (id, at, row) = (window.id(), e.position, format!("row-{}", data.key));
+                note_menu(&data, &props, cx);
                 let mut menu = quick_menu(&data, &props, cx);
                 let mut y = at.y + QUICK_MENU_GAP;
                 if y + QUICK_MENU_ROOM > window.viewport_size().height {

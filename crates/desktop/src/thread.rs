@@ -977,7 +977,8 @@ fn version(slot: &Slot, media: &Media) -> u64 {
 }
 
 impl Render for Thread {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        message::close_stale_menu(window.id(), cx);
         if !self.assistant_loaded && bridge::config(cx).is_some() {
             self.load_assistant(cx);
         }

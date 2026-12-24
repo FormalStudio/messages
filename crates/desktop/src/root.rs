@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use messages_core::config::Config;
-use messages_core::conversations::{conversation_chats, conversation_guid, conversation_messages};
+use messages_core::conversations::{conversation_chats, conversation_guid, conversation_key, conversation_messages};
 use messages_core::model::takes_reaction;
 use messages_core::petrel;
 use messages_core::transport::{ConnectionStatus, ReactOptions, TransportKind};
@@ -113,6 +113,8 @@ pub struct Root {
     composer: Entity<composer::Composer>,
     details: Entity<details::Details>,
     connect: Entity<connect::Connect>,
+    /// The conversation that shows, and whether the new message screen covers it.
+    on_screen: (Option<String>, bool),
     /// F12's frame overlay.
     hud: Entity<nd::hud::FrameHud>,
 }
@@ -151,6 +153,7 @@ impl Root {
             composer,
             details,
             connect,
+            on_screen: (None, false),
             hud: cx.new(nd::hud::FrameHud::new),
         };
         match config {
@@ -513,15 +516,13 @@ impl Root {
             }
         }))
         .on_action(cx.listener(|this, OpenEmoji { at, part }: &OpenEmoji, window, cx| {
-            if this.target(at, |m, can| can.emoji_reactions && message::can_react(m, can)).is_none() {
-                return;
-            }
-            let (id, at, part) = (window.id(), at.clone(), *part);
-            emoji_picker_at_menu().open(window, cx, move |picked, cx| {
-                if let Some(glyph) = picked {
-                    cx.dispatch_action(id, &reactions::put(&at, part, &glyph));
-                }
-            });
+            let takes = |m: &Message, can: &Capabilities| can.emoji_reactions && message::can_react(m, can);
+            let Some((store, _)) = this.target(at, takes) else { return };
+            let state = store.state();
+            let Some(message) = state.find_message(&at.chat, &at.message).cloned() else { return };
+            let counts = state.reaction_counts.clone();
+            drop(state);
+            reactions::open_picker(at, &message, *part, &counts, window, cx);
         }))
         .on_action(cx.listener(|this, JumpTo(at): &JumpTo, _, cx| {
             if this.is_open(&at.chat) {
@@ -913,6 +914,13 @@ impl Render for Root {
         let unconfigured = matches!(self.store, StoreStatus::Unconfigured);
         let offline_empty = status == ConnectionStatus::Offline && !has_chats && !demo && self.store().is_some();
         let selected = self.selected();
+        let conversation =
+            self.store().zip(selected.as_deref()).map(|(s, guid)| conversation_key(&s.state().grouping, guid));
+        let on_screen = (conversation, self.new_chat.is_some());
+        if self.on_screen != on_screen {
+            self.on_screen = on_screen;
+            message::dismiss_menus(window.id());
+        }
         // The pane opens at its width once; a window opened under 900 pt starts it compact.
         let width = window.viewport_size().width;
         let wide = width <= 0. || width >= 900.;
