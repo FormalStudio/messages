@@ -101,7 +101,7 @@ fn players(app: &common::Running) -> usize {
         .unwrap_or(0)
 }
 
-/// A video in the viewer stops when a click on the dim closes it: no player is left behind, and
+/// A video in the preview window stops when Escape closes it: no player is left behind, and
 /// opening it again runs one player, not one more each time.
 #[cfg(target_os = "linux")]
 #[test]
@@ -120,15 +120,14 @@ fn real_closing_the_viewer_stops_its_video() {
         std::thread::sleep(Duration::from_millis(800));
         let c = clip.bounding_box().unwrap().expect("the video is laid out");
         app.mouse().double_click(c.x + c.width / 2., c.y + c.height / 2.).unwrap();
-        let viewer = app.get_by_test_id("lightbox");
+        let viewer = app.get_by_test_id("nd-preview-pager");
         expect(&viewer).to_be_visible().unwrap();
         std::thread::sleep(Duration::from_millis(1500));
         assert_eq!(players(&app), 1, "one player while the viewer shows (round {round})");
         if round == 0 {
             shot(&app, "video-playing");
         }
-        let v = viewer.bounding_box().unwrap().expect("the viewer is laid out");
-        app.mouse().click(v.x + 20., v.y + v.height / 2.).unwrap();
+        viewer.press("escape").unwrap();
         expect(&viewer).not().to_be_attached().unwrap();
         let closed = Instant::now();
         while players(&app) > 0 && closed.elapsed() < Duration::from_secs(10) {

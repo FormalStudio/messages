@@ -1,6 +1,6 @@
 //! Tier 3 on the GPUI backend (Linux, Windows): the real app on the demo data, driven with
 //! pointer clicks. The composer's emoji button opens nd's picker at itself (Linux), a click beside
-//! the composer ends editing, a click on the viewer's dim closes it, and a file attachment opens
+//! the composer ends editing, Escape closes the preview window, and a file attachment opens
 //! in the system's app and saves through Save As.
 //!
 //! It opens a real window, so it runs only under nextest or with `ND_REAL=1`.
@@ -70,7 +70,7 @@ fn real_the_emoji_picker_opens_at_its_button() {
 }
 
 #[test]
-fn real_a_click_on_the_viewer_dim_closes_it() {
+fn real_escape_closes_the_preview_window() {
     if !real_allowed() {
         return;
     }
@@ -80,12 +80,9 @@ fn real_a_click_on_the_viewer_dim_closes_it() {
     std::thread::sleep(Duration::from_millis(800));
     let g = gif.bounding_box().unwrap().expect("the picture is laid out");
     app.mouse().double_click(g.x + g.width / 2., g.y + g.height / 2.).unwrap();
-    let viewer = app.get_by_test_id("lightbox");
+    let viewer = app.get_by_test_id("nd-preview-pager");
     expect(&viewer).to_be_visible().unwrap();
-    std::thread::sleep(Duration::from_millis(800));
-    let v = viewer.bounding_box().unwrap().expect("the viewer is laid out");
-    // The bar under the picture holds nothing for a still picture: only the dim is there.
-    app.mouse().click(v.x + v.width / 2., v.y + v.height - 20.).unwrap();
+    viewer.press("escape").unwrap();
     expect(&viewer).not().to_be_attached().unwrap();
 }
 

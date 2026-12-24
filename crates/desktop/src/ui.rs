@@ -25,17 +25,23 @@ pub fn look(cx: &App) -> Look {
 
 /// What `image()` shows for a cached file path or a data URL (contact photos, fixtures).
 pub fn image_source(src: &str) -> Option<ImageSource> {
-    if let Some(rest) = src.strip_prefix("data:") {
-        let (meta, payload) = rest.split_once(',')?;
-        use base64::Engine as _;
-        let bytes = if meta.ends_with(";base64") {
-            base64::engine::general_purpose::STANDARD.decode(payload.trim()).ok()?
-        } else {
-            payload.as_bytes().to_vec()
-        };
-        return Some(ImageSource::bytes(format!("data:{:016x}", fnv(src.as_bytes())), bytes));
+    if src.starts_with("data:") {
+        let (key, bytes) = data_url(src)?;
+        return Some(ImageSource::bytes(key, bytes));
     }
     Some(ImageSource::path(Path::new(src)))
+}
+
+/// The bytes of a data URL, and the name the image cache has them under.
+pub fn data_url(url: &str) -> Option<(String, Vec<u8>)> {
+    let (meta, payload) = url.strip_prefix("data:")?.split_once(',')?;
+    use base64::Engine as _;
+    let bytes = if meta.ends_with(";base64") {
+        base64::engine::general_purpose::STANDARD.decode(payload.trim()).ok()?
+    } else {
+        payload.as_bytes().to_vec()
+    };
+    Some((format!("data:{:016x}", fnv(url.as_bytes())), bytes))
 }
 
 fn fnv(bytes: &[u8]) -> u64 {

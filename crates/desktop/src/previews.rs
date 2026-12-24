@@ -6,8 +6,11 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use messages_core::format::format_bytes;
 use messages_core::{Attachment, DownloadProgress, Message};
 use nd::components::media::ImageSource;
+use nd::core::time::Duration;
+use nd::preview::{Content, Data, Item};
 
 use crate::actions::{AttachmentRef, MessageRef};
 use crate::message::Media;
@@ -15,12 +18,6 @@ use crate::ui;
 
 /// How far the downloads under way are, by attachment guid.
 pub type Downloads = HashMap<String, DownloadProgress>;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PreviewKind {
-    Image,
-    Video,
-}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PreviewContent {
@@ -30,13 +27,12 @@ pub enum PreviewContent {
     Loading(Option<f32>),
     Failed(String),
     File(PathBuf),
-    /// A picture that came as bytes and has no file.
-    Bytes(ImageSource),
+    /// A picture that came inside its message and has no file.
+    DataUrl(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Preview {
-    pub kind: PreviewKind,
     /// What save, copy, open and download act on.
     pub reference: AttachmentRef,
     pub name: String,
@@ -52,14 +48,7 @@ pub struct Preview {
 
 impl Preview {
     fn of(message: &Message, attachment: &Attachment, media: &Media, downloads: &Downloads) -> Option<Self> {
-        let kind = match attachment.mime.split('/').next() {
-            _ if attachment.hidden => return None,
-            Some("image") => PreviewKind::Image,
-            Some("video") => PreviewKind::Video,
-            _ => return None,
-        };
-        Some(Self {
-            kind,
+        shows(attachment).then(|| Self {
             reference: AttachmentRef {
                 at: MessageRef { chat: message.chat_guid.clone(), message: message.guid.clone() },
                 attachment: attachment.guid.clone(),
@@ -67,7 +56,8 @@ impl Preview {
             name: attachment.name.clone(),
             mime: attachment.mime.clone(),
             bytes: attachment.bytes,
-            size: attachment.width.zip(attachment.height),
+            // The server says 0 by 0 for a size it does not know.
+            size: attachment.width.zip(attachment.height).filter(|(w, h)| *w > 0 && *h > 0),
             duration_ms: attachment.duration_ms,
             // An empty path marks a poster still being made, or one that could not be.
             poster: media.posters.get(&attachment.guid).filter(|p| !p.as_os_str().is_empty()).cloned(),
@@ -79,16 +69,31 @@ impl Preview {
         &self.reference.attachment
     }
 
-    pub fn picture(&self) -> Option<ImageSource> {
-        match &self.content {
-            PreviewContent::File(path) if self.kind == PreviewKind::Image => Some(ImageSource::path(path)),
-            PreviewContent::Bytes(source) => Some(source.clone()),
-            _ => None,
+    /// What nd's preview shows of it.
+    pub fn item(&self) -> Item {
+        let content = match &self.content {
+            PreviewContent::Remote => Content::Absent,
+            PreviewContent::Loading(part) => Content::Loading(*part),
+            PreviewContent::Failed(why) => Content::Failed(why.clone().into()),
+            PreviewContent::File(path) => Content::Ready(Data::Path(path.clone())),
+            PreviewContent::DataUrl(url) => match ui::data_url(url) {
+                Some((key, bytes)) => Content::Ready(Data::Bytes { key, bytes: bytes.into() }),
+                None => Content::Failed("Could not read this item.".into()),
+            },
+        };
+        let mut item = Item::new(self.guid().to_owned(), self.name.clone(), content)
+            .mime(self.mime.clone())
+            .facts([format_bytes(self.bytes)]);
+        if let Some((width, height)) = self.size {
+            item = item.pixels(width, height);
         }
-    }
-
-    pub fn is_here(&self) -> bool {
-        matches!(self.content, PreviewContent::File(_) | PreviewContent::Bytes(_))
+        if let Some(ms) = self.duration_ms.filter(|ms| *ms > 0.) {
+            item = item.duration(Duration::from_secs_f64(ms / 1000.));
+        }
+        if let Some(poster) = &self.poster {
+            item = item.stand_in(ImageSource::path(poster));
+        }
+        item
     }
 }
 
@@ -99,10 +104,7 @@ impl PreviewContent {
             // The error of a failed save or open is under the same guid and is not about this.
             return match path.to_str().filter(|p| p.starts_with("data:")) {
                 None => Self::File(path.clone()),
-                Some(url) => match ui::image_source(url) {
-                    Some(source) => Self::Bytes(source),
-                    None => Self::Failed("Could not read this item.".into()),
-                },
+                Some(url) => Self::DataUrl(url.to_owned()),
             };
         }
         // A download has no progress before its first bytes and between its last and the path.
@@ -118,17 +120,14 @@ impl PreviewContent {
     }
 }
 
+/// Whether `attachment` is one of the pictures and videos to preview.
+pub fn shows(attachment: &Attachment) -> bool {
+    !attachment.hidden && (attachment.mime.starts_with("image/") || attachment.mime.starts_with("video/"))
+}
+
 /// Everything `messages` has to preview, in their order.
 pub fn previews(messages: &[Arc<Message>], media: &Media, downloads: &Downloads) -> Vec<Preview> {
     messages.iter().flat_map(|m| m.attachments.iter().filter_map(|a| Preview::of(m, a, media, downloads))).collect()
-}
-
-/// The item `delta` along from `current`, wrapping at the ends; the first when `current` is gone.
-pub fn neighbour<'a>(items: &'a [Preview], current: &str, delta: isize) -> Option<&'a Preview> {
-    match items.iter().position(|p| p.guid() == current) {
-        Some(index) => items.get((index as isize + delta).rem_euclid(items.len() as isize) as usize),
-        None => items.first(),
-    }
 }
 
 #[cfg(test)]
@@ -169,7 +168,6 @@ mod tests {
         ];
         let items = previews(&messages, &Media::default(), &Downloads::new());
         assert_eq!(items.iter().map(Preview::guid).collect::<Vec<_>>(), ["a", "b", "c"]);
-        assert_eq!(items[1].kind, PreviewKind::Video);
         assert_eq!(items[2].reference.at, MessageRef { chat: "c".into(), message: "3".into() });
     }
 
@@ -199,7 +197,6 @@ mod tests {
         };
         assert_eq!(at(25, Some(100)).content, PreviewContent::Loading(Some(0.25)));
         assert_eq!(at(25, None).content, PreviewContent::Loading(None));
-        assert!(!at(100, Some(100)).is_here());
         let again = Media { failed: ["a".into()].into(), ..Media::default() };
         let downloads = Downloads::from([("a".into(), DownloadProgress { received: 1, total: Some(2) })]);
         assert_eq!(previews(&messages, &again, &downloads)[0].content, PreviewContent::Loading(Some(0.5)));
@@ -210,10 +207,10 @@ mod tests {
         let media = Media::default();
         let bytes = file("a", "image/png", Some("data:image/png;base64,aGk="));
         let items = previews(&[message("m", vec![bytes])], &media, &Downloads::new());
-        assert!(matches!(items[0].content, PreviewContent::Bytes(_)));
-        assert!(items[0].picture().is_some() && items[0].is_here());
-        let broken = content(file("a", "image/png", Some("data:image/png;base64,?")), &media);
-        assert!(matches!(broken, PreviewContent::Failed(_)));
+        assert!(matches!(items[0].item().content, Content::Ready(Data::Bytes { bytes, .. }) if *bytes == *b"hi"));
+        let broken = file("a", "image/png", Some("data:image/png;base64,?"));
+        let items = previews(&[message("m", vec![broken])], &media, &Downloads::new());
+        assert!(matches!(items[0].item().content, Content::Failed(_)));
     }
 
     #[test]
@@ -225,16 +222,15 @@ mod tests {
         media.posters.insert("v".into(), "/cache/v.jpg".into());
         let item = &previews(&clip, &media, &Downloads::new())[0];
         assert_eq!(item.poster.as_deref(), Some(std::path::Path::new("/cache/v.jpg")));
-        assert_eq!(item.picture(), None);
+        assert!(item.item().stand_in.is_some());
     }
 
     #[test]
-    fn stepping_wraps_and_survives_the_current_one_going() {
-        let all: Vec<_> = ["a", "b", "c"].map(|g| file(g, "image/png", None)).into();
-        let items = previews(&[message("m", all)], &Media::default(), &Downloads::new());
-        let at = |current: &str, delta| neighbour(&items, current, delta).map(Preview::guid);
-        assert_eq!((at("a", -1), at("c", 1), at("a", 1)), (Some("c"), Some("a"), Some("b")));
-        assert_eq!(at("gone", 1), Some("a"));
-        assert_eq!(neighbour(&[], "a", 1), None);
+    fn the_window_gets_the_state_and_what_is_known_of_the_item() {
+        let known = Attachment { width: Some(30), height: Some(20), ..file("a", "image/heic", None) };
+        let downloads = Downloads::from([("a".into(), DownloadProgress { received: 1, total: Some(4) })]);
+        let item = previews(&[message("m", vec![known])], &Media::default(), &downloads)[0].item();
+        assert!(matches!(item.content, Content::Loading(Some(part)) if part == 0.25));
+        assert_eq!((item.id.as_ref(), item.mime.as_ref(), item.pixels), ("a", "image/heic", Some((30, 20))));
     }
 }

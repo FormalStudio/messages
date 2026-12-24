@@ -14,6 +14,7 @@ use messages_core::format::{format_address, format_bytes, relative_time};
 use messages_core::store::FindMyState;
 use messages_core::{Attachment, Chat, Handle, Message, chat_title, handle_name};
 use nd::prelude::*;
+use nd::theme::Ground;
 
 use crate::actions::*;
 use crate::bridge::{self, Bridge, Topic};
@@ -299,7 +300,7 @@ impl Render for Details {
                 state.exporting_chat.as_deref() == Some(guid.as_str()),
             )
         };
-        let theme = cx.theme().clone();
+        let theme = cx.theme().on(Ground::SecondarySidebar);
         let members = chat.is_group && capabilities.group_members;
         let rename = chat.is_group && capabilities.rename_group;
         let title = chat_title(&chat);
