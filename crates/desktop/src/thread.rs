@@ -650,28 +650,30 @@ impl Thread {
 
     pub fn step_lightbox(&mut self, delta: isize, cx: &mut Context<Self>) {
         if let Some(lightbox) = self.lightbox.as_mut() {
-            lightbox.step(delta);
+            lightbox.step(delta, &self.media);
             self.fetch_lightbox(cx);
             cx.notify();
         }
     }
 
     /// Downloads what the lightbox shows when the thread left it for a click.
-    fn fetch_lightbox(&mut self, cx: &mut Context<Self>) {
-        let Some(lightbox) = self.lightbox.as_ref() else { return };
-        if lightbox.needs_download() && let Some(reference) = lightbox.current()
-            && !self.media.fetching.contains(&reference.attachment)
-        {
-            self.download(&reference, cx);
+    pub fn fetch_lightbox(&mut self, cx: &mut Context<Self>) {
+        let current = self.lightbox.as_ref().and_then(|l| l.current(&self.media));
+        if let Some(item) = current.filter(|item| item.wants_download()) {
+            self.download(&item.reference, cx);
         }
     }
 
+    pub fn lightbox_reference(&self) -> Option<AttachmentRef> {
+        self.lightbox.as_ref()?.current(&self.media).map(|item| item.reference)
+    }
+
     pub fn copy_lightbox(&mut self, cx: &mut Context<Self>) {
-        if let Some(reference) = self.lightbox.as_mut().and_then(|l| {
-            l.mark_copied();
-            l.current()
-        }) {
+        if let Some(reference) = self.lightbox_reference() {
             self.copy_attachment(&reference, cx);
+        }
+        if let Some(lightbox) = self.lightbox.as_mut() {
+            lightbox.mark_copied();
         }
         cx.notify();
     }
@@ -1038,7 +1040,7 @@ impl Render for Thread {
                 .size_full()
                 .into_any_element()
         };
-        let lightbox = self.lightbox.as_ref().map(|lightbox| lightbox.element(cx));
+        let lightbox = self.lightbox.as_ref().map(|lightbox| lightbox.element(&self.media, cx));
         v_flex()
             .id("thread-view")
             .on_resize({

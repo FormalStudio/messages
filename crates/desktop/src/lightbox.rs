@@ -9,14 +9,15 @@ use messages_core::conversations::conversation_messages;
 use messages_core::format::format_bytes;
 use std::time::{Duration, Instant};
 
-use messages_core::{Attachment, MessagesStore};
+use messages_core::MessagesStore;
 use nd::components::media::{VideoEnded, VideoFailed, VideoProgress, VideoReady, video};
 use nd::prelude::*;
 use nd::theme::Preset;
 
-use crate::actions::{AttachmentRef, MessageRef};
+use crate::actions::AttachmentRef;
+use crate::message::Media;
+use crate::previews::{Preview, PreviewContent, PreviewKind, neighbour, previews};
 use crate::thread::Thread;
-use crate::ui;
 
 /// The title and command bar, and the room left under the picture when there are no controls.
 const BAR: f32 = 64.;
@@ -25,12 +26,6 @@ const STEP: f32 = 40.;
 const TRANSPORT: f32 = 640.;
 const OPEN_GRACE: Duration = Duration::from_millis(600);
 const FADE: Duration = Duration::from_millis(180);
-
-#[derive(Clone)]
-struct Entry {
-    attachment: Attachment,
-    reference: AttachmentRef,
-}
 
 pub struct Lightbox {
     store: MessagesStore,
@@ -72,42 +67,16 @@ impl Lightbox {
         })
     }
 
-    /// Every non-hidden picture and video in the loaded thread, in date order.
-    fn entries(&self) -> Vec<Entry> {
-        let state = self.store.state();
-        conversation_messages(&state, &self.chat)
-            .iter()
-            .flat_map(|message| {
-                message
-                    .attachments
-                    .iter()
-                    .filter(|a| !a.hidden && (a.mime.starts_with("image/") || a.mime.starts_with("video/")))
-                    .map(|a| Entry {
-                        attachment: a.clone(),
-                        reference: AttachmentRef {
-                            at: MessageRef { chat: message.chat_guid.clone(), message: message.guid.clone() },
-                            attachment: a.guid.clone(),
-                        },
-                    })
-            })
-            .collect()
+    fn items(&self, media: &Media) -> Vec<Preview> {
+        previews(&conversation_messages(&self.store.state(), &self.chat), media)
     }
 
-    pub fn step(&mut self, delta: isize) {
-        let entries = self.entries();
-        if entries.is_empty() {
-            return;
-        }
-        let index = entries.iter().position(|e| e.attachment.guid == self.current).unwrap_or(0) as isize;
-        let next = (index + delta).rem_euclid(entries.len() as isize) as usize;
-        self.current = entries[next].attachment.guid.clone();
+    pub fn step(&mut self, delta: isize, media: &Media) {
+        let items = self.items(media);
+        let Some(next) = neighbour(&items, &self.current, delta) else { return };
+        self.current = next.guid().to_owned();
         self.copied = false;
         self.player = Player { playing: true, muted: self.player.muted, ..Player::default() };
-    }
-
-    /// The current picture or video is not on disk yet.
-    pub fn needs_download(&self) -> bool {
-        self.entries().iter().any(|e| e.attachment.guid == self.current && e.attachment.local_path.is_none())
     }
 
     /// Space: play or pause; at the end, play again from the start.
@@ -136,39 +105,45 @@ impl Lightbox {
         self.copied = true;
     }
 
-    pub fn current(&self) -> Option<AttachmentRef> {
-        self.entries().into_iter().find(|e| e.attachment.guid == self.current).map(|e| e.reference)
+    pub fn current(&self, media: &Media) -> Option<Preview> {
+        self.items(media).into_iter().find(|p| p.guid() == self.current)
     }
 
-    pub fn element(&self, cx: &mut Context<Thread>) -> AnyElement {
-        let entries = self.entries();
-        let entry = entries.iter().find(|e| e.attachment.guid == self.current).cloned();
+    pub fn element(&self, media: &Media, cx: &mut Context<Thread>) -> AnyElement {
+        let items = self.items(media);
+        let index = items.iter().position(|p| p.guid() == self.current);
+        let item = index.map(|i| items[i].clone());
         let theme = cx.theme().clone();
         let look = Look::of(&theme);
-        let video_entry = entry.as_ref().is_some_and(|e| !e.attachment.mime.starts_with("image/"));
-        let picture = match &entry {
-            Some(entry) if !video_entry => {
-                match entry.attachment.local_path.as_ref().and_then(|p| ui::image_source(&p.to_string_lossy())) {
-                    Some(source) => image(source)
-                        .id(format!("lightbox-{}", entry.attachment.guid))
-                        .alt(entry.attachment.name.clone())
-                        .contain()
-                        .size_full()
-                        .into_any_element(),
-                    None => look.notice("Loading\u{2026}").into_any_element(),
-                }
-            }
-            Some(entry) => match entry.attachment.local_path.as_ref() {
-                Some(path) => self.picture(entry, &path.to_string_lossy(), cx),
-                None => look.notice("Loading\u{2026}").into_any_element(),
+        let picture = match &item {
+            Some(item) => match (&item.content, item.picture()) {
+                (_, Some(source)) => image(source)
+                    .id(format!("lightbox-{}", item.guid()))
+                    .alt(item.name.clone())
+                    .contain()
+                    .size_full()
+                    .into_any_element(),
+                (PreviewContent::File(path), None) => self.picture(item, &path.to_string_lossy(), cx),
+                (PreviewContent::Failed(error), None) => look
+                    .notice(error)
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        button("lightbox-retry", "Try Again")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.fetch_lightbox(cx))),
+                    )
+                    .into_any_element(),
+                _ => look.notice("Loading\u{2026}").into_any_element(),
             },
             None => look.notice("This item is no longer in the conversation.").into_any_element(),
         };
-        let (name, detail) =
-            entry.as_ref().map(|e| (e.attachment.name.clone(), format_bytes(e.attachment.bytes))).unwrap_or_default();
-        let index = entry.as_ref().and_then(|e| entries.iter().position(|x| x.attachment.guid == e.attachment.guid));
+        let playable =
+            item.as_ref().is_some_and(|p| p.kind == PreviewKind::Video && matches!(p.content, PreviewContent::File(_)));
+        let (name, detail) = item.map(|p| (p.name, format_bytes(p.bytes))).unwrap_or_default();
         let detail = match index {
-            Some(i) if entries.len() > 1 => format!("{detail} \u{b7} {} of {}", i + 1, entries.len()),
+            Some(i) if items.len() > 1 => format!("{detail} \u{b7} {} of {}", i + 1, items.len()),
             _ => detail,
         };
         let caption = look
@@ -187,7 +162,7 @@ impl Lightbox {
                 icon_button("lightbox-open", Icon::symbolic("document-open-symbolic", Icon::ExternalLink))
                     .tooltip(look.open_label)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        if let Some(reference) = this.lightbox_mut().and_then(|l| l.current()) {
+                        if let Some(reference) = this.lightbox_reference() {
                             this.open_attachment(&reference, cx);
                         }
                     })),
@@ -211,7 +186,7 @@ impl Lightbox {
         } else {
             h_flex().h(px(BAR)).px_4().gap_2().items_center().child(caption).child(div().flex_1()).child(actions)
         };
-        let many = entries.len() > 1;
+        let many = items.len() > 1;
         let step = |id: &'static str, icon: Icon, label: &'static str, delta: isize, cx: &mut Context<Thread>| {
             look.round(icon_button(id, icon).tooltip(label).on_click(cx.listener(
                 move |this, _: &ClickEvent, _, cx| {
@@ -232,11 +207,10 @@ impl Lightbox {
                 div().absolute().top_0().left_0().size_full().flex().items_center().justify_center().child(picture),
             ))
             .child(if many { step("lightbox-next", Icon::ChevronRight, "Next", 1, cx) } else { div().w(px(STEP)) });
-        let bottom = match &entry {
-            Some(entry) if video_entry && entry.attachment.local_path.is_some() => {
-                h_flex().h(px(BAR + 40.)).pb_4().justify_center().items_center().child(self.transport(&look, cx))
-            }
-            _ => h_flex().h(px(BAR)),
+        let bottom = if playable {
+            h_flex().h(px(BAR + 40.)).pb_4().justify_center().items_center().child(self.transport(&look, cx))
+        } else {
+            h_flex().h(px(BAR))
         };
         cover("lightbox")
             .bg(look.scrim)
@@ -263,12 +237,11 @@ impl Lightbox {
     }
 
     /// The playing picture; a click on it plays or pauses.
-    fn picture(&self, entry: &Entry, path: &str, cx: &mut Context<Thread>) -> AnyElement {
+    fn picture(&self, item: &Preview, path: &str, cx: &mut Context<Thread>) -> AnyElement {
         let player = &self.player;
-        let guid = entry.attachment.guid.clone();
         let mut picture = video(path.to_owned())
-            .id(format!("lightbox-video-{guid}"))
-            .alt(entry.attachment.name.clone())
+            .id(format!("lightbox-video-{}", item.guid()))
+            .alt(item.name.clone())
             .playing(player.playing && !player.ended)
             .muted(player.muted)
             .size_full()
@@ -294,7 +267,7 @@ impl Lightbox {
             // What the platform cannot play goes to the system's player instead, unannounced.
             .on_error(cx.listener(|this, failed: &VideoFailed, _, cx| {
                 tracing::warn!("video: {}", failed.error);
-                if let Some(reference) = this.lightbox_mut().and_then(|l| l.current()) {
+                if let Some(reference) = this.lightbox_reference() {
                     this.close_lightbox(cx);
                     this.open_attachment(&reference, cx);
                 }
