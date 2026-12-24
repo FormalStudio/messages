@@ -994,7 +994,7 @@ impl Transport for DemoTransport {
         Ok(message)
     }
 
-    async fn attachment_path(&self, attachment_guid: &str, _options: AttachmentPathOptions) -> TransportResult<PathBuf> {
+    async fn attachment_path(&self, attachment_guid: &str, _options: AttachmentPathOptions, _progress: OnProgress) -> TransportResult<PathBuf> {
         if attachment_guid == "demo-file-1" {
             tokio::time::sleep(Duration::from_millis(400)).await;
             return booking_pdf().ok_or_else(|| TransportError::Network("Could not write the demo PDF".into()));

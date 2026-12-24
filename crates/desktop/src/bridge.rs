@@ -21,6 +21,8 @@ pub enum Topic {
     Thread(String),
     Message(String),
     Typing(String),
+    /// The download of the attachment with this guid.
+    Download(String),
     Selection,
     Draft(String),
     ComposerMode(String),
@@ -112,6 +114,7 @@ impl Bridge {
                 vec![Topic::Message(message_guid.clone()), Topic::Thread(fold(chat_guid))]
             }
             StoreEvent::Typing(guid) => vec![Topic::Typing(fold(guid))],
+            StoreEvent::Download(guid) => vec![Topic::Download(guid.clone())],
             StoreEvent::Selection => vec![Topic::Selection],
             StoreEvent::Draft(guid) => vec![Topic::Draft(fold(guid))],
             StoreEvent::ComposerMode(guid) => vec![Topic::ComposerMode(fold(guid))],

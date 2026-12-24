@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -13,10 +13,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::dedupe::{cached_file, cached_file_blocking, share_by_content};
 use crate::image::{heif_to_png, is_heif, square_thumbnail};
-use crate::transport::{AttachmentPathOptions, TransportError, TransportResult};
+use crate::transport::{AttachmentPathOptions, DownloadProgress, OnProgress, TransportError, TransportResult};
 
 pub(crate) const TRANSFER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const THUMBNAIL_SIDE: u32 = 256;
+/// A download is told of this often at most: each time redraws something.
+const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DownloadPlan {
@@ -59,7 +61,7 @@ pub fn download_plan(name: Option<&str>, mime: Option<&str>, sticker: bool) -> D
 #[async_trait]
 pub(crate) trait AttachmentSource: Send + Sync + 'static {
     /// Without `original` the server may convert it to what every client can show.
-    async fn download(&self, guid: &str, original: bool, target: &Path) -> TransportResult<()>;
+    async fn download(&self, guid: &str, original: bool, target: &Path, progress: &OnProgress) -> TransportResult<()>;
 }
 
 type Download = Shared<BoxFuture<'static, TransportResult<PathBuf>>>;
@@ -103,7 +105,7 @@ impl AttachmentCache {
 
     /// Every entry ends up as a link to a file named by its content, so the same
     /// GIF sent forty times is one file and one decode, and that shared path is returned.
-    pub(crate) async fn fetch(self: &Arc<Self>, source: Arc<dyn AttachmentSource>, guid: &str, options: AttachmentPathOptions) -> TransportResult<PathBuf> {
+    pub(crate) async fn fetch(self: &Arc<Self>, source: Arc<dyn AttachmentSource>, guid: &str, options: AttachmentPathOptions, progress: OnProgress) -> TransportResult<PathBuf> {
         let plan = download_plan(options.name.as_deref(), options.mime.as_deref(), options.sticker);
         let job = {
             let mut downloads = self.downloads.lock();
@@ -114,7 +116,9 @@ impl AttachmentCache {
                     let wanted = guid.to_owned();
                     // Spawned so a caller that goes away does not stall the others waiting on it.
                     let task = tokio::spawn(async move {
-                        let result = cache.fill(&*source, &wanted, plan).await;
+                        let result = cache.fill(&*source, &wanted, plan, &progress).await;
+                        // Before the entry goes: after it a new download can start and tell of itself.
+                        progress(None);
                         cache.downloads.lock().remove(&wanted);
                         result
                     });
@@ -127,12 +131,12 @@ impl AttachmentCache {
         job.await
     }
 
-    async fn fill(&self, source: &dyn AttachmentSource, guid: &str, plan: DownloadPlan) -> TransportResult<PathBuf> {
+    async fn fill(&self, source: &dyn AttachmentSource, guid: &str, plan: DownloadPlan, progress: &OnProgress) -> TransportResult<PathBuf> {
         let path = self.path(guid, &plan.extension);
         match cached_file(&path).await {
             Some(existing) if existing != path => return Ok(existing),
             Some(_) => {}
-            None => self.download(source, guid, &path, &plan).await?,
+            None => self.download(source, guid, &path, &plan, progress).await?,
         }
         share_by_content(&path, &plan.extension).await.map_err(io_error)
     }
@@ -143,13 +147,13 @@ impl AttachmentCache {
 
     /// A sticker comes down as the original HEIC and is decoded here, alpha and all;
     /// when that cannot happen the server's flattened JPEG is taken instead.
-    async fn download(&self, source: &dyn AttachmentSource, guid: &str, path: &Path, plan: &DownloadPlan) -> TransportResult<()> {
+    async fn download(&self, source: &dyn AttachmentSource, guid: &str, path: &Path, plan: &DownloadPlan, progress: &OnProgress) -> TransportResult<()> {
         tokio::fs::create_dir_all(&self.dir).await.map_err(io_error)?;
         let mut part = path.as_os_str().to_owned();
         part.push(".part");
         let part = PathBuf::from(part);
         let convert = plan.sticker && self.has_ffmpeg().await;
-        source.download(guid, convert || plan.original, &part).await?;
+        source.download(guid, convert || plan.original, &part, progress).await?;
         if convert {
             let mut head = Vec::with_capacity(16);
             if let Ok(file) = tokio::fs::File::open(&part).await {
@@ -162,7 +166,7 @@ impl AttachmentCache {
                 if heif_to_png(&part, &png).await {
                     tokio::fs::rename(&png, &part).await.map_err(io_error)?;
                 } else {
-                    source.download(guid, false, &part).await?;
+                    source.download(guid, false, &part, progress).await?;
                 }
             }
         }
@@ -171,12 +175,27 @@ impl AttachmentCache {
 }
 
 /// Streams straight to disk: the warm pass fetches sixty megabyte videos in the background.
-pub(crate) async fn stream_to(response: reqwest::Response, target: &Path, network: impl Fn(reqwest::Error) -> TransportError) -> TransportResult<()> {
+pub(crate) async fn stream_to(
+    response: reqwest::Response,
+    target: &Path,
+    progress: &OnProgress,
+    network: impl Fn(reqwest::Error) -> TransportError,
+) -> TransportResult<()> {
+    let total = response.content_length();
+    let mut received = 0;
+    progress(Some(DownloadProgress { received, total }));
+    let mut told = Instant::now();
     let file = tokio::fs::File::create(target).await.map_err(io_error)?;
     let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, file);
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        writer.write_all(&chunk.map_err(&network)?).await.map_err(io_error)?;
+        let chunk = chunk.map_err(&network)?;
+        writer.write_all(&chunk).await.map_err(io_error)?;
+        received += chunk.len() as u64;
+        if told.elapsed() >= PROGRESS_EVERY || Some(received) == total {
+            progress(Some(DownloadProgress { received, total }));
+            told = Instant::now();
+        }
     }
     writer.flush().await.map_err(io_error)?;
     writer.into_inner().sync_all().await.map_err(io_error)
@@ -203,6 +222,63 @@ pub(crate) async fn write_square(bytes: Vec<u8>, square: &Path) -> Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Source {
+        fails: bool,
+        go: tokio::sync::Semaphore,
+    }
+
+    #[async_trait]
+    impl AttachmentSource for Source {
+        async fn download(&self, _guid: &str, _original: bool, target: &Path, progress: &OnProgress) -> TransportResult<()> {
+            progress(Some(DownloadProgress { received: 1, total: Some(4) }));
+            self.go.acquire().await.unwrap().forget();
+            if self.fails {
+                return Err(TransportError::Network("gone".into()));
+            }
+            tokio::fs::write(target, b"file").await.map_err(io_error)
+        }
+    }
+
+    type Told = Arc<Mutex<Vec<Option<u64>>>>;
+
+    fn listener() -> (Told, OnProgress) {
+        let told = Told::default();
+        let list = told.clone();
+        (told, Arc::new(move |progress: Option<DownloadProgress>| list.lock().push(progress.map(|progress| progress.received))))
+    }
+
+    #[tokio::test]
+    async fn a_download_tells_its_first_caller_how_far_it_is_and_when_it_is_over() {
+        for fails in [false, true] {
+            let cache = AttachmentCache::new(std::env::temp_dir().join(format!("messages-progress-{}-{fails}-{}", std::process::id(), fastrand::u64(..))));
+            let source = Arc::new(Source { fails, go: tokio::sync::Semaphore::new(0) });
+            let options = || AttachmentPathOptions { name: Some("a.bin".into()), ..Default::default() };
+            let ((first, tell_first), (second, tell_second)) = (listener(), listener());
+            let go = async {
+                while first.lock().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                source.go.add_permits(1);
+            };
+            let (one, two, ()) =
+                tokio::join!(cache.fetch(source.clone(), "a", options(), tell_first), cache.fetch(source.clone(), "a", options(), tell_second), go);
+            assert_eq!((one.is_err(), two.is_err()), (fails, fails));
+            assert_eq!((first.lock().clone(), second.lock().clone()), (vec![Some(1), None], vec![]));
+            if !fails {
+                let (again, tell_again) = listener();
+                cache.fetch(source, "a", options(), tell_again).await.unwrap();
+                assert!(again.lock().iter().all(Option::is_none), "a file that is here is not downloaded");
+            }
+            let _ = std::fs::remove_dir_all(cache.dir());
+        }
+    }
+
+    #[test]
+    fn a_fraction_takes_a_known_size() {
+        let at = |received, total| DownloadProgress { received, total }.fraction();
+        assert_eq!((at(1, Some(4)), at(9, Some(4)), at(1, None), at(0, Some(0))), (Some(0.25), Some(1.), None, None));
+    }
 
     fn plan(original: bool, extension: &str, sticker: bool) -> DownloadPlan {
         DownloadPlan { original, extension: extension.to_owned(), sticker }

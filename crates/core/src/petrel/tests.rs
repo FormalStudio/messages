@@ -547,6 +547,20 @@ async fn pages_go_by_place_and_skip_nothing() {
 }
 
 #[tokio::test]
+async fn a_download_says_how_much_of_the_file_is_here() {
+    let petrel = petrel().await;
+    let size = 300_000;
+    petrel.world.lock().files.insert("clip".into(), vec![7; size]);
+    let told = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let list = told.clone();
+    let path = transport(&petrel.link).attachment_path("clip", AttachmentPathOptions::default(), Arc::new(move |progress| list.lock().push(progress))).await.unwrap();
+    assert_eq!(std::fs::metadata(path).unwrap().len(), size as u64);
+    let told = told.lock();
+    let at = |received| Some(DownloadProgress { received, total: Some(size as u64) });
+    assert_eq!((told[0], &told[told.len() - 2..]), (at(0), &[at(size as u64), None][..]));
+}
+
+#[tokio::test]
 async fn contacts_come_once_and_their_photos_after() {
     let petrel = petrel().await;
     {
