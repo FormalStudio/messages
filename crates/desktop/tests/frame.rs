@@ -196,17 +196,45 @@ fn two_fingers(
     settle(cx, host);
 }
 
-/// The last message Alex sent: its guid, and a point on its bubble.
-fn from_alex(host: &GpuiHost, window: WindowId) -> (String, Point) {
-    host.read(|app| {
+/// The last message Alex sent: its guid, and a point on its bubble once that is laid out.
+fn from_alex(cx: &mut HeadlessAppContext, host: &GpuiHost, window: WindowId) -> (String, Point) {
+    let guid = host.read(|app| {
         let store = messages::bridge::store(app).unwrap();
         let state = store.state();
         let text =
             state.messages[ALEX].iter().rev().find(|m| !m.from_me && !m.text.is_empty() && m.attachments.is_empty());
-        let guid = text.unwrap().guid.clone();
-        let at = centre(host, window, &format!("bubble-{guid}-0")).expect("the bubble is laid out");
-        (guid, at)
-    })
+        text.unwrap().guid.clone()
+    });
+    let id = format!("bubble-{guid}-0");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(at) = centre(host, window, &id) {
+            return (guid, at);
+        }
+        assert!(std::time::Instant::now() < deadline, "{id} is not laid out: {}", thread_now(host, window));
+        draw(cx, host);
+    }
+}
+
+/// The bubbles laid out, and where each list is scrolled to: its first and last row on screen.
+fn thread_now(host: &GpuiHost, window: WindowId) -> String {
+    let bubbles: Vec<String> = host.read(|app| {
+        let tree = app.semantic_window(window);
+        let ids = tree.iter().flat_map(|tree| tree.root.iter()).filter_map(|n| Some((n.test_id.clone()?, n.bounds)));
+        ids.filter(|(id, _)| id.starts_with("bubble-")).map(|(id, at)| format!("{id} at {at:?}")).collect()
+    });
+    let backend = host.backend();
+    let lists: Vec<String> = backend
+        .lists()
+        .into_iter()
+        .filter_map(|list| {
+            let (view, rows) = backend.painted_rows(list)?;
+            let top = |at: &Rect| at.origin.y - view.origin.y;
+            let ends = rows.first().zip(rows.last()).map(|((a, from), (b, to))| (*a, top(from), *b, top(to)));
+            Some(format!("{list:?} {} high shows rows {ends:?} from its top", view.size.height))
+        })
+        .collect();
+    format!("bubbles {bubbles:?}, lists {lists:?}")
 }
 
 /// Puts a reaction on Alex's last message, so the quick row has one that is used most.
@@ -245,7 +273,7 @@ fn react_and_reply() {
     time.set(time.get() + 1.);
     refresh(cx, host);
     let store = host.read(|app| messages::bridge::store(app).unwrap());
-    let (guid, bubble) = from_alex(host, window);
+    let (guid, bubble) = from_alex(cx, host, window);
     let expect = |cx: &mut HeadlessAppContext, glyph: Option<&str>| {
         let mine = || {
             let state = store.state();
@@ -389,7 +417,7 @@ fn react_and_reply() {
         }
         time.set(time.get() + 1.);
         settle(cx, host);
-        assert_eq!(from_alex(host, window).1, bubble, "the conversation is back where it was");
+        assert_eq!(from_alex(cx, host, window).1, bubble, "the conversation is back where it was");
     };
     // Past the reactions and who gave them.
     right_click(cx, host, window, bubble);
@@ -441,15 +469,15 @@ fn react_and_reply() {
         assert_eq!(replying(), None);
         show(cx, ALEX);
     };
-    let (_, bubble) = from_alex(host, window);
+    let (_, bubble) = from_alex(cx, host, window);
     right_click(cx, host, window, bubble);
     let at = menu_item(host, window, "Love");
     late(cx, &|cx| click(cx, host, window, at));
-    let (_, bubble) = from_alex(host, window);
+    let (_, bubble) = from_alex(cx, host, window);
     right_click(cx, host, window, bubble);
     let at = menu_item(host, window, "Reply");
     late(cx, &|cx| click(cx, host, window, at));
-    let (_, bubble) = from_alex(host, window);
+    let (_, bubble) = from_alex(cx, host, window);
     right_click(cx, host, window, bubble);
     let at = menu_item(host, window, "More Reactions");
     click(cx, host, window, at);
@@ -769,7 +797,7 @@ fn main() {
                     assert!(host.backend().menu_open(window), "the plus opened its menu");
                 }
                 Scene::MessageMenu | Scene::EmojiPicker => {
-                    let (guid, at) = from_alex(&host, window);
+                    let (guid, at) = from_alex(&mut cx, &host, window);
                     react(&mut cx, &host, &guid, "\u{1F525}");
                     right_click(&mut cx, &host, window, at);
                     if matches!(scene, Scene::EmojiPicker) {
@@ -779,7 +807,7 @@ fn main() {
                     }
                 }
                 Scene::Pull => {
-                    let (_, at) = from_alex(&host, window);
+                    let (_, at) = from_alex(&mut cx, &host, window);
                     drag_two_fingers(&mut cx, &host, window, at, 80.);
                 }
                 Scene::Details => {
