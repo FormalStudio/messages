@@ -3309,20 +3309,25 @@ impl MessagesStore {
     /// or the server no longer takes it. One that was sent counts towards the quick row; one that
     /// was taken back does not.
     pub async fn react(&self, chat_guid: &str, message_guid: &str, kind: TapbackKind, options: ReactOptions) {
-        let Some(target) = self.find_message(chat_guid, message_guid) else { return };
         let (remove, part, emoji) = (options.remove, options.part_index.unwrap_or(0), options.emoji.clone());
         let is_mine = move |item: &Tapback| item.from_me && item.part == part;
-        let before = target.tapbacks.iter().position(is_mine);
-        let there = before.is_some_and(|at| target.tapbacks[at].kind == kind && target.tapbacks[at].emoji == emoji);
-        if there != remove || !takes_reaction(&target, kind, &self.inner.state.read().capabilities) {
-            return;
-        }
         let placed = format!("{TEMP_TAPBACK}{}", next_temp_guid());
-        let mut tapbacks: Vec<Tapback> = target.tapbacks.iter().filter(|item| !is_mine(item)).cloned().collect();
-        if !remove {
-            tapbacks.push(Tapback { guid: placed.clone(), kind, emoji: emoji.clone(), from_me: true, sender: None, part });
-        }
-        self.replace_message(Message { tapbacks, ..(*target).clone() });
+        // Looked at and changed under one lock: of two that ask for the same, one is sent.
+        let changed = self.inner.update(|state, events| {
+            let target = state.find_message(chat_guid, message_guid)?.clone();
+            let before = target.tapbacks.iter().position(is_mine);
+            let there = before.is_some_and(|at| target.tapbacks[at].kind == kind && target.tapbacks[at].emoji == emoji);
+            if there != remove || !takes_reaction(&target, kind, &state.capabilities) {
+                return None;
+            }
+            let mut tapbacks: Vec<Tapback> = target.tapbacks.iter().filter(|item| !is_mine(item)).cloned().collect();
+            if !remove {
+                tapbacks.push(Tapback { guid: placed.clone(), kind, emoji: emoji.clone(), from_me: true, sender: None, part });
+            }
+            self.inner.replace_message(state, events, Message { tapbacks, ..(*target).clone() });
+            Some((target, before))
+        });
+        let Some((target, before)) = changed else { return };
         if let Err(error) = async { self.inner.transport.react(self.clear().await?, &target.chat_guid, message_guid, kind, options).await }.await {
             self.roll_back(&target, error, |message| {
                 // Whatever took the place of this change since is newer than it.
@@ -9646,6 +9651,36 @@ mod tests {
             let counts = HashMap::from([("🔥".to_owned(), 3), ("👍".to_owned(), 1)]);
             assert_eq!(*saved.lock(), counts);
             assert_eq!(store.state().reaction_counts, counts);
+            store.stop().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_reaction_asked_for_twice_at_once_is_sent_once() {
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            transport.lock().server_info = private_api();
+            let target = message("a", "one", 900, false);
+            transport.lock().messages.push(target.clone());
+            let store = started(&transport, options()).await;
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while store.state().find_message("a", &target.guid).is_none() {
+                assert!(std::time::Instant::now() < deadline, "the message is there");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            for round in 0..200 {
+                let together = Arc::new(tokio::sync::Barrier::new(4));
+                let asked = (0..4).map(|_| {
+                    let (store, together, guid) = (store.clone(), together.clone(), target.guid.clone());
+                    tokio::spawn(async move {
+                        together.wait().await;
+                        let options = ReactOptions { remove: round % 2 == 1, ..ReactOptions::default() };
+                        store.react("a", &guid, TapbackKind::Like, options).await;
+                    })
+                });
+                for asked in asked.collect::<Vec<_>>() {
+                    asked.await.unwrap();
+                }
+                assert_eq!(transport.lock().react_calls.len(), round + 1);
+            }
             store.stop().await;
         }
 
