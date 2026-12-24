@@ -232,8 +232,14 @@ fn write_private(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut out = options.open(&temp)?;
     out.write_all(bytes)?;
+    out.sync_all()?;
     drop(out);
-    std::fs::rename(&temp, file)
+    std::fs::rename(&temp, file)?;
+    #[cfg(unix)]
+    if let Some(dir) = file.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 pub async fn ensure_cache_dirs() -> anyhow::Result<()> {
