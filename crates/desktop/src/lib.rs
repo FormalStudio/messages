@@ -87,13 +87,16 @@ pub fn open_demo_with(cx: &mut App, (width, height): (f32, f32), chat: Option<&s
 
 pub fn run() -> nd::Result<()> {
     trace::init();
-    migrate::run();
-    // A second launch hands over to the first and exits; demo and test runs skip the lock.
-    let instance = if settings::demo_requested() { None } else { rt::claim_instance() };
-    if matches!(instance, Some(rt::Claim::Forwarded)) {
-        return Ok(());
-    }
+    // nd starts this executable again to read files in, and those never get past `Application::run`:
+    // what is for the app alone comes after it.
     let ended = app().run(move |cx| {
+        migrate::run();
+        // A second launch hands over to the first and exits; demo and test runs skip the lock.
+        let instance = if settings::demo_requested() { None } else { rt::claim_instance() };
+        if matches!(instance, Some(rt::Claim::Forwarded)) {
+            cx.quit();
+            return;
+        }
         init(cx);
         open(cx);
         if let Some(rt::Claim::Primary(primary)) = instance {
