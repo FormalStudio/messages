@@ -38,7 +38,7 @@ pub fn image_source(src: &str) -> Option<ImageSource> {
 pub async fn decoded(path: PathBuf, cover: Option<u32>) -> Option<messages_core::image::Pixels> {
     let (done, decoded) = tokio::sync::oneshot::channel();
     let side = cover.unwrap_or(0) as f32;
-    let request = DecodeRequest::at(ImageSource::path(&path), side, side, 1., ImageFit::Cover);
+    let request = DecodeRequest::at(ImageSource::file(&path), side, side, 1., ImageFit::Cover);
     ImagePipeline::global().load(request, move |loaded| drop(done.send(loaded)));
     let picture = decoded.await.ok()?.ok()?;
     Some((picture.width, picture.height, picture.frames.first()?.rgba.to_vec()))
