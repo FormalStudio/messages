@@ -205,7 +205,7 @@ impl MacAgentClient {
             return Err(AgentError::StreamUnsupported);
         }
         if !response.status().is_success() {
-            return Err(AgentError::Http(format!("agent: /findmy/stream returned {}", response.status().as_u16())));
+            return Err(AgentError::Http(format!("agent: findmy/stream returned {}", response.status().as_u16())));
         }
 
         let mut stream = response.bytes_stream();
@@ -263,7 +263,7 @@ impl MacAgentClient {
             return Err(AgentError::SnapshotUnsupported);
         }
         if !response.status().is_success() {
-            return Err(AgentError::Http(format!("agent: /findmy/snapshot returned {}", response.status().as_u16())));
+            return Err(AgentError::Http(format!("agent: findmy/snapshot returned {}", response.status().as_u16())));
         }
         let bytes = response.bytes().await.map_err(|error| AgentError::Http(error.to_string()))?;
         if !bytes.starts_with(b"\x89PNG") {

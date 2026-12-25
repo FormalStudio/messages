@@ -117,7 +117,7 @@ The GPUI build stays the default until they close.
 - [x] Header hover fade: nd fades the private `NSScrollPocket`; the public API (`NSScrollEdgeEffectStyle`, macOS 26.1) only picks soft or hard and cannot hide or fade the effect, so it stays
 
 ## Preview window
-- [x] nd's `preview` in its window form on Linux and Windows: every picture and video of the thread, previous and next (buttons, Left/Right), zoom and pan, Save, Copy, Open, download progress and Try again (`viewer.rs` tests, tier 1)
+- [x] nd's `preview` in its window form on Linux and Windows: every picture, video and document of the thread, previous and next (buttons, Left/Right), zoom and pan, Save, Copy, Open, download progress and Try again (`viewer.rs` tests, tier 1)
 - [x] In-app video playback: Quick Look on macOS, as Messages (t3 captures the panel playing the demo clip); nd's preview window plays it where there is no Quick Look
 
 ## System

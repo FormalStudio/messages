@@ -96,7 +96,11 @@ impl Pictures {
     /// Puts `bytes` in the place of the versions before it.
     async fn put(&self, name: &str, bytes: Vec<u8>) -> Option<String> {
         tokio::fs::create_dir_all(&self.dir).await.ok()?;
-        let path = write_square(bytes, &self.dir.join(name)).await?;
+        let (square, whole) = (self.dir.join(name), self.dir.join(format!("{name}.{:x}.part", fastrand::u64(..))));
+        tokio::fs::write(&whole, &bytes).await.ok()?;
+        let path = write_square(&whole, &square).await;
+        let _ = tokio::fs::remove_file(&whole).await;
+        let path = path?;
         let whose = &name[..name.rfind('-')? + 1];
         let old: Vec<String> = {
             let mut here = self.here().await.lock();

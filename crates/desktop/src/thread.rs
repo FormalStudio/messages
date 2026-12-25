@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use messages_core::assistant::CanaryLlmClient;
+use messages_core::config::attachments_dir;
 use messages_core::conversations::{
     conversation_focus, conversation_handles, conversation_has_older, conversation_key, conversation_loading,
     conversation_messages, conversation_typing,
@@ -458,7 +459,7 @@ impl Thread {
             }
             self.poster_tasks.insert(guid.clone(), None);
             let (guid, video) = (guid.clone(), video.clone());
-            let kept = messages_core::media::kept_poster(&video, &guid);
+            let kept = messages_core::media::kept_poster(&attachments_dir(), &guid);
             crate::rt::spawn_for(cx.weak_entity(), kept, move |this, kept, cx| match kept {
                 Some(path) => this.poster_over(&guid, Poster::Here(path), cx),
                 None => this.take_poster(guid, video, cx),
@@ -471,19 +472,24 @@ impl Thread {
         // It scrolled away, or another request of it is further already.
         let Some(None) = self.poster_tasks.get(&guid) else { return };
         let (weak, of) = (cx.weak_entity(), guid.clone());
-        let task = nd::preview::poster(Data::Path(video.clone()), POSTER_AT, POSTER_SIDE, move |poster, cx| {
+        let task = nd::preview::poster(Data::Path(video), POSTER_AT, POSTER_SIDE, move |poster, cx| {
             weak.update(cx, |this, cx| match poster {
                 Ok(poster) => {
                     this.poster_tasks.insert(of.clone(), None);
                     let kept = messages_core::media::keep_poster(
-                        &video,
+                        &attachments_dir(),
                         &of,
                         (poster.width, poster.height),
                         poster.rgba.clone(),
                     );
                     crate::rt::spawn_for(cx.weak_entity(), kept, move |this, kept, cx| {
                         let poster = match kept {
-                            Ok(path) => Poster::Here(path),
+                            Ok(kept) => {
+                                this.media.posters.retain(
+                                    |_, poster| !matches!(poster, Poster::Here(path) if kept.gone.contains(path)),
+                                );
+                                Poster::Here(kept.path)
+                            }
                             Err(error) => {
                                 tracing::warn!("poster of {}: {}", tag(&of), scrub(&error));
                                 Poster::Missing { may_pass: true }
@@ -674,12 +680,12 @@ impl Thread {
         if !std::mem::replace(&mut self.hears_audio, true) {
             let weak = cx.weak_entity();
             nd::system::on_event(&self.system, move |event, cx| {
-                let SystemEvent::Audio { player, event: AudioEvent::State { state, error, .. } } = event else {
+                let SystemEvent::Audio { player, event: AudioEvent::State { state, .. } } = event else {
                     return;
                 };
                 let failed = match state {
-                    AudioState::Ended | AudioState::Stopped => None,
-                    AudioState::Error => Some(error.clone().unwrap_or_default()),
+                    AudioState::Ended | AudioState::Stopped => false,
+                    AudioState::Error => true,
                     AudioState::Playing | AudioState::Paused => return,
                 };
                 weak.update(cx, |this, cx| this.audio_over(*player, failed, cx));
@@ -692,19 +698,19 @@ impl Thread {
         self.media.unplayable.remove(&guid);
         self.media.playing = Some(guid);
         nd::system::spawn(started, move |started, cx| {
-            if let Err(error) = started {
-                weak.update(cx, |this, cx| this.audio_over(id, Some(error.to_string()), cx));
+            if started.is_err() {
+                weak.update(cx, |this, cx| this.audio_over(id, true, cx));
             }
         });
         cx.notify();
     }
 
     /// The player `id` came to its end, or `failed`. One stopped for another is no longer known.
-    fn audio_over(&mut self, id: PlayerId, failed: Option<String>, cx: &mut Context<Self>) {
+    fn audio_over(&mut self, id: PlayerId, failed: bool, cx: &mut Context<Self>) {
         let Some(player) = self.player.take_if(|player| player.id() == id) else { return };
         drop(player.stop());
-        if let Some((guid, error)) = self.media.playing.take().zip(failed) {
-            tracing::warn!("voice note {}: {}", tag(&guid), scrub(&error));
+        if let Some(guid) = self.media.playing.take().filter(|_| failed) {
+            tracing::warn!("voice note {}: the player refused it", tag(&guid));
             self.media.unplayable.insert(guid);
         }
         cx.notify();
@@ -763,7 +769,8 @@ impl Thread {
 
     /// Previews an attachment as Messages does: Quick Look over every attachment of the loaded
     /// conversation that is on disk, zooming out of the one clicked. Where the platform has no
-    /// preview panel, or the file is not here yet, nd's preview window shows it.
+    /// preview panel, or the file is not here yet, nd's preview window shows it, or the name of what
+    /// it has no preview for. Another app gets the file only from there or from the menu.
     pub fn show_attachment(&mut self, reference: &AttachmentRef, window: WindowId, cx: &mut Context<Self>) {
         let Some(store) = bridge::store(cx) else { return };
         let items: Vec<(String, nd::system::PreviewItem)> = {
@@ -789,14 +796,6 @@ impl Thread {
             if nd::system::quick_look(window, items, index, cx) {
                 return;
             }
-        }
-        let shown = store
-            .state()
-            .find_message(&reference.at.chat, &reference.at.message)
-            .is_some_and(|m| m.attachments.iter().any(|a| a.guid == reference.attachment && crate::previews::shows(a)));
-        if !shown {
-            self.open_attachment(reference, cx, |_, _| {});
-            return;
         }
         let viewer = self.viewer.get_or_insert_with(|| cx.new(crate::viewer::Viewer::new)).clone();
         let (thread, guid) = (cx.weak_entity(), reference.attachment.clone());
@@ -1212,6 +1211,14 @@ mod tests {
 
     const ALEX: &str = "iMessage;-;+14155550134";
 
+    struct Blank;
+
+    impl Render for Blank {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
     #[test]
     fn a_voice_note_plays_alone_and_says_when_it_cannot() {
         let mut app = TestApp::new();
@@ -1227,19 +1234,54 @@ mod tests {
 
             thread.play_audio("two".into(), at("two"), cx);
             assert_eq!(states(), [AudioState::Playing], "the first one stopped");
-            thread.audio_over(first, Some("late".into()), cx);
+            thread.audio_over(first, true, cx);
             assert_eq!(thread.media.playing.as_deref(), Some("two"), "the first one's end is not the second's");
 
             let second = thread.player.as_ref().unwrap().id();
-            thread.audio_over(second, None, cx);
+            thread.audio_over(second, false, cx);
             assert!(thread.media.playing.is_none() && thread.media.errors.is_empty());
 
             thread.play_audio("three".into(), at("three"), cx);
             let third = thread.player.as_ref().unwrap().id();
-            thread.audio_over(third, Some("no decoder".into()), cx);
+            thread.audio_over(third, true, cx);
             assert!(thread.media.playing.is_none());
             assert!(thread.media.unplayable.contains("three"));
         });
+    }
+
+    #[test]
+    fn a_document_shows_in_the_preview_window_and_opens_only_from_there() {
+        const NADIA: &str = "iMessage;-;+34612345678";
+        let mut app = TestApp::new();
+        app.set_reduce_motion(true);
+        let (system, fake) = System::fake();
+        let options = StoreOptions { reconcile_every_ms: Some(0), warm_chats: Some(0), ..StoreOptions::default() };
+        let store = MessagesStore::new(Arc::new(DemoTransport::new()), options, crate::rt::handle());
+        crate::rt::handle().block_on(store.start());
+        crate::rt::handle().block_on(store.select_chat(Some(NADIA)));
+        let references: Vec<AttachmentRef> = conversation_messages(&store.state(), NADIA)
+            .iter()
+            .flat_map(|m| m.attachments.iter().map(move |a| (m, a)))
+            .filter(|(m, a)| message::kind_of(m, a) == Kind::File)
+            .map(|(m, a)| AttachmentRef {
+                at: MessageRef { chat: m.chat_guid.clone(), message: m.guid.clone() },
+                attachment: a.guid.clone(),
+            })
+            .collect();
+        assert!(!references.is_empty(), "the demo has a document");
+        bridge::set_store(&mut app, store);
+        let thread = app.new(Thread::new);
+        let size = nd::test::Size { width: 800., height: 600. };
+        let window = app.open_window(size, |_, cx| cx.new(|_| Blank)).id();
+        let opened = || fake.calls().iter().filter(|call| matches!(call, Call::OpenPath(_) | Call::OpenUrl(_))).count();
+        thread.update(&mut app, |thread, _| thread.system = system);
+        for reference in references {
+            thread.update(&mut app, |thread, cx| thread.show_attachment(&reference, window, cx));
+            app.run_until_idle();
+            let viewer = thread.read(&app).viewer.clone().expect("the preview");
+            assert_eq!(viewer.read(&app).showing(&app).as_deref(), Some(reference.attachment.as_str()));
+            assert_eq!(opened(), 0);
+        }
     }
 
     #[test]
@@ -1272,7 +1314,7 @@ mod tests {
             thread.toggle_audio(&reference, cx);
             assert_eq!(thread.media.playing.as_ref(), Some(&guid));
             let player = thread.player.as_ref().unwrap().id();
-            thread.audio_over(player, Some("no decoder".into()), cx);
+            thread.audio_over(player, true, cx);
             assert!(thread.media.unplayable.contains(&guid));
             assert_eq!(opened(), 0, "nothing starts on it unasked");
             thread.open_attachment(&reference, cx, |_, _| {});

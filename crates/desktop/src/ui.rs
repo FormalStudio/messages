@@ -33,11 +33,12 @@ pub fn image_source(src: &str) -> Option<ImageSource> {
     Some(ImageSource::path(Path::new(src)))
 }
 
-/// The first picture of a file at its full size. nd decodes it in its helper, a process that can
+/// The first picture of a file, whole or as large as covers a square of side `cover`. nd decodes it in its helper, a process that can
 /// reach neither the network nor the user's files.
-pub async fn decoded(path: PathBuf) -> Option<messages_core::image::Pixels> {
+pub async fn decoded(path: PathBuf, cover: Option<u32>) -> Option<messages_core::image::Pixels> {
     let (done, decoded) = tokio::sync::oneshot::channel();
-    let request = DecodeRequest::at(ImageSource::path(&path), 0., 0., 1., ImageFit::Contain);
+    let side = cover.unwrap_or(0) as f32;
+    let request = DecodeRequest::at(ImageSource::path(&path), side, side, 1., ImageFit::Cover);
     ImagePipeline::global().load(request, move |loaded| drop(done.send(loaded)));
     let picture = decoded.await.ok()?.ok()?;
     Some((picture.width, picture.height, picture.frames.first()?.rgba.to_vec()))

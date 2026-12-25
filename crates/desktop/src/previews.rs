@@ -1,5 +1,4 @@
-//! What a conversation has to preview: its pictures, animated ones included, and videos in the
-//! order they were sent, each with where its content stands. A viewer keeps the current one by
+//! What a conversation has to preview: its pictures, videos and documents in the order they were sent, each with where its content stands. A viewer keeps the current one by
 //! its attachment's guid, as messages arrive, load and go while it is open.
 
 use std::collections::HashMap;
@@ -121,9 +120,9 @@ impl PreviewContent {
     }
 }
 
-/// Whether `attachment` is one of the pictures and videos to preview.
-pub fn shows(attachment: &Attachment) -> bool {
-    !attachment.hidden && (attachment.mime.starts_with("image/") || attachment.mime.starts_with("video/"))
+/// Everything but sound, which plays in its bubble: stepping onto it would start it.
+fn shows(attachment: &Attachment) -> bool {
+    !attachment.hidden && !attachment.mime.starts_with("audio/")
 }
 
 /// Everything `messages` has to preview, in their order.
@@ -161,7 +160,7 @@ mod tests {
     }
 
     #[test]
-    fn pictures_and_videos_are_listed_in_order_and_nothing_else() {
+    fn all_but_sound_and_what_is_hidden_is_listed_in_order() {
         let hidden = Attachment { hidden: true, ..file("hidden", "image/png", None) };
         let messages = [
             message("1", vec![file("a", "image/jpeg", None), file("pdf", "application/pdf", None)]),
@@ -169,8 +168,8 @@ mod tests {
             message("3", vec![file("b", "video/mp4", None), file("c", "image/gif", None)]),
         ];
         let items = previews(&messages, &Media::default(), &Downloads::new());
-        assert_eq!(items.iter().map(Preview::guid).collect::<Vec<_>>(), ["a", "b", "c"]);
-        assert_eq!(items[2].reference.at, MessageRef { chat: "c".into(), message: "3".into() });
+        assert_eq!(items.iter().map(Preview::guid).collect::<Vec<_>>(), ["a", "pdf", "b", "c"]);
+        assert_eq!(items[3].reference.at, MessageRef { chat: "c".into(), message: "3".into() });
     }
 
     #[test]

@@ -971,7 +971,7 @@ fn attachment_block(
                 .into_any_element()
         }
         Kind::File => {
-            // Quick Look previews it, as in Messages; without Quick Look it opens in its app.
+            // Quick Look or the preview window shows it, or its name and size, beside a button that opens it.
             let open = ShowAttachment(reference);
             let status = if fetching {
                 Some(("Downloading\u{2026}".to_owned(), theme.text.secondary))

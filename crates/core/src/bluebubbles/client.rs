@@ -23,8 +23,8 @@ use super::map::{
 };
 use super::socket::{SocketEvent, SocketIo};
 use crate::attachments::{
-    AttachmentCache, AttachmentSource, TRANSFER_TIMEOUT, avatars_beside, download_plan, path_string, stream_to,
-    write_square,
+    AttachmentCache, AttachmentSource, TRANSFER_TIMEOUT, avatars_beside, download_plan, file_of, path_string,
+    stream_to, write_square,
 };
 use crate::contacts::ContactIndex;
 use crate::dedupe::sha1_hex;
@@ -680,6 +680,7 @@ impl Inner {
     /// A list fetched without photos keeps whatever this client saved last time.
     async fn save_contact_avatar(&self, raw: &RawContact, with_avatars: bool) -> Option<String> {
         let id = raw.id_string();
+        file_of(&self.avatars_dir(), &id, "").ok()?;
         let path = self.avatars_dir().join(format!("contact-{id}.jpg"));
         let square = self.avatars_dir().join(format!("contact-{id}.png"));
         if !with_avatars {
@@ -706,7 +707,7 @@ impl Inner {
         }
         self.ensure_avatars_dir().await.ok()?;
         tokio::fs::write(&path, &bytes).await.ok()?;
-        Some(write_square(bytes, &square).await.unwrap_or_else(|| path_string(&path)))
+        Some(write_square(&path, &square).await.unwrap_or_else(|| path_string(&path)))
     }
 
     /// The list with photos runs to megabytes and takes seconds over a tunnel, so it gets the
@@ -869,7 +870,7 @@ impl Inner {
         let name = format!("chat-{}-{}", sha1_hex(chat_guid), &sha1_hex(&bytes)[..12]);
         let path = self.avatars_dir().join(format!("{name}.jpg"));
         tokio::fs::write(&path, &bytes).await.ok()?;
-        let icon = write_square(bytes, &self.avatars_dir().join(format!("{name}.png")))
+        let icon = write_square(&path, &self.avatars_dir().join(format!("{name}.png")))
             .await
             .unwrap_or_else(|| path_string(&path));
         for old in files.iter().filter(|file| file.file_stem().is_none_or(|stem| stem.to_string_lossy() != name)) {
@@ -2103,6 +2104,13 @@ mod tests {
         let bare: RawContact = serde_json::from_value(json!({ "id": "1", "displayName": "Riley" })).unwrap();
         assert_eq!(transport.inner.save_contact_avatar(&bare, false).await, Some(saved));
         assert_eq!(transport.inner.save_contact_avatar(&bare, true).await, None);
+
+        let outside: RawContact =
+            serde_json::from_value(json!({ "id": "/../../out", "displayName": "Riley", "avatar": "aGVsbG8=" }))
+                .unwrap();
+        std::fs::create_dir_all(dir.join("avatars/contact-")).unwrap();
+        assert_eq!(transport.inner.save_contact_avatar(&outside, true).await, None);
+        assert!(!dir.join("out.jpg").exists());
     }
 
     #[test]

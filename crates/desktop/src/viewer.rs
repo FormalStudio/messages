@@ -1,4 +1,4 @@
-//! The conversation's pictures and videos in nd's preview window. The thread owns what they are
+//! The conversation's pictures, videos and documents in nd's preview window. The thread owns what they are
 //! and their downloads; this hands the window its items again whenever the thread is notified,
 //! which goes on while a fullscreen preview keeps the thread itself from being drawn.
 
@@ -51,6 +51,13 @@ impl Viewer {
             Some(window) => cx.activate_window(window),
             None => nd::preview::open(&self.view, parent, cx),
         }
+    }
+
+    #[cfg(test)]
+    pub fn showing(&self, cx: &App) -> Option<String> {
+        let view = self.view.read(cx);
+        view.window_id()?;
+        view.current().map(|item| item.id.to_string())
     }
 
     fn sync(&mut self, cx: &mut Context<Self>) {

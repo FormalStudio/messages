@@ -643,6 +643,7 @@ async fn contacts_come_once_and_their_photos_after() {
         world.files.insert("group".into(), png);
         world.chats.push(proto::Chat { is_group: true, photo: Some("group".into()), ..fake::chat("g") });
     }
+    crate::image::tests::decode_pictures();
     let app = App::open(&petrel).await;
     let state = || app.store.state();
     until("the photos", || {

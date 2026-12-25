@@ -1,7 +1,7 @@
 //! The attachment cache both servers download into, and the pictures cut for avatars.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,7 +12,7 @@ use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::dedupe::{cached_file, cached_file_blocking, share_by_content};
-use crate::image::{heif_to_png, is_heif, picture_decoder, square_thumbnail};
+use crate::image::{is_heif, picture_decoder, picture_to_png, square_to_png};
 use crate::transport::{AttachmentPathOptions, DownloadProgress, OnProgress, TransportError, TransportResult};
 
 pub(crate) const TRANSFER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -33,7 +33,10 @@ pub struct DownloadPlan {
 fn extname(name: &str) -> &str {
     let base = name.rsplit('/').next().unwrap_or(name);
     match base.rfind('.') {
-        Some(index) if base[..index].bytes().any(|byte| byte != b'.') => &base[index..],
+        // A backslash separates folders on Windows.
+        Some(index) if base[..index].bytes().any(|byte| byte != b'.') && !base[index..].contains('\\') => {
+            &base[index..]
+        }
         _ => "",
     }
 }
@@ -96,6 +99,17 @@ impl Drop for End {
     }
 }
 
+/// The file in `dir` named by an id from the server and `rest`. An error for an id that is no plain
+/// name, since it could lead out of `dir`.
+pub(crate) fn file_of(dir: &Path, id: &str, rest: &str) -> std::io::Result<PathBuf> {
+    let mut parts = Path::new(id).components();
+    let is_name = matches!((parts.next(), parts.next()), (Some(Component::Normal(name)), None) if name == id);
+    if !is_name || id.contains(['/', '\\', '\0']) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "the server's id cannot name a file"));
+    }
+    Ok(dir.join(format!("{id}{rest}")))
+}
+
 fn io_error(err: std::io::Error) -> TransportError {
     TransportError::Network(err.to_string())
 }
@@ -109,10 +123,6 @@ impl AttachmentCache {
         &self.dir
     }
 
-    fn path(&self, guid: &str, extension: &str) -> PathBuf {
-        self.dir.join(format!("{guid}{extension}"))
-    }
-
     /// The ones of `wanted` that are here already, all looked up in one blocking call.
     pub(crate) async fn resolve(&self, wanted: Vec<(String, DownloadPlan)>) -> HashMap<String, PathBuf> {
         if wanted.is_empty() {
@@ -120,7 +130,7 @@ impl AttachmentCache {
         }
         let candidates: Vec<(String, PathBuf)> = wanted
             .into_iter()
-            .map(|(guid, plan)| (self.path(&guid, &plan.extension), guid))
+            .filter_map(|(guid, plan)| Some((file_of(&self.dir, &guid, &plan.extension).ok()?, guid)))
             .map(|(path, guid)| (guid, path))
             .collect();
         tokio::task::spawn_blocking(move || {
@@ -171,7 +181,7 @@ impl AttachmentCache {
         plan: DownloadPlan,
         progress: &OnProgress,
     ) -> TransportResult<PathBuf> {
-        let path = self.path(guid, &plan.extension);
+        let path = file_of(&self.dir, guid, &plan.extension).map_err(io_error)?;
         match cached_file(&path).await {
             Some(existing) if existing != path => return Ok(existing),
             Some(_) => {}
@@ -205,7 +215,7 @@ impl AttachmentCache {
                 let mut png = part.as_os_str().to_owned();
                 png.push(".png");
                 let png = PathBuf::from(png);
-                if heif_to_png(decoder, &part, &png).await {
+                if picture_to_png(decoder, &part, &png).await {
                     tokio::fs::rename(&png, &part).await.map_err(io_error)?;
                 } else {
                     source.download(guid, false, &part, progress).await?;
@@ -268,11 +278,10 @@ pub(crate) fn path_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// The square cut is what the window shows. None when there is none to be made of these bytes.
-pub(crate) async fn write_square(bytes: Vec<u8>, square: &Path) -> Option<String> {
-    let png = tokio::task::spawn_blocking(move || square_thumbnail(&bytes, THUMBNAIL_SIDE)).await.ok().flatten()?;
-    tokio::fs::write(square, png).await.ok()?;
-    Some(path_string(square))
+/// The square cut of the photo at `source` is what the window shows. None when there is none to be
+/// made of it, or no decoder.
+pub(crate) async fn write_square(source: &Path, square: &Path) -> Option<String> {
+    square_to_png(picture_decoder()?, source, THUMBNAIL_SIDE, square).await.then(|| path_string(square))
 }
 
 #[cfg(test)]
@@ -421,11 +430,33 @@ mod tests {
         assert_eq!(download_plan(None, None, false), plan(true, "", false));
     }
 
+    #[tokio::test]
+    async fn an_id_that_is_a_path_names_no_file() {
+        let dir = Path::new("/cache");
+        for id in ["../a", "..", ".", "", "/etc/a", "a/b", "a/", "./a", "a\\b", "..\\a", "a\0b"] {
+            assert!(file_of(dir, id, ".jpg").is_err(), "{id:?}");
+        }
+        for id in ["at_0_1F2E", "1F2E:ABPerson", "a..b", ".a"] {
+            assert_eq!(file_of(dir, id, ".jpg").unwrap(), dir.join(format!("{id}.jpg")));
+        }
+
+        let root = crate::testing::temp_dir("ids");
+        let cache = AttachmentCache::new(root.join("attachments"));
+        std::fs::write(root.join("mine.bin"), b"mine").unwrap();
+        let source = Arc::new(Source { fails: false, panics: false, go: tokio::sync::Semaphore::new(1) });
+        let options = AttachmentPathOptions { name: Some("a.bin".into()), ..Default::default() };
+        assert!(cache.fetch(source, "../mine", options, Arc::new(|_| {})).await.is_err());
+        assert_eq!(std::fs::read(root.join("mine.bin")).unwrap(), b"mine");
+        let wanted = vec![("../mine".to_owned(), plan(true, ".bin", false))];
+        assert!(cache.resolve(wanted).await.is_empty());
+    }
+
     #[test]
     fn extname_matches_node() {
         assert_eq!(extname("a.tar.gz"), ".gz");
         assert_eq!(extname(".bashrc"), "");
         assert_eq!(extname("noext"), "");
         assert_eq!(extname("dir.d/file"), "");
+        assert_eq!(extname("a.b\\..\\c"), "");
     }
 }

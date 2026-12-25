@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::attachments::file_of;
 use crate::model::Millis;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -215,9 +216,15 @@ async fn download_to(http: &reqwest::Client, url: &str, file_path: &Path) -> any
     Ok(file_path.to_path_buf())
 }
 
+/// `klipy-<id><rest>`. The id is Klipy's, or that of a favorite another computer sent.
+fn gif_file(attachments_dir: &Path, gif: &Gif, rest: &str) -> std::io::Result<PathBuf> {
+    file_of(attachments_dir, &gif.id, "")?;
+    Ok(attachments_dir.join(format!("klipy-{}{rest}", gif.id)))
+}
+
 /// Saves the full GIF as `<attachments_dir>/klipy-<id>.gif`, ready to send. Reuses an existing file.
 pub async fn download_gif(http: &reqwest::Client, gif: &Gif, attachments_dir: &Path) -> anyhow::Result<PathBuf> {
-    download_to(http, &gif.gif_url, &attachments_dir.join(format!("klipy-{}.gif", gif.id))).await
+    download_to(http, &gif.gif_url, &gif_file(attachments_dir, gif, ".gif")?).await
 }
 
 /// Saves the preview as `<attachments_dir>/klipy-<id>-preview.gif`.
@@ -226,7 +233,7 @@ pub async fn download_gif_preview(
     gif: &Gif,
     attachments_dir: &Path,
 ) -> anyhow::Result<PathBuf> {
-    download_to(http, &gif.preview_url, &attachments_dir.join(format!("klipy-{}-preview.gif", gif.id))).await
+    download_to(http, &gif.preview_url, &gif_file(attachments_dir, gif, "-preview.gif")?).await
 }
 
 #[cfg(test)]
@@ -260,6 +267,17 @@ mod tests {
 
     fn klipy_response_json(items: Vec<serde_json::Value>, has_next: bool) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({ "result": true, "data": { "data": items, "current_page": 1, "per_page": 24, "has_next": has_next } })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_gif_whose_id_is_a_path_is_not_saved() {
+        let (http, dir) = (reqwest::Client::new(), Path::new("/nowhere"));
+        for id in ["/../../a", "a/../../b", ".."] {
+            let gif = Gif { gif_url: "http://127.0.0.1:1/".into(), ..test_gif(id) };
+            let refused = download_gif(&http, &gif, dir).await.unwrap_err();
+            assert!(refused.downcast_ref::<std::io::Error>().is_some(), "{id}: {refused}");
+            assert!(download_gif_preview(&http, &gif, dir).await.is_err());
+        }
     }
 
     #[test]

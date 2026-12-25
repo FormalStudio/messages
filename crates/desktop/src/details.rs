@@ -409,7 +409,7 @@ impl Render for Details {
                 .py_1()
                 .on_tap(move |_, window, cx| match plays {
                     true => crate::ui::dispatch(window, cx, PlayVoiceNote(reference.clone())),
-                    false => crate::ui::dispatch(window, cx, OpenAttachment(reference.clone())),
+                    false => crate::ui::dispatch(window, cx, ShowAttachment(reference.clone())),
                 })
                 .child(text(name))
                 .child(

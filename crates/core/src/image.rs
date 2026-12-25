@@ -7,7 +7,7 @@ use std::sync::{LazyLock, OnceLock};
 
 use base64::Engine as _;
 use futures_util::future::BoxFuture;
-use image::{ImageEncoder, RgbaImage};
+use image::RgbaImage;
 use regex::Regex;
 use tokio::io::AsyncReadExt;
 
@@ -215,13 +215,14 @@ pub fn is_heif(bytes: &[u8]) -> bool {
 /// A decoded picture: its width and height, and straight sRGB RGBA, row by row.
 pub type Pixels = (u32, u32, Vec<u8>);
 
-/// Reads the whole picture in a file from a stranger, where a decoder gone wrong does no harm.
-pub type PictureDecoder = Box<dyn Fn(PathBuf) -> BoxFuture<'static, Option<Pixels>> + Send + Sync>;
+/// Reads the picture in a file from a stranger, where a decoder gone wrong does no harm: the whole of
+/// it, or only as large as covers a square of the side given.
+pub type PictureDecoder = Box<dyn Fn(PathBuf, Option<u32>) -> BoxFuture<'static, Option<Pixels>> + Send + Sync>;
 
 static DECODER: OnceLock<PictureDecoder> = OnceLock::new();
 
-/// Gives the core the app's decoder for what this crate has none for, HEIF above all. The first
-/// one given stays.
+/// Gives the core the app's decoder, for every picture that came from someone else. The first one
+/// given stays.
 pub fn set_picture_decoder(decoder: PictureDecoder) {
     let _ = DECODER.set(decoder);
 }
@@ -230,13 +231,26 @@ pub(crate) fn picture_decoder() -> Option<&'static PictureDecoder> {
     DECODER.get()
 }
 
-/// The HEIF still at `source` as a PNG at `target`, alpha and all. False when it cannot be read.
-pub(crate) async fn heif_to_png(decoder: &PictureDecoder, source: &Path, target: &Path) -> bool {
-    let Some((width, height, rgba)) = decoder(source.to_owned()).await else { return false };
+/// The picture at `source` as a PNG at `target`, alpha and all. False when it cannot be read.
+pub(crate) async fn picture_to_png(decoder: &PictureDecoder, source: &Path, target: &Path) -> bool {
+    write_png(decoder(source.to_owned(), None).await, target, |image| image).await
+}
+
+/// The centre square of the picture at `source`, at most `side` pixels a side, as a PNG at `target`.
+pub(crate) async fn square_to_png(decoder: &PictureDecoder, source: &Path, side: u32, target: &Path) -> bool {
+    write_png(decoder(source.to_owned(), Some(side)).await, target, move |image| square_crop(&image, side)).await
+}
+
+async fn write_png(
+    pixels: Option<Pixels>,
+    target: &Path,
+    cut: impl FnOnce(RgbaImage) -> RgbaImage + Send + 'static,
+) -> bool {
+    let Some((width, height, rgba)) = pixels else { return false };
     let target = target.to_owned();
     let written = tokio::task::spawn_blocking(move || {
         RgbaImage::from_raw(width, height, rgba)
-            .is_some_and(|image| image.save_with_format(&target, image::ImageFormat::Png).is_ok())
+            .is_some_and(|image| cut(image).save_with_format(&target, image::ImageFormat::Png).is_ok())
     });
     written.await.unwrap_or(false)
 }
@@ -301,26 +315,19 @@ pub fn square_crop(image: &RgbaImage, side: u32) -> RgbaImage {
     out
 }
 
-/// Centre square of a JPEG or PNG, box-filtered to at most `side` px, as PNG bytes. Default side 256.
-/// Decodes the whole bitmap, so callers on the runtime run it under `spawn_blocking`.
-pub fn square_thumbnail(bytes: &[u8], side: u32) -> Option<Vec<u8>> {
-    let format = match bytes {
-        [0xff, 0xd8, ..] => image::ImageFormat::Jpeg,
-        [0x89, 0x50, ..] => image::ImageFormat::Png,
-        _ => return None,
-    };
-    let decoded = image::load_from_memory_with_format(bytes, format).ok()?.to_rgba8();
-    let cropped = square_crop(&decoded, side);
-    let mut png = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut png)
-        .write_image(cropped.as_raw(), cropped.width(), cropped.height(), image::ExtendedColorType::Rgba8)
-        .ok()?;
-    Some(png)
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Gives the core a decoder for pictures, as the app does. The app's runs in a process of its own.
+    pub(crate) fn decode_pictures() {
+        set_picture_decoder(Box::new(|path, _| {
+            Box::pin(async move {
+                let picture = image::load_from_memory(&std::fs::read(path).ok()?).ok()?.to_rgba8();
+                Some((picture.width(), picture.height(), picture.into_raw()))
+            })
+        }));
+    }
 
     #[tokio::test]
     async fn a_heif_is_written_as_the_pixels_its_decoder_gives() {
@@ -329,16 +336,16 @@ mod tests {
         let (source, target) = (dir.join("sticker.part"), dir.join("sticker.part.png"));
         let rgba = vec![255, 0, 0, 255, 0, 0, 0, 0];
         let answers = |answer: Option<Pixels>| -> PictureDecoder {
-            Box::new(move |_| {
+            Box::new(move |_, _| {
                 let answer = answer.clone();
                 Box::pin(async move { answer })
             })
         };
         for bad in [None, Some((9, 9, rgba.clone()))] {
-            assert!(!heif_to_png(&answers(bad), &source, &target).await);
+            assert!(!picture_to_png(&answers(bad), &source, &target).await);
             assert!(!target.exists());
         }
-        assert!(heif_to_png(&answers(Some((2, 1, rgba.clone()))), &source, &target).await);
+        assert!(picture_to_png(&answers(Some((2, 1, rgba.clone()))), &source, &target).await);
         assert_eq!(image::open(&target).unwrap().to_rgba8().into_raw(), rgba, "transparency stays");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -498,22 +505,21 @@ mod tests {
         out.into_inner()
     }
 
-    #[test]
-    fn square_thumbnail_turns_a_portrait_jpeg_into_a_square_png() {
-        let out = square_thumbnail(&encode(&pixels(60, 120), image::ImageFormat::Jpeg), 32).unwrap();
-        let decoded = image::load_from_memory(&out).unwrap();
-        assert_eq!((decoded.width(), decoded.height()), (32, 32));
-    }
-
-    #[test]
-    fn square_thumbnail_reads_png_too() {
-        let out = square_thumbnail(&encode(&pixels(20, 10), image::ImageFormat::Png), 256).unwrap();
-        assert_eq!(image::load_from_memory(&out).unwrap().width(), 10);
-    }
-
-    #[test]
-    fn square_thumbnail_leaves_anything_else_alone() {
-        assert_eq!(square_thumbnail(&[1, 2, 3, 4], 256), None);
+    #[tokio::test]
+    async fn a_photo_is_cut_to_a_square_png_of_what_the_decoder_read() {
+        decode_pictures();
+        let dir = crate::testing::temp_dir("square");
+        let (source, square) = (dir.join("photo"), dir.join("square.png"));
+        for (size, format, side) in [((60, 120), image::ImageFormat::Jpeg, 32), ((20, 10), image::ImageFormat::Png, 10)]
+        {
+            std::fs::write(&source, encode(&pixels(size.0, size.1), format)).unwrap();
+            assert!(square_to_png(picture_decoder().unwrap(), &source, 32, &square).await);
+            assert_eq!(image::image_dimensions(&square).unwrap(), (side, side));
+        }
+        std::fs::remove_file(&square).unwrap();
+        std::fs::write(&source, [1, 2, 3, 4]).unwrap();
+        assert!(!square_to_png(picture_decoder().unwrap(), &source, 32, &square).await);
+        assert!(!square.exists());
     }
 
     #[test]

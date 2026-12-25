@@ -14,6 +14,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use tokio::process::Command;
 
 use crate::config::attachments_dir;
+use crate::image::{picture_decoder, picture_to_png};
 
 /// `text/uri-list` to existing local paths; comments and non-file URIs dropped.
 pub fn parse_uri_list(text: &str) -> Vec<PathBuf> {
@@ -245,17 +246,7 @@ async fn png_for_in(dir: &Path, source: &Path, mime: &str) -> Option<PathBuf> {
     if target.exists() {
         return Some(target);
     }
-    let source_owned = source.to_path_buf();
-    let target_owned = target.clone();
-    let encoded = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        let img = image::open(&source_owned)?;
-        img.save(&target_owned)?;
-        Ok(())
-    })
-    .await
-    .ok()?;
-    encoded.ok()?;
-    Some(target)
+    picture_to_png(picture_decoder()?, source, &target).await.then_some(target)
 }
 
 /// encodeURI's safe set: unreserved plus the small set of reserved characters it leaves alone.
@@ -453,6 +444,7 @@ mod tests {
 
     #[tokio::test]
     async fn re_encodes_a_jpeg_as_png_once() {
+        crate::image::tests::decode_pictures();
         let dir = crate::testing::temp_dir("clip");
         let jpeg = dir.join("photo.jpg");
         image::RgbImage::from_pixel(4, 3, image::Rgb([200, 10, 10])).save(&jpeg).unwrap();

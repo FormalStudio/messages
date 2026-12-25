@@ -344,20 +344,22 @@ A change calls `refresh_windows`, which redraws cached views too.
 The composer's GIF picker talks to the Klipy GIF API through `KlipyClient` in
 `crates/core/src/gifs.rs`, shown only when `config.klipy` (an `apiKey`) is set.
 
-Pictures and videos open in nd's preview window (`nd::preview`, fed by `previews.rs` and
-`viewer.rs`), not in an external player: a click or a double click opens it beside the
+Pictures, videos and documents open in nd's preview window (`nd::preview`, fed by `previews.rs` and
+`viewer.rs`), not in another app: a click or a double click opens it beside the
 conversation and a video plays at once. Fix the window itself in NativeDesktop, not here. nd
 decodes video through Media Foundation on Windows and GStreamer on Linux (nd loads it
 with dlopen; the package wraps the binary with `GST_PLUGIN_SYSTEM_PATH_1_0` for base, good and
 libav, and the nd dev shell provides the same set). macOS opens Quick Look instead. A file the
-platform cannot decode stays in the window as its icon and name, with the Open button: never open one
+platform cannot decode, or of a kind nd has no preview for, stays in the window as its icon and name, with the Open button: never open one
 unasked, its sender chose its name.
 
 A received file is a stranger's bytes, so no external program starts on one unasked. Pictures, HEIC
-stickers included, are decoded in nd's sandboxed helper (`ui::decoded`, set as the core's
-`PictureDecoder`), and so is a video's poster (`nd::preview::poster`, Linux only). `Thread::fetch_posters`
+stickers, the photos of contacts and groups and a JPEG on Copy included, are decoded in nd's
+sandboxed helper (`ui::decoded`, set as the core's `PictureDecoder`), and so is a video's poster (`nd::preview::poster`, Linux only). `Thread::fetch_posters`
 asks for those of the rendered rows, three at a time, drops the task of a row that scrolled away, and
-keeps each as `<guid>.poster.jpg` beside its video. A video nd gives no poster of shows a plain box
+keeps each as `<guid>.poster.jpg` in the attachment cache (`media.rs`), where all posters together
+take at most 64 MB: the ones shown the longest ago go first. An id from a server becomes part of a
+path only through `attachments::file_of`, which refuses one that could lead out of the folder. A video nd gives no poster of shows a plain box
 with the play mark. A GIF to send is made smaller in process (`gif.rs`). Voice notes play through
 nd's guarded audio player (`Thread::play_audio`), as the server converted them or as the CAF or AMR
 they were. One it refuses says so and has an Open button.

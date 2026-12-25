@@ -5,6 +5,8 @@ use std::hash::{BuildHasher, RandomState};
 use std::net::IpAddr;
 use std::sync::LazyLock;
 
+use regex::Regex;
+
 /// Drawn anew by each run: a phone number is short enough to be found from a plain hash of it.
 static KEYS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 
@@ -25,7 +27,7 @@ pub fn link(url: &str) -> String {
 }
 
 /// An error as a log shows it. Servers name chats and addresses in theirs, and a parser quotes the
-/// text it could not read.
+/// text it could not read. A path names a file the user or a friend named.
 pub fn scrub(error: impl Display) -> String {
     let text = error.to_string();
     // To the last quote: what is quoted can hold quotes of its own.
@@ -34,7 +36,38 @@ pub fn scrub(error: impl Display) -> String {
         (Some(from), _) => format!("{}\"..", &text[..from]),
         _ => text,
     };
+    let text = scrub_paths(&text);
     scrub_phones(&text.split_inclusive(char::is_whitespace).map(scrub_word).collect::<String>())
+}
+
+/// Leaves `[path]` of each path from a root, with the extension of its file. A file's name can hold
+/// spaces and colons, so a path lasts to the last colon that a reason can follow, or to the end.
+fn scrub_paths(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = path_start(rest) {
+        let tail = &rest[start..];
+        let end = tail.rfind(": ").filter(|colon| extension(&tail[colon + 2..]).is_empty()).unwrap_or(tail.len());
+        out.push_str(&rest[..start]);
+        out.push_str("[path]");
+        out.push_str(extension(&tail[..end]));
+        rest = &tail[end..];
+    }
+    out + rest
+}
+
+fn path_start(text: &str) -> Option<usize> {
+    static PATH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:^|[^\w/.~%-])(file:/|~?/[^\s/]|[a-z]:[\\/][^/]|\\\\\w)").expect("a pattern")
+    });
+    Some(PATH.captures(text)?.get(1)?.start())
+}
+
+/// `.caf` of what ends in it, with whatever closes the path after it left out.
+fn extension(path: &str) -> &str {
+    static EXTENSION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[^\s./\\](\.[A-Za-z0-9]{1,5})[^\w./\\]*$").expect("a pattern"));
+    EXTENSION.captures(path).and_then(|found| found.get(1)).map_or("", |extension| extension.as_str())
 }
 
 fn scrub_word(word: &str) -> String {
@@ -111,6 +144,26 @@ mod tests {
         assert_eq!(scrub("cut short: \"see you at"), "cut short: \"..");
     }
 
+    #[test]
+    fn a_path_leaves_only_its_extension() {
+        for (error, wanted) in [
+            ("/home/ana/Music/our song.caf: no decoder", "[path].caf: no decoder"),
+            ("/home/ana/Take 2: final.caf: no decoder", "[path].caf: no decoder"),
+            ("/home/ana/Take 2: final.caf", "[path].caf"),
+            ("could not open '/tmp/a b/c.mp4'", "could not open '[path].mp4"),
+            ("copy (~/our song.m4a): denied", "copy ([path].m4a: denied"),
+            (r"C:\Users\Ana\our song.caf: denied", "[path].caf: denied"),
+            (r"\\nas\Ana\our song.caf: denied", "[path].caf: denied"),
+            ("path=/home/ana/notes", "path=[path]"),
+            ("path:/home/ana/notes", "path:[path]"),
+            ("file:///home/ana/our song.caf: gone", "[path].caf: gone"),
+            ("/home/ana/a.jpg: /home/ana/b.png: denied", "[path].png: denied"),
+        ] {
+            assert_eq!(scrub(error), wanted);
+        }
+        assert!(!scrub("cannot read /home/ana/a \"song\" of ours.caf").contains("ana"));
+    }
+
     /// A log line formats an error through `scrub` or not at all.
     #[test]
     fn no_log_line_has_an_error_as_it_came() {
@@ -149,6 +202,9 @@ mod tests {
             "Request failed (status 502)",
             "tcp connect error: 192.168.100.200:12345 refused",
             "took 1200 ms, + 3 more",
+            "agent: findmy/stream returned 502",
+            "no such file: chat.db",
+            "image/heic and/or audio/x-caf (os error 2)",
         ] {
             assert_eq!(scrub(error), error);
         }
