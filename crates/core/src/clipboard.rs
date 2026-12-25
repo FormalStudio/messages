@@ -213,14 +213,14 @@ pub async fn copy_text(text: &str) {
         {
             Ok(child) => child,
             Err(error) => {
-                tracing::error!("clipboard: {error}");
+                tracing::error!("clipboard: {}", crate::private::scrub(error));
                 return;
             }
         };
         if let Some(mut stdin) = child.stdin.take() {
             use tokio::io::AsyncWriteExt;
             if let Err(error) = stdin.write_all(text.as_bytes()).await {
-                tracing::error!("clipboard: {error}");
+                tracing::error!("clipboard: {}", crate::private::scrub(error));
             }
             drop(stdin);
         }

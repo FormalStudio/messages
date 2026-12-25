@@ -95,7 +95,7 @@ fn post(incoming: &Incoming, cx: &mut App) {
         .action("open", "Open");
     nd::system::spawn(nd::system::system().notifications().show(notification), |shown, _| {
         if let Err(error) = shown {
-            tracing::warn!("notification: {error}");
+            tracing::warn!("notification: {}", messages_core::private::scrub(error));
         }
     });
 }
@@ -148,7 +148,7 @@ fn draw_tray(unread: Unread) {
     }
     nd::system::spawn(system.tray().set(tray), |set, _| {
         if let Err(error) = set {
-            tracing::warn!("tray: {error}");
+            tracing::warn!("tray: {}", messages_core::private::scrub(error));
         }
     });
 }

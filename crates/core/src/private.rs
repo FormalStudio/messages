@@ -111,6 +111,38 @@ mod tests {
         assert_eq!(scrub("cut short: \"see you at"), "cut short: \"..");
     }
 
+    /// A log line formats an error through `scrub` or not at all.
+    #[test]
+    fn no_log_line_has_an_error_as_it_came() {
+        fn sources(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    sources(&path, found);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    found.push(path);
+                }
+            }
+        }
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut files = Vec::new();
+        for name in ["core", "desktop", "mcp"] {
+            sources(&crates.join(name).join("src"), &mut files);
+        }
+        let log = regex::Regex::new(r"(?s)tracing::(?:error|warn|info|debug|trace)!\((.*?)\);?\n").unwrap();
+        let raw = regex::Regex::new(r"\{(?:error|err|e|why|reason)\b|[%?](?:error|err|e)\b").unwrap();
+        let bare = regex::Regex::new(r",\s*&?(?:error|err|e|why|reason)\s*[,)]?\s*$").unwrap();
+        let mut lines = 0;
+        for file in files {
+            for line in log.captures_iter(&std::fs::read_to_string(&file).unwrap()) {
+                lines += 1;
+                let said = line[1].replace("format_args!(\"{error:?}\")", "");
+                assert!(!raw.is_match(&said) && !bare.is_match(&said), "{}: {}", file.display(), &line[0]);
+            }
+        }
+        assert!(lines > 30, "the log lines were found");
+    }
+
     #[test]
     fn what_names_nobody_stays() {
         for error in [

@@ -801,7 +801,7 @@ impl Inner {
         }
         .await;
         if let Err(error) = &written {
-            tracing::warn!("group photos: {error}");
+            tracing::warn!("group photos: {}", scrub(error));
         }
         *self.icons_doubted.lock() = Some(written.unwrap_or_else(|_| SystemTime::now()));
         self.icons.lock().clear();

@@ -140,7 +140,7 @@ impl Inner {
                 let inner = self.clone();
                 tokio::spawn(async move {
                     if let Err(error) = inner.refresh_contacts().await {
-                        tracing::warn!("contacts: {error}");
+                        tracing::warn!("contacts: {}", crate::private::scrub(error));
                     }
                 });
             }
@@ -174,7 +174,7 @@ pub(super) async fn run(inner: Weak<Inner>, opened: Opened) {
                     error
                 }
             };
-            tracing::info!("Petrel: the stream ended: {error}");
+            tracing::info!("Petrel: the stream ended: {}", crate::private::scrub(&error));
             inner.emit(TransportEvent::Connection { status: ConnectionStatus::Offline, error: Some(error) });
         }
         tokio::time::sleep(wait).await;

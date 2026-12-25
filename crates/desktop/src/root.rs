@@ -751,7 +751,7 @@ impl Root {
 fn save(update: impl FnOnce(&mut Config) + Send + 'static) {
     tokio::spawn(async move {
         if let Err(error) = messages_core::config::save_config(update).await {
-            tracing::warn!("config: not saved: {error}");
+            tracing::warn!("config: not saved: {}", scrub(error));
         }
     });
 }

@@ -22,7 +22,7 @@ pub fn open_external(target: &str) {
         Ok(mut child) => {
             std::thread::spawn(move || child.wait());
         }
-        Err(error) => tracing::error!("open: {error}"),
+        Err(error) => tracing::error!("open: {}", crate::private::scrub(error)),
     }
 }
 

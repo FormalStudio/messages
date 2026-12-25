@@ -1291,7 +1291,7 @@ impl MessagesStore {
     async fn restore(&self) -> bool {
         let cached = match &self.inner.options.cache {
             Some(cache) => cache.load().await.unwrap_or_else(|error| {
-                tracing::warn!("cache: {error}");
+                tracing::warn!("cache: {}", scrub(error));
                 self.inner.set_error(CACHE_UNREADABLE.to_owned());
                 None
             }),
@@ -1340,11 +1340,11 @@ impl MessagesStore {
             if let Some(table) = table {
                 match table.latest_row().await {
                     Ok(latest) => self.follow_from(latest),
-                    Err(error) => tracing::warn!("cursor: {error}"),
+                    Err(error) => tracing::warn!("cursor: {}", scrub(error)),
                 }
             }
             if let Err(error) = self.refresh_chats().await {
-                tracing::warn!("chats: {error}");
+                tracing::warn!("chats: {}", scrub(error));
             }
             self.inner.private.lock().caught_up = true;
         }
@@ -1680,7 +1680,7 @@ impl MessagesStore {
             match result {
                 Ok(()) => delay = 1000,
                 Err(AgentError::StreamUnsupported) => return,
-                Err(error) => tracing::warn!("findmy: {error}"),
+                Err(error) => tracing::warn!("findmy: {}", scrub(error)),
             }
             self.pause(delay).await;
             delay = (delay * 2).min(LOCATIONS_STREAM_RETRY_MAX_MS);
@@ -1712,7 +1712,7 @@ impl MessagesStore {
             }
             Err(error) => {
                 // Quiet: a Mac with no agent running, or one that's asleep, is a normal state.
-                tracing::warn!("findmy: {error}");
+                tracing::warn!("findmy: {}", scrub(error));
                 self.inner.update(|state, events| {
                     if state.find_my != FindMyState::Unavailable {
                         state.find_my = FindMyState::Unavailable;
@@ -1759,7 +1759,7 @@ impl MessagesStore {
             }),
             // A failure waits out the TTL like an answer does: retrying every pass
             // floods a helper that is already failing, and every call queues behind it.
-            Err(error) => tracing::debug!("focus: {error}"),
+            Err(error) => tracing::debug!("focus: {}", scrub(error)),
         }
         true
     }
@@ -2041,7 +2041,7 @@ impl MessagesStore {
             private.reconciling = true;
         }
         if let Err(error) = self.new_rows().await {
-            tracing::debug!("catch up: {error}");
+            tracing::debug!("catch up: {}", scrub(error));
         }
         let reconnected = {
             let mut private = self.inner.private.lock();
@@ -2063,7 +2063,7 @@ impl MessagesStore {
         let started_at = now_ms();
         let outcome = self.reconcile_pass(started_at).await;
         if let Err(error) = &outcome {
-            tracing::warn!("reconcile: {error}");
+            tracing::warn!("reconcile: {}", scrub(error));
         }
         self.note_reconcile(outcome.is_ok());
         self.inner.private.lock().reconciling = false;
@@ -2107,7 +2107,7 @@ impl MessagesStore {
         let store = self.clone();
         self.spawn(async move {
             if let Err(error) = store.inner.transport.refresh_contacts().await {
-                tracing::warn!("contacts: {error}");
+                tracing::warn!("contacts: {}", scrub(error));
             }
         });
         // A stream brings the chats, and every row of a thread that was paged.
@@ -2164,7 +2164,7 @@ impl MessagesStore {
             let found = match self.inner.transport.messages_by_guid(guids).await {
                 Ok(found) => found,
                 Err(error) => {
-                    tracing::warn!("attachments: {error}");
+                    tracing::warn!("attachments: {}", scrub(&error));
                     // Refused for something in this batch, or no answer at all: that is for a later pass.
                     if matches!(error, TransportError::Server { .. }) {
                         continue;
@@ -2536,7 +2536,7 @@ impl MessagesStore {
                     push_event(events, StoreEvent::Scheduled);
                 }
             }),
-            Err(error) => tracing::warn!("scheduled: {error}"),
+            Err(error) => tracing::warn!("scheduled: {}", scrub(error)),
         }
     }
 
@@ -3324,10 +3324,10 @@ impl MessagesStore {
             Ok(sent) => self.settle_send(begun, sent),
             Err(TransportError::Unsent(error)) => self.conclude(begun, SendState::never_left(error)),
             Err(TransportError::Unconfirmed(error)) => {
-                tracing::warn!("outbox: {error}");
+                tracing::warn!("outbox: {}", scrub(error));
                 self.conclude(begun, SendState::Unconfirmed);
             }
-            Err(error) if may_have_arrived(&error) => tracing::warn!("outbox: {error}"),
+            Err(error) if may_have_arrived(&error) => tracing::warn!("outbox: {}", scrub(error)),
             Err(error) => self.conclude(begun, SendState::Failed { error: error.to_string(), attempted: true }),
         }
     }
@@ -3885,7 +3885,7 @@ impl MessagesStore {
         }
         match answer {
             Ok(shared) => self.apply_shared_prefs(shared),
-            Err(error) => tracing::warn!("prefs: {error}"),
+            Err(error) => tracing::warn!("prefs: {}", scrub(error)),
         }
     }
 
@@ -4487,7 +4487,7 @@ impl Inner {
     /// `save` where a disk that lags behind cannot make a send go twice.
     async fn save_or_retry(&self) {
         if let Err(error) = self.save().await {
-            tracing::warn!("outbox: {error}");
+            tracing::warn!("outbox: {}", scrub(error));
             self.schedule_cache();
         }
     }

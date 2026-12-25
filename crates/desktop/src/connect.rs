@@ -90,8 +90,8 @@ pub fn keep_link(server: ServerConfig, cx: &mut App) {
         }),
         move |saved, _| match saved.map(|_| handle.set("server_url", &server.url)) {
             Ok(Ok(_)) => {}
-            Ok(Err(error)) => tracing::warn!("settings: {error:?}"),
-            Err(error) => tracing::warn!("config: not saved: {error}"),
+            Ok(Err(error)) => tracing::warn!("settings: {}", messages_core::private::scrub(format_args!("{error:?}"))),
+            Err(error) => tracing::warn!("config: not saved: {}", messages_core::private::scrub(error)),
         },
     );
 }
@@ -102,7 +102,7 @@ pub fn connect(url: String, password: String, demo: bool, cx: &mut App) {
     if let Some(handle) = crate::settings::handle(cx) {
         let written = if demo { handle.set("demo", &true) } else { handle.set("server_url", &url) };
         if let Err(error) = written {
-            tracing::warn!("settings: {error:?}");
+            tracing::warn!("settings: {}", messages_core::private::scrub(format_args!("{error:?}")));
         }
         if !demo && handle.get().demo {
             let _ = handle.set("demo", &false);

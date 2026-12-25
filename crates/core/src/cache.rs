@@ -179,7 +179,7 @@ impl StateCache {
             linked
         };
         if let Err(error) = tokio::task::spawn_blocking(link).await.map_err(std::io::Error::other).flatten() {
-            tracing::warn!("cache: {error}");
+            tracing::warn!("cache: {}", crate::private::scrub(error));
         }
     }
 
@@ -231,7 +231,7 @@ async fn flush(shared: &Arc<Shared>) {
         return;
     };
     if let Err(error) = write_out(shared, snapshot, false).await {
-        tracing::warn!("cache: {error}");
+        tracing::warn!("cache: {}", crate::private::scrub(error));
     }
 }
 

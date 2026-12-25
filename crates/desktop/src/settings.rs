@@ -84,7 +84,7 @@ impl MessagesSettings {
             match token {
                 Ok(token) => config.agent = Some(AgentConfig { url: url.to_owned(), token }),
                 Err(error) => {
-                    tracing::warn!("the Mac agent is off: {error}");
+                    tracing::warn!("the Mac agent is off: {}", messages_core::private::scrub(&error));
                     problem = Some(format!("The Mac agent is off: {error}."));
                 }
             }
@@ -167,7 +167,7 @@ pub fn install(cx: &mut App) {
     let handle = match SettingsHandle::<MessagesSettings>::load(options()) {
         Ok(handle) => handle,
         Err(error) => {
-            tracing::warn!("settings: {error}");
+            tracing::warn!("settings: {}", messages_core::private::scrub(error));
             let empty = tempdir_options();
             SettingsHandle::load(empty).expect("default settings load")
         }

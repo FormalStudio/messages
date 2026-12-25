@@ -22,7 +22,7 @@ pub fn run() {
         return;
     }
     if let Err(error) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&toml, text)) {
-        tracing::warn!("migrate: writing {}: {error}", toml.display());
+        tracing::warn!("migrate: writing {}: {}", toml.display(), messages_core::private::scrub(&error));
         return;
     }
     tracing::info!("migrate: settings of {OLD_ID} moved to {}", toml.display());

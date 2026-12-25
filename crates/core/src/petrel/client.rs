@@ -259,7 +259,7 @@ impl Inner {
         match answer(self.request(Method::GET, path, query)).await {
             Ok(bytes) => self.pictures.put(name, bytes).await,
             Err(error) => {
-                tracing::debug!("photo: {error}");
+                tracing::debug!("photo: {}", crate::private::scrub(error));
                 self.pictures.asked.lock().remove(name);
                 None
             }
@@ -493,7 +493,7 @@ impl Transport for PetrelTransport {
         // Beside the rest where there are names already.
         let names = async {
             if nameless && let Err(error) = inner.refresh_contacts().await {
-                tracing::warn!("contacts: {error}");
+                tracing::warn!("contacts: {}", crate::private::scrub(error));
             }
         };
         let (opened, ()) = tokio::join!(inner.open(), names);

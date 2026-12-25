@@ -104,7 +104,7 @@ pub fn claim_instance() -> Option<Claim> {
         Ok(nd_ipc::instance::Instance::Primary(primary)) => Some(Claim::Primary(primary)),
         Ok(nd_ipc::instance::Instance::Forwarded) => Some(Claim::Forwarded),
         Err(error) => {
-            tracing::warn!("single instance: {error}");
+            tracing::warn!("single instance: {}", messages_core::private::scrub(error));
             None
         }
     }

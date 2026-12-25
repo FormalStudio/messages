@@ -231,7 +231,9 @@ impl MacAgentClient {
                             return Ok(());
                         }
                     }
-                    Err(error) => tracing::error!("agent: unreadable Find My snapshot: {error}"),
+                    Err(error) => {
+                        tracing::error!("agent: unreadable Find My snapshot: {}", crate::private::scrub(error))
+                    }
                 }
             }
         }
