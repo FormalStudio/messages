@@ -350,7 +350,7 @@ conversation and a video plays at once. Fix the window itself in NativeDesktop, 
 decodes video through Media Foundation on Windows and GStreamer on Linux (nd loads it
 with dlopen; the package wraps the binary with `GST_PLUGIN_SYSTEM_PATH_1_0` for base, good and
 libav, and the nd dev shell provides the same set). macOS opens Quick Look instead. A file the
-platform cannot decode stays in the window with the reason and the Open button: never open one
+platform cannot decode stays in the window as its icon and name, with the Open button: never open one
 unasked, its sender chose its name. `crates/core/src/video.rs`, the
 ffmpeg player the GPUI client used, is not wired into the nd port.
 

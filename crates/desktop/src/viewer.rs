@@ -92,7 +92,7 @@ impl Viewer {
                 OPEN => self.on(item, cx, |thread, item, _, cx| thread.open_attachment(item, cx)),
                 _ => {}
             },
-            // The window says why and has its Open button. Opening the file is the user's call: its
+            // The window keeps its name and its Open button. Opening the file is the user's call: its
             // sender chose the name, and with it the program that would run.
             Event::CannotPlay(_) => {}
             // It arrives late: the window may show something again by now.
