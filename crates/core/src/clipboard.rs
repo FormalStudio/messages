@@ -283,71 +283,51 @@ const ENCODE_URI_SAFE: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'#');
 
 #[cfg(all(unix, not(target_os = "macos")))]
-async fn linux_copy_file(source: &Path, mime: &str) {
-    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+async fn linux_copy_file(source: &Path, mime: &str) -> io::Result<()> {
+    let program = if std::env::var_os("WAYLAND_DISPLAY").is_some() { "wl-copy" } else { "xclip" };
+    copy_file_with(program, source, mime).await
+}
+
+/// Hands the picture, or the address of any other file, to `program`: `wl-copy`, or else `xclip`.
+#[cfg(all(unix, not(target_os = "macos")))]
+async fn copy_file_with(program: &str, source: &Path, mime: &str) -> io::Result<()> {
+    use tokio::io::AsyncWriteExt;
     let png = if mime.starts_with("image/") { png_for(source, mime).await } else { None };
-    let mime_type = if png.is_some() {
-        "image/png".to_owned()
-    } else if mime.starts_with("image/") {
-        mime.to_owned()
-    } else {
-        "text/uri-list".to_owned()
+    let picture = mime.starts_with("image/").then(|| png.as_deref().unwrap_or(source));
+    let kind = match picture {
+        Some(_) if png.is_some() => "image/png",
+        Some(_) => mime,
+        None => "text/uri-list",
     };
-
-    if mime_type == "text/uri-list" {
-        let command = if wayland {
-            vec!["wl-copy", "--type", &mime_type]
-        } else {
-            vec!["xclip", "-selection", "clipboard", "-t", &mime_type]
-        };
-        let mut child = match Command::new(command[0])
-            .args(&command[1..])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(child) => child,
-            Err(error) => {
-                tracing::error!("clipboard: {error}");
-                return;
-            }
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            use tokio::io::AsyncWriteExt;
-            let encoded = utf8_percent_encode(&source.to_string_lossy(), ENCODE_URI_SAFE).to_string();
-            let _ = stdin.write_all(format!("file://{encoded}\r\n").as_bytes()).await;
-            drop(stdin);
-        }
-        let _ = child.wait().await;
-        return;
+    let input = match picture {
+        Some(picture) => Stdio::from(std::fs::File::open(picture)?),
+        None => Stdio::piped(),
+    };
+    let mut command = Command::new(program);
+    if program.ends_with("wl-copy") {
+        command.args(["--type", kind]);
+    } else {
+        command.args(["-selection", "clipboard", "-t", kind]);
     }
-
-    let file_path = png.unwrap_or_else(|| source.to_path_buf());
-    let file = match std::fs::File::open(&file_path) {
-        Ok(file) => file,
-        Err(error) => {
-            tracing::error!("clipboard: {error}");
-            return;
+    let started = command.stdin(input).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let mut child = started.map_err(|error| io::Error::new(error.kind(), format!("{program}: {error}")))?;
+    let written = match child.stdin.take() {
+        Some(mut stdin) => {
+            let address = utf8_percent_encode(&source.to_string_lossy(), ENCODE_URI_SAFE).to_string();
+            stdin.write_all(format!("file://{address}\r\n").as_bytes()).await
         }
+        None => Ok(()),
     };
-    let command = if wayland {
-        vec!["wl-copy", "--type", &mime_type]
-    } else {
-        vec!["xclip", "-selection", "clipboard", "-t", &mime_type]
-    };
-    let _ = Command::new(command[0])
-        .args(&command[1..])
-        .stdin(Stdio::from(file))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await;
+    let status = child.wait().await?;
+    if !status.success() {
+        return Err(io::Error::other(format!("{program} failed ({status})")));
+    }
+    written
 }
 
 /// An image goes on as the bitmap plus the file, so a browser pastes the picture and Finder pastes the file.
 #[cfg(target_os = "macos")]
-async fn mac_copy_file(source: &Path, mime: &str) {
+async fn mac_copy_file(source: &Path, mime: &str) -> io::Result<()> {
     let image_line = if mime.starts_with("image/") {
         format!(
             "const image = $.NSImage.alloc.initWithContentsOfFile({0})\nif (!image.isNil()) items.addObject(image)",
@@ -357,10 +337,10 @@ async fn mac_copy_file(source: &Path, mime: &str) {
         String::new()
     };
     let script = format!(
-        "ObjC.import('AppKit')\nconst pb = $.NSPasteboard.generalPasteboard\npb.clearContents\nconst items = $.NSMutableArray.alloc.init\n{image_line}\nitems.addObject($.NSURL.fileURLWithPath({0}))\npb.writeObjects(items)\n",
+        "ObjC.import('AppKit')\nconst pb = $.NSPasteboard.generalPasteboard\npb.clearContents\nconst items = $.NSMutableArray.alloc.init\n{image_line}\nitems.addObject($.NSURL.fileURLWithPath({0}))\nif (!pb.writeObjects(items)) throw new Error('not written')\n",
         serde_json::to_string(&source.to_string_lossy()).unwrap_or_default()
     );
-    let _ = Command::new("osascript")
+    let status = Command::new("osascript")
         .arg("-l")
         .arg("JavaScript")
         .arg("-e")
@@ -368,12 +348,13 @@ async fn mac_copy_file(source: &Path, mime: &str) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .await;
+        .await?;
+    if status.success() { Ok(()) } else { Err(io::Error::other(format!("osascript failed ({status})"))) }
 }
 
 /// Same pairing as macOS: the bitmap for whatever pastes pictures, the file drop for Explorer.
 #[cfg(windows)]
-async fn windows_copy_file(source: &Path, mime: &str) {
+async fn windows_copy_file(source: &Path, mime: &str) -> io::Result<()> {
     let script = "Add-Type -AssemblyName System.Windows.Forms, System.Drawing\n\
 $data = New-Object Windows.Forms.DataObject\n\
 if ($env:MESSAGES_IMAGE -eq '1') { try { $data.SetImage([Drawing.Image]::FromFile($env:MESSAGES_SOURCE)) } catch {} }\n\
@@ -387,22 +368,23 @@ $data.SetFileDropList($files)\n\
     ]
     .into_iter()
     .collect();
-    let _ = crate::windows::powershell(script, &env).await;
+    let ran = crate::windows::powershell(script, &env).await;
+    ran.map(drop).ok_or_else(|| io::Error::other("PowerShell could not set the clipboard"))
 }
 
 /// Puts a file from the attachment cache on the clipboard: an image as an image, anything else as a file.
-pub async fn copy_file(source: &Path, mime: &str) {
+pub async fn copy_file(source: &Path, mime: &str) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
-        mac_copy_file(source, mime).await;
+        mac_copy_file(source, mime).await
     }
     #[cfg(windows)]
     {
-        windows_copy_file(source, mime).await;
+        windows_copy_file(source, mime).await
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        linux_copy_file(source, mime).await;
+        linux_copy_file(source, mime).await
     }
 }
 
@@ -486,5 +468,22 @@ mod tests {
     #[test]
     fn drops_file_uri_entries_whose_path_does_not_exist() {
         assert!(parse_uri_list("file:///no/such/file-xyz.jpg\n").is_empty());
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn a_copy_that_did_not_work_says_so() {
+        let dir = std::env::temp_dir().join(format!("messages-copy-{}-{}", std::process::id(), fastrand::u64(..)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (picture, file) = (dir.join("a.png"), dir.join("a.pdf"));
+        std::fs::write(&picture, b"picture").unwrap();
+        std::fs::write(&file, b"file").unwrap();
+        for (source, mime) in [(&picture, "image/png"), (&file, "application/pdf")] {
+            assert!(copy_file_with("false", source, mime).await.is_err(), "{mime}: it failed");
+            assert!(copy_file_with("no-such-program", source, mime).await.is_err(), "{mime}: it is not there");
+        }
+        assert!(copy_file_with("true", &picture, "image/png").await.is_ok());
+        assert!(copy_file_with("true", &dir.join("gone.png"), "image/png").await.is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

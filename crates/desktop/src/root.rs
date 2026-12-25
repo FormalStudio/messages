@@ -539,18 +539,18 @@ impl Root {
         }))
         .on_action(cx.listener(|this, OpenAttachment(r): &OpenAttachment, _, cx| {
             if this.has_attachment(r) {
-                this.thread.update(cx, |thread, cx| thread.open_attachment(r, cx));
+                this.thread.update(cx, |thread, cx| thread.open_attachment(r, cx, |_, _| {}));
             }
         }))
         .on_action(cx.listener(|this, SaveAttachment(r): &SaveAttachment, window, cx| {
             if this.has_attachment(r) {
                 let window = window.id();
-                this.thread.update(cx, |thread, cx| thread.save_attachment(r, window, cx));
+                this.thread.update(cx, |thread, cx| thread.save_attachment(r, window, cx, |_, _| {}));
             }
         }))
         .on_action(cx.listener(|this, CopyAttachment(r): &CopyAttachment, _, cx| {
             if this.has_attachment(r) {
-                this.thread.update(cx, |thread, cx| thread.copy_attachment(r, cx, |_| {}));
+                this.thread.update(cx, |thread, cx| thread.copy_attachment(r, cx, |_, _| {}));
             }
         }))
         .on_action(cx.listener(|this, CopyAttachmentName(r): &CopyAttachmentName, _, _| {

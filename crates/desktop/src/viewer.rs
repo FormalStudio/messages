@@ -10,7 +10,7 @@ use nd::preview::{COPY, Event, Form, ItemAction, OPEN, Preview as View, SAVE};
 use crate::actions::AttachmentRef;
 use crate::bridge;
 use crate::previews::{Preview, PreviewContent, previews};
-use crate::thread::Thread;
+use crate::thread::{Done, Thread};
 
 pub struct Viewer {
     view: Entity<View>,
@@ -77,19 +77,21 @@ impl Viewer {
             Event::Retry(id) => self.on(id, cx, |thread, item, _, cx| thread.download(item, cx)),
             Event::Action { item, action } => match action.as_ref() {
                 COPY => {
-                    let view = self.view.downgrade();
-                    self.on(item, cx, |thread, item, _, cx| {
-                        thread.copy_attachment(item, cx, move |cx| {
-                            view.update(cx, |view, cx| view.confirm(COPY, "Copied", cx));
-                        });
+                    let done = self.says(COPY, item, Some("Copied"));
+                    self.on(item, cx, |thread, item, _, cx| thread.copy_attachment(item, cx, done));
+                }
+                SAVE => {
+                    let done = self.says(SAVE, item, None);
+                    self.on(item, cx, |thread, item, window, cx| {
+                        if let Some(window) = window {
+                            thread.save_attachment(item, window, cx, done);
+                        }
                     });
                 }
-                SAVE => self.on(item, cx, |thread, item, window, cx| {
-                    if let Some(window) = window {
-                        thread.save_attachment(item, window, cx);
-                    }
-                }),
-                OPEN => self.on(item, cx, |thread, item, _, cx| thread.open_attachment(item, cx)),
+                OPEN => {
+                    let done = self.says(OPEN, item, None);
+                    self.on(item, cx, |thread, item, _, cx| thread.open_attachment(item, cx, done));
+                }
                 _ => {}
             },
             // The window keeps its name and its Open button. Opening the file is the user's call: its
@@ -102,6 +104,29 @@ impl Viewer {
                 self.items.clear();
             }
             Event::Close => {}
+        }
+    }
+
+    /// Says in the window how `action` went for `item`, while that is still what it shows: that it
+    /// failed and why, or `worked`.
+    fn says(
+        &self,
+        action: &'static str,
+        item: &str,
+        worked: Option<&'static str>,
+    ) -> impl FnOnce(Done, &mut App) + 'static {
+        let (view, item) = (self.view.downgrade(), item.to_owned());
+        move |done, cx| {
+            view.update(cx, |view, cx| {
+                if view.current().is_none_or(|current| current.id != item) {
+                    return;
+                }
+                match (done, worked) {
+                    (Err(error), _) => view.fail(action, error, cx),
+                    (Ok(()), Some(label)) => view.confirm(action, label, cx),
+                    (Ok(()), None) => {}
+                }
+            });
         }
     }
 
@@ -275,6 +300,39 @@ mod tests {
         fixture.app.run_until_idle();
         assert_eq!(fixture.current().unwrap().0, REMOTE);
         assert!(fixture.window().is_some());
+    }
+
+    #[test]
+    fn what_failed_is_said_in_the_window() {
+        let mut fixture = Fixture::new();
+        fixture.show(REMOTE);
+        fixture.until_here(REMOTE);
+        let window = fixture.window().unwrap();
+        let said = |fixture: &Fixture| {
+            let tree = fixture.app.semantic_window(window).unwrap();
+            tree.root.iter().any(|node| node.test_id.as_deref() == Some("nd-preview-failed"))
+        };
+        let opened = |fixture: &mut Fixture, outcome: Done| {
+            let done = fixture.viewer.read(&fixture.app).says(OPEN, REMOTE, None);
+            let thread = fixture.thread.clone();
+            thread.update(&mut fixture.app, |thread, cx| thread.report(REMOTE.into(), outcome, cx, done));
+            fixture.app.run_until_idle();
+        };
+        opened(&mut fixture, Ok(()));
+        assert!(!said(&fixture));
+        opened(&mut fixture, Err("Could not open: no app".into()));
+        assert!(said(&fixture));
+        assert!(fixture.thread.read(&fixture.app).media().errors.contains_key(REMOTE), "and on the bubble");
+
+        // Of another item than the one shown, only its bubble says it.
+        fixture.press("left");
+        assert!(!said(&fixture));
+        for (item, shown) in [(REMOTE, false), (HERE, true)] {
+            let done = fixture.viewer.read(&fixture.app).says(SAVE, item, None);
+            done(Err("Could not save: no space".into()), &mut fixture.app);
+            fixture.app.run_until_idle();
+            assert_eq!(said(&fixture), shown, "{item}");
+        }
     }
 
     #[test]

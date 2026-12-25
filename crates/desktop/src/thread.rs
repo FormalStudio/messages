@@ -48,6 +48,9 @@ pub struct Assistant {
     pub language: String,
 }
 
+/// How something done with an attachment went, with what to tell the user when it failed.
+pub type Done = Result<(), String>;
+
 /// One list row.
 #[derive(Clone)]
 pub enum Slot {
@@ -506,7 +509,27 @@ impl Thread {
         cx.notify();
     }
 
-    pub fn open_attachment(&mut self, reference: &AttachmentRef, cx: &mut Context<Self>) {
+    /// Shows on the attachment that something done with it failed, and tells who asked for it.
+    pub fn report(&mut self, guid: String, outcome: Done, cx: &mut Context<Self>, done: impl FnOnce(Done, &mut App)) {
+        match &outcome {
+            Ok(()) => {
+                if self.media.errors.remove(&guid).is_some() {
+                    cx.notify();
+                }
+            }
+            Err(error) => self.attachment_error(guid, error.clone(), cx),
+        }
+        done(outcome, cx);
+    }
+
+    /// Opens the attachment in its app. `done` hears whether that worked, once the file is here: a
+    /// download that failed shows on the attachment.
+    pub fn open_attachment(
+        &mut self,
+        reference: &AttachmentRef,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(Done, &mut App) + 'static,
+    ) {
         let audio = bridge::store(cx).is_some_and(|store| {
             store.state().find_message(&reference.at.chat, &reference.at.message).is_some_and(|m| {
                 m.attachments.iter().any(|a| a.guid == reference.attachment && message::kind_of(m, a) == Kind::Audio)
@@ -518,14 +541,20 @@ impl Thread {
         }
         let guid = reference.attachment.clone();
         self.with_local(reference, cx, move |this, path, _, cx| {
-            if let Err(error) = nd::system::open_path(&path) {
-                this.attachment_error(guid, format!("Could not open: {error}"), cx);
-            }
+            let opened = this.system.shell().open_path(&path).map_err(|error| format!("Could not open: {error}"));
+            this.report(guid, opened, cx, done);
         });
     }
 
     /// Copies the attachment where the user picks, downloading it first when it is not here.
-    pub fn save_attachment(&mut self, reference: &AttachmentRef, window: WindowId, cx: &mut Context<Self>) {
+    /// `done` as for [`Self::open_attachment`], and not at all when nothing is picked.
+    pub fn save_attachment(
+        &mut self,
+        reference: &AttachmentRef,
+        window: WindowId,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(Done, &mut App) + 'static,
+    ) {
         let Some(name) = bridge::store(cx).and_then(|store| {
             store
                 .state()
@@ -546,9 +575,8 @@ impl Thread {
                         cx.weak_entity(),
                         async move { std::fs::copy(&from, &to).map(drop) },
                         move |this, copied, cx| {
-                            if let Err(error) = copied {
-                                this.attachment_error(guid, format!("Could not save: {error}"), cx);
-                            }
+                            let saved = copied.map_err(|error| format!("Could not save: {error}"));
+                            this.report(guid, saved, cx, done);
                         },
                     );
                 });
@@ -618,13 +646,19 @@ impl Thread {
         &mut self,
         reference: &AttachmentRef,
         cx: &mut Context<Self>,
-        copied: impl FnOnce(&mut App) + 'static,
+        done: impl FnOnce(Done, &mut App) + 'static,
     ) {
-        self.with_local(reference, cx, |_, path, mime, _| {
+        let guid = reference.attachment.clone();
+        self.with_local(reference, cx, |_, path, mime, cx| {
             let mime = if mime.is_empty() { mime_guess(&path) } else { mime };
-            crate::rt::spawn(async move { messages_core::clipboard::copy_file(&path, &mime).await }, move |(), cx| {
-                copied(cx)
-            });
+            crate::rt::spawn_for(
+                cx.weak_entity(),
+                async move { messages_core::clipboard::copy_file(&path, &mime).await },
+                move |this, copied, cx| {
+                    let copied = copied.map_err(|error| format!("Could not copy: {error}"));
+                    this.report(guid, copied, cx, done);
+                },
+            );
         });
     }
 
@@ -692,7 +726,7 @@ impl Thread {
             .find_message(&reference.at.chat, &reference.at.message)
             .is_some_and(|m| m.attachments.iter().any(|a| a.guid == reference.attachment && crate::previews::shows(a)));
         if !shown {
-            self.open_attachment(reference, cx);
+            self.open_attachment(reference, cx, |_, _| {});
             return;
         }
         let viewer = self.viewer.get_or_insert_with(|| cx.new(crate::viewer::Viewer::new)).clone();
