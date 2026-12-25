@@ -56,8 +56,11 @@ fn people(chat: &Chat, handles: &[Handle]) -> Vec<(Handle, Vec<String>)> {
         .unwrap_or_default()
 }
 
+/// An attachment and the message it came with.
+type Sent = (Arc<Message>, Attachment);
+
 /// Pictures first, newest first, then everything else that is not a sticker.
-fn gallery_items(messages: &[Arc<Message>]) -> (Vec<(Arc<Message>, Attachment)>, Vec<(Arc<Message>, Attachment)>) {
+fn gallery_items(messages: &[Arc<Message>]) -> (Vec<Sent>, Vec<Sent>) {
     let mut images = Vec::new();
     let mut files = Vec::new();
     for message in messages.iter().rev() {

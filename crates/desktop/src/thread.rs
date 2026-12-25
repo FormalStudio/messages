@@ -51,7 +51,7 @@ pub struct Assistant {
 #[derive(Clone)]
 pub enum Slot {
     Caption { text: String, strong: usize },
-    Message { data: MessageRowData, props: RowProps },
+    Message { data: MessageRowData, props: Box<RowProps> },
     Typing,
 }
 
@@ -373,7 +373,7 @@ impl Thread {
                         translation: self.translations.get(&message.guid).cloned(),
                         hovered: self.hovered.as_deref() == Some(data.key.as_str()),
                     };
-                    (data.key.clone(), Slot::Message { data: data.clone(), props })
+                    (data.key.clone(), Slot::Message { data: data.clone(), props: Box::new(props) })
                 }
             })
             .collect()
@@ -1096,7 +1096,7 @@ mod tests {
                     translation: None,
                     hovered: false,
                 };
-                version(&Slot::Message { data, props }, &Media::default())
+                version(&Slot::Message { data, props: Box::new(props) }, &Media::default())
             }
         };
         let (text, link) = (row("just text", 300), row("look https://example.com/a", 300));

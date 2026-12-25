@@ -133,11 +133,11 @@ impl Root {
             Bridge::watch(cx, topic, &weak);
         }
         let sidebar = cx.new(|cx| sidebar::Sidebar::new(window, cx));
-        let header = cx.new(|cx| header::Header::new(cx));
-        let thread = cx.new(|cx| thread::Thread::new(cx));
-        let composer = cx.new(|cx| composer::Composer::new(cx));
-        let details = cx.new(|cx| details::Details::new(cx));
-        let connect = cx.new(|cx| connect::Connect::new(cx));
+        let header = cx.new(header::Header::new);
+        let thread = cx.new(thread::Thread::new);
+        let composer = cx.new(composer::Composer::new);
+        let details = cx.new(details::Details::new);
+        let connect = cx.new(connect::Connect::new);
         let mut this = Self {
             store: StoreStatus::Loading,
             stopping: None,

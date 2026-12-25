@@ -11,6 +11,9 @@ mod common;
 
 use nd_test::{LaunchOptions, SemanticNode, expect};
 
+/// Whether the rows on screen, each with its top and bottom, are right between the list's own.
+type Check = dyn Fn(f32, f32, &[(String, f32, f32)]) -> bool;
+
 const ALEX: &str = "chat-+14155550134";
 
 fn real_allowed() -> bool {
@@ -44,10 +47,11 @@ fn rows(node: &SemanticNode, out: &mut Vec<(String, f32, f32)>) {
 }
 
 fn collect(node: &SemanticNode, out: &mut Vec<(String, f32, f32)>) {
-    if let (Some(id), Some(bounds)) = (node.test_id.as_deref(), node.bounds) {
-        if id.starts_with("row-") && node.visible {
-            out.push((id.to_owned(), bounds.origin.y, bounds.origin.y + bounds.size.height));
-        }
+    if let (Some(id), Some(bounds)) = (node.test_id.as_deref(), node.bounds)
+        && id.starts_with("row-")
+        && node.visible
+    {
+        out.push((id.to_owned(), bounds.origin.y, bounds.origin.y + bounds.size.height));
     }
     for child in &node.children {
         collect(child, out);
@@ -86,7 +90,7 @@ fn opening_a_thread_scrolling_to_the_top_and_back_keeps_the_last_row_visible() {
         (list.origin.y, list.origin.y + list.size.height, found)
     };
     // The tail settles once the pictures in it have their size.
-    let settle = |what: &str, check: &dyn Fn(f32, f32, &[(String, f32, f32)]) -> bool| {
+    let settle = |what: &str, check: &Check| {
         let started = Instant::now();
         loop {
             let (top, bottom, found) = snapshot();

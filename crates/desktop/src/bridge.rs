@@ -42,10 +42,12 @@ struct Watcher {
     alive: Box<dyn Fn() -> bool>,
 }
 
+type OnIncoming = Rc<dyn Fn(&Incoming, &mut App)>;
+
 #[derive(Default)]
 struct State {
     watchers: HashMap<Topic, Vec<Watcher>>,
-    on_incoming: Option<Rc<dyn Fn(&Incoming, &mut App)>>,
+    on_incoming: Option<OnIncoming>,
     /// Bumped by every `drain`, so the pump of a store that was replaced stops.
     epoch: u64,
     selection_revision: u64,

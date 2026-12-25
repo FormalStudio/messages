@@ -233,9 +233,11 @@ fn real_f12_cycles_the_frame_overlay() {
     assert!(lines(&app).is_empty(), "a third F12 hides it");
 }
 
-/// Clicks the composer's "+" and returns the menu's window frame and the button's, in screen
-/// points: (x, y, width, height) each.
-fn open_plus_menu(app: &nd_test::AppHandle) -> ((f32, f32, f32, f32), (f32, f32, f32, f32)) {
+/// In screen points: (x, y, width, height).
+type Rect = (f32, f32, f32, f32);
+
+/// Clicks the composer's "+" and returns the menu's window frame and the button's.
+fn open_plus_menu(app: &nd_test::AppHandle) -> (Rect, Rect) {
     activate(app.pid());
     let main = windows_of(app.pid())[0];
     let plus = app.get_by_test_id("composer.attach").bounding_box().unwrap().expect("the plus is laid out");

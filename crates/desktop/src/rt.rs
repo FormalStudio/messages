@@ -65,10 +65,11 @@ pub fn pump<T: Send + 'static>(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<T>,
     handle: impl Fn(T, &mut App) + 'static,
 ) {
+    type Handle<T> = std::rc::Rc<dyn Fn(T, &mut App)>;
     let handle = std::rc::Rc::new(handle);
     fn next<T: Send + 'static>(
         mut rx: tokio::sync::mpsc::UnboundedReceiver<T>,
-        handle: std::rc::Rc<dyn Fn(T, &mut App)>,
+        handle: Handle<T>,
     ) {
         spawn(
             async move {

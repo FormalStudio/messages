@@ -99,10 +99,10 @@ pub fn preview_text(message: Option<&Message>, chat: &Chat) -> String {
         return match event {
             GroupEvent::Rename { title } => format!("{who} named the conversation \u{201c}{title}\u{201d}"),
             GroupEvent::Join { who: joined } => {
-                format!("{who} added {}", joined.as_ref().map(|h| handle_name(h)).unwrap_or("someone"))
+                format!("{who} added {}", joined.as_ref().map(handle_name).unwrap_or("someone"))
             }
             GroupEvent::Remove { who: removed } => {
-                format!("{who} removed {}", removed.as_ref().map(|h| handle_name(h)).unwrap_or("someone"))
+                format!("{who} removed {}", removed.as_ref().map(handle_name).unwrap_or("someone"))
             }
             GroupEvent::Leave => format!("{who} left the conversation"),
             GroupEvent::Photo => format!("{who} changed the group photo"),
