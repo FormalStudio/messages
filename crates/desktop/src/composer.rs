@@ -755,7 +755,6 @@ impl Composer {
         cx.notify();
     }
 
-
     /// Stages the typed path (`~` is the home folder) when it names a file.
     fn submit_path(&mut self, cx: &mut Context<Self>) {
         let raw = self.path_text.trim().to_owned();
@@ -1133,7 +1132,8 @@ mod tests {
         fn sent(&self, chat: &str, text: &str) -> (usize, usize) {
             let state = self.store.state();
             let rows = state.messages.get(chat).map(|rows| rows.to_vec()).unwrap_or_default();
-            let images = rows.iter().flat_map(|row| &row.attachments).filter(|file| file.name.ends_with("Pasted image.png"));
+            let images =
+                rows.iter().flat_map(|row| &row.attachments).filter(|file| file.name.ends_with("Pasted image.png"));
             (rows.iter().filter(|row| row.text == text).count(), images.count())
         }
 

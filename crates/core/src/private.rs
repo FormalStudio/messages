@@ -57,7 +57,9 @@ fn scrub_phones(text: &str) -> String {
         let end = rest[start..].find(|c| !part_of_phone(c)).map_or(rest.len(), |len| start + len);
         let run = rest[start..end].trim_end_matches(|c: char| !c.is_ascii_digit());
         let end = start + run.len().max(1);
-        let phone = run.bytes().filter(u8::is_ascii_digit).count() >= PHONE_DIGITS && run.parse::<IpAddr>().is_err() && !rest[..start].ends_with('#');
+        let phone = run.bytes().filter(u8::is_ascii_digit).count() >= PHONE_DIGITS
+            && run.parse::<IpAddr>().is_err()
+            && !rest[..start].ends_with('#');
         out.push_str(&rest[..start]);
         if phone {
             out.push_str(&tag(run));
@@ -97,7 +99,8 @@ mod tests {
         ] {
             let said = scrub(error);
             let (before, after) = wanted.split_once("{}").unwrap();
-            let mark = said.strip_prefix(before).and_then(|said| said.strip_suffix(after)).unwrap_or_else(|| panic!("{said}"));
+            let mark =
+                said.strip_prefix(before).and_then(|said| said.strip_suffix(after)).unwrap_or_else(|| panic!("{said}"));
             assert!(mark.len() == 9 && mark.starts_with('#'), "{said}");
         }
         assert_eq!(scrub("opening https://example.com/a?b=c failed"), "opening example.com failed");
@@ -110,7 +113,11 @@ mod tests {
 
     #[test]
     fn what_names_nobody_stays() {
-        for error in ["Request failed (status 502)", "tcp connect error: 192.168.100.200:12345 refused", "took 1200 ms, + 3 more"] {
+        for error in [
+            "Request failed (status 502)",
+            "tcp connect error: 192.168.100.200:12345 refused",
+            "took 1200 ms, + 3 more",
+        ] {
             assert_eq!(scrub(error), error);
         }
     }

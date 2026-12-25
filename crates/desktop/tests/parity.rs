@@ -356,5 +356,9 @@ fn real_a_double_clicked_bubble_opens_the_tapbacks() {
     let _ = std::process::Command::new("screencapture").args(["-x", "-R", &r]).arg(&path).status();
     println!("screenshot {}", path.display());
     let picker = ids(&app, "tapback-");
-    assert!(!picker.is_empty(), "the double click opened the tapback picker over {bubble}\n{}", app.stderr_tail(30).join("\n"));
+    assert!(
+        !picker.is_empty(),
+        "the double click opened the tapback picker over {bubble}\n{}",
+        app.stderr_tail(30).join("\n")
+    );
 }

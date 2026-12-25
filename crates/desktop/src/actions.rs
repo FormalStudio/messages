@@ -68,18 +68,7 @@ macro_rules! message_actions {
     )*};
 }
 
-message_actions!(
-    Reply,
-    CopyText,
-    Translate,
-    Edit,
-    Unsend,
-    Retry,
-    Discard,
-    NotifyAnyway,
-    OpenThread,
-    JumpTo
-);
+message_actions!(Reply, CopyText, Translate, Edit, Unsend, Retry, Discard, NotifyAnyway, OpenThread, JumpTo);
 
 actions!(messages, [RemoveLastRecipient]);
 
@@ -196,7 +185,9 @@ pub fn init(cx: &mut App) {
             KeyBinding::new("f10", OpenMenu, Some(CONTEXT)),
         ]);
     }
-    for (n, keys) in (1..).zip(["secondary-1", "secondary-2", "secondary-3", "secondary-4", "secondary-5", "secondary-6"]) {
+    for (n, keys) in
+        (1..).zip(["secondary-1", "secondary-2", "secondary-3", "secondary-4", "secondary-5", "secondary-6"])
+    {
         bindings.push(KeyBinding::new(keys, QuickTapback(n), Some(CONTEXT)));
     }
     bindings.push(KeyBinding::new("backspace", RemoveLastRecipient, Some("NewChatTo")));

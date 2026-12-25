@@ -119,7 +119,11 @@ pub fn cache_dir() -> PathBuf {
     if let Some(dir) = env_dir("XDG_CACHE_HOME") {
         return dir.join("messages");
     }
-    if cfg!(target_os = "macos") { home().join("Library").join("Caches").join("messages") } else { home().join(".cache").join("messages") }
+    if cfg!(target_os = "macos") {
+        home().join("Library").join("Caches").join("messages")
+    } else {
+        home().join(".cache").join("messages")
+    }
 }
 
 pub fn attachments_dir() -> PathBuf {
@@ -144,8 +148,9 @@ async fn read_stored_config(file: &Path) -> anyhow::Result<Config> {
         Err(error) => anyhow::bail!("cannot read {}: {error}", file.display()),
     };
     // serde's own message can quote the value it stumbled on, and the password is one.
-    serde_json::from_slice(&bytes)
-        .map_err(|error| anyhow::anyhow!("cannot parse {}, line {} column {}", file.display(), error.line(), error.column()))
+    serde_json::from_slice(&bytes).map_err(|error| {
+        anyhow::anyhow!("cannot parse {}, line {} column {}", file.display(), error.line(), error.column())
+    })
 }
 
 /// A pairing link typed whole into the file.
@@ -267,7 +272,10 @@ mod tests {
         apply_env(&mut config, env);
         assert_eq!(config.server, Some(ServerConfig { url: "http://mac:1234".into(), password: "pw".into() }));
         assert!(config.demo);
-        assert_eq!(config.canaryllm.as_ref().map(|c| (c.api_key.as_str(), c.model.as_deref())), Some(("key", Some("m"))));
+        assert_eq!(
+            config.canaryllm.as_ref().map(|c| (c.api_key.as_str(), c.model.as_deref())),
+            Some(("key", Some("m")))
+        );
         assert!(config.agent.is_none());
     }
 
@@ -275,12 +283,16 @@ mod tests {
     fn a_pairing_link_in_the_environment_is_url_and_password() {
         let secret = format!("t0ken.{}", "ab".repeat(32));
         let mut config = Config::default();
-        apply_env(&mut config, |name| (name == "MESSAGES_SERVER_URL").then(|| format!("petrel://mac.example:7337/#{secret}")));
+        apply_env(&mut config, |name| {
+            (name == "MESSAGES_SERVER_URL").then(|| format!("petrel://mac.example:7337/#{secret}"))
+        });
         let linked = Some(ServerConfig { url: "petrel://mac.example:7337".into(), password: secret });
         assert_eq!(config.server, linked);
         apply_env(&mut config, |name| (name == "MESSAGES_SERVER_URL").then(|| "http://mac:1234".into()));
         assert_eq!(config.server, linked);
-        config.server = linked.as_ref().map(|kept| ServerConfig { url: format!("{}/#{}", kept.url, kept.password), password: String::new() });
+        config.server = linked
+            .as_ref()
+            .map(|kept| ServerConfig { url: format!("{}/#{}", kept.url, kept.password), password: String::new() });
         whole_link(&mut config);
         assert_eq!(config.server, linked);
     }
@@ -301,7 +313,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("messages-config-{}-{}", std::process::id(), fastrand::u64(..)));
         let file = dir.join("config.json");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(&file, br#"{"server":{"url":"u","password":"p"},"notifications":false,"future":{"x":1}}"#).unwrap();
+        std::fs::write(&file, br#"{"server":{"url":"u","password":"p"},"notifications":false,"future":{"x":1}}"#)
+            .unwrap();
         let saved = save_config_at(&file, |config| config.font = Some("Inter".into())).await.unwrap();
         assert_eq!(saved.font.as_deref(), Some("Inter"));
         let text = std::fs::read_to_string(&file).unwrap();
@@ -324,7 +337,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         for broken in [&br#"{"server":{"url":"u","password":"hunter2"},"#[..], br#"{"server":"hunter2"}"#, b""] {
             std::fs::write(&file, broken).unwrap();
-            let error = save_config_at(&file, |config| config.font = Some("Inter".into())).await.unwrap_err().to_string();
+            let error =
+                save_config_at(&file, |config| config.font = Some("Inter".into())).await.unwrap_err().to_string();
             assert!(error.contains("config.json") && !error.contains("hunter2"), "{error}");
             assert_eq!(std::fs::read(&file).unwrap(), broken);
         }

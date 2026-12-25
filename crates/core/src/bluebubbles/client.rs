@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use base64::Engine as _;
-use futures_util::future::join_all;
 use futures_util::StreamExt;
+use futures_util::future::join_all;
 use parking_lot::{Mutex, RwLock};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
@@ -22,10 +22,15 @@ use super::map::{
     to_chat, to_contact, to_handle, to_message, to_server_info,
 };
 use super::socket::{SocketEvent, SocketIo};
-use crate::attachments::{AttachmentCache, AttachmentSource, TRANSFER_TIMEOUT, avatars_beside, download_plan, path_string, stream_to, write_square};
+use crate::attachments::{
+    AttachmentCache, AttachmentSource, TRANSFER_TIMEOUT, avatars_beside, download_plan, path_string, stream_to,
+    write_square,
+};
 use crate::contacts::ContactIndex;
 use crate::dedupe::sha1_hex;
-use crate::model::{Chat, Contact, FocusStatus, Message, Millis, ScheduledMessage, ServerInfo, Service, TapbackKind, macos_major};
+use crate::model::{
+    Chat, Contact, FocusStatus, Message, Millis, ScheduledMessage, ServerInfo, Service, TapbackKind, macos_major,
+};
 use crate::private::scrub;
 use crate::transport::*;
 
@@ -52,12 +57,26 @@ const FULL_MESSAGE: [&str; 4] = ["chats", "attachments", "payloadData", "attribu
 
 const NEW_MESSAGE: &str = "new-message";
 const CHANGE_EVENTS: [&str; 2] = ["updated-message", "message-send-error"];
-const GROUP_EVENTS: [&str; 6] =
-    ["group-name-change", "participant-added", "participant-removed", "participant-left", "group-icon-changed", "group-icon-removed"];
+const GROUP_EVENTS: [&str; 6] = [
+    "group-name-change",
+    "participant-added",
+    "participant-removed",
+    "participant-left",
+    "group-icon-changed",
+    "group-icon-removed",
+];
 
 /// `encodeURIComponent`.
-const COMPONENT: &AsciiSet =
-    &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'!').remove(b'~').remove(b'*').remove(b'\'').remove(b'(').remove(b')');
+const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'!')
+    .remove(b'~')
+    .remove(b'*')
+    .remove(b'\'')
+    .remove(b'(')
+    .remove(b')');
 
 fn enc(segment: &str) -> String {
     utf8_percent_encode(segment, COMPONENT).to_string()
@@ -117,8 +136,17 @@ fn unreadable(err: std::io::Error) -> TransportError {
 fn contacts_fingerprint(contacts: &[RawContact]) -> u64 {
     contacts.iter().fold(contacts.len() as u64, |sum, contact| {
         let mut hasher = DefaultHasher::new();
-        let addresses: Vec<&Option<String>> = contact.phone_numbers.iter().chain(&contact.emails).map(|entry| &entry.address).collect();
-        (contact.id_string(), &contact.display_name, &contact.first_name, &contact.last_name, &contact.nickname, addresses).hash(&mut hasher);
+        let addresses: Vec<&Option<String>> =
+            contact.phone_numbers.iter().chain(&contact.emails).map(|entry| &entry.address).collect();
+        (
+            contact.id_string(),
+            &contact.display_name,
+            &contact.first_name,
+            &contact.last_name,
+            &contact.nickname,
+            addresses,
+        )
+            .hash(&mut hasher);
         sum.wrapping_add(hasher.finish())
     })
 }
@@ -225,12 +253,7 @@ fn to_scheduled_message(raw: &RawScheduledMessage) -> Option<ScheduledMessage> {
         _ => return None,
     };
     let text = |key: &str| raw.payload.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
-    Some(ScheduledMessage {
-        id: raw.id_string(),
-        chat_guid: text("chatGuid"),
-        text: text("message"),
-        send_at,
-    })
+    Some(ScheduledMessage { id: raw.id_string(), chat_guid: text("chatGuid"), text: text("message"), send_at })
 }
 
 /// packages/server/src/server/api/privateApi/eventHandlers/PrivateApiFaceTimeStatusHandler.ts
@@ -293,8 +316,11 @@ pub struct BlueBubblesTransport {
 
 impl BlueBubblesTransport {
     pub fn new(options: BlueBubblesOptions, http: reqwest::Client) -> Self {
-        let doubted = std::fs::metadata(avatars_beside(&options.attachments_dir).join(ICONS_DOUBTED)).and_then(|file| file.modified()).ok();
-        let base = server_base(&options.url).unwrap_or_else(|_| Url::parse("http://invalid.invalid").expect("static URL"));
+        let doubted = std::fs::metadata(avatars_beside(&options.attachments_dir).join(ICONS_DOUBTED))
+            .and_then(|file| file.modified())
+            .ok();
+        let base =
+            server_base(&options.url).unwrap_or_else(|_| Url::parse("http://invalid.invalid").expect("static URL"));
         BlueBubblesTransport {
             inner: Arc::new(Inner {
                 base,
@@ -341,16 +367,37 @@ impl Inner {
     }
 
     /// The envelope's `data`, None when the server sent none.
-    async fn request<T: DeserializeOwned>(&self, method: reqwest::Method, path: &str, query: &[(&str, String)], body: Body) -> TransportResult<Option<T>> {
+    async fn request<T: DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Body,
+    ) -> TransportResult<Option<T>> {
         self.request_within(method, path, query, body, REQUEST_TIMEOUT).await
     }
 
-    async fn request_within<T: DeserializeOwned>(&self, method: reqwest::Method, path: &str, query: &[(&str, String)], body: Body, timeout: Duration) -> TransportResult<Option<T>> {
+    async fn request_within<T: DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Body,
+        timeout: Duration,
+    ) -> TransportResult<Option<T>> {
         self.envelope(&self.http, method, path, query, body, timeout).await.map(|envelope| envelope.data)
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn envelope<T: DeserializeOwned>(&self, client: &reqwest::Client, method: reqwest::Method, path: &str, query: &[(&str, String)], body: Body, timeout: Duration) -> TransportResult<Envelope<T>> {
+    async fn envelope<T: DeserializeOwned>(
+        &self,
+        client: &reqwest::Client,
+        method: reqwest::Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Body,
+        timeout: Duration,
+    ) -> TransportResult<Envelope<T>> {
         let mut builder = client.request(method, self.url(path, query));
         builder = match body {
             Body::None => builder.timeout(timeout),
@@ -363,36 +410,61 @@ impl Inner {
         read_envelope(http, &bytes)
     }
 
-    async fn data<T: DeserializeOwned>(&self, method: reqwest::Method, path: &str, query: &[(&str, String)], body: Body) -> TransportResult<T> {
+    async fn data<T: DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Body,
+    ) -> TransportResult<T> {
         self.request(method, path, query, body).await?.ok_or_else(no_data)
     }
 
     /// A read on a connection of its own.
     async fn fresh<T: DeserializeOwned>(&self, path: &str) -> TransportResult<T> {
-        self.envelope(&self.single_use, reqwest::Method::GET, path, &[], Body::None, REQUEST_TIMEOUT).await?.data.ok_or_else(no_data)
+        self.envelope(&self.single_use, reqwest::Method::GET, path, &[], Body::None, REQUEST_TIMEOUT)
+            .await?
+            .data
+            .ok_or_else(no_data)
     }
 
     /// A POST that changes something and says what came of it.
     async fn send<T: DeserializeOwned>(&self, path: &str, body: Body, timeout: Duration) -> TransportResult<T> {
-        self.once(reqwest::Method::POST, path, body, timeout).await?.ok_or_else(|| TransportError::Network("The server sent no data".into()))
+        self.once(reqwest::Method::POST, path, body, timeout)
+            .await?
+            .ok_or_else(|| TransportError::Network("The server sent no data".into()))
     }
 
     /// A request that cannot be taken back: it goes out once, and an error says whether it may have arrived.
-    async fn once<T: DeserializeOwned>(&self, method: reqwest::Method, path: &str, body: Body, timeout: Duration) -> TransportResult<Option<T>> {
+    async fn once<T: DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Body,
+        timeout: Duration,
+    ) -> TransportResult<Option<T>> {
         let request = self.single_use.request(method, self.url(path, &[])).timeout(timeout);
         let request = match body {
             Body::None => request,
             Body::Json(json) => request.json(&json),
             Body::Form(form) => request.multipart(form),
         };
-        let response = request.send().await.map_err(|err| if err.is_connect() { TransportError::Unsent(describe(err)) } else { network(err) })?;
+        let response = request
+            .send()
+            .await
+            .map_err(|err| if err.is_connect() { TransportError::Unsent(describe(err)) } else { network(err) })?;
         let http = response.status();
         if http.is_redirection() {
-            return Err(TransportError::Network(format!("The server pointed to another address (status {})", http.as_u16())));
+            return Err(TransportError::Network(format!(
+                "The server pointed to another address (status {})",
+                http.as_u16()
+            )));
         }
         let bytes = response.bytes().await.map_err(network)?;
         match read_envelope(http, &bytes).map(|envelope| envelope.data) {
-            Err(TransportError::Server { message, .. }) if message.contains("already queued") => Err(TransportError::Queued(message)),
+            Err(TransportError::Server { message, .. }) if message.contains("already queued") => {
+                Err(TransportError::Queued(message))
+            }
             // A success that cannot be read is a request that worked with its answer lost.
             Err(TransportError::Server { status, message }) if status < 400 => Err(TransportError::Network(message)),
             other => other,
@@ -400,20 +472,52 @@ impl Inner {
     }
 
     /// One `POST /message/query`, and how many messages match it beyond its limit.
-    async fn query_messages(&self, clause: WhereClause, with: &[&str], sort: &str, limit: u32, offset: u32) -> TransportResult<(Vec<RawMessage>, u64)> {
+    async fn query_messages(
+        &self,
+        clause: WhereClause,
+        with: &[&str],
+        sort: &str,
+        limit: u32,
+        offset: u32,
+    ) -> TransportResult<(Vec<RawMessage>, u64)> {
         self.query_messages_on(&self.http, clause, with, sort, limit, offset).await
     }
 
-    async fn query_messages_on(&self, client: &reqwest::Client, clause: WhereClause, with: &[&str], sort: &str, limit: u32, offset: u32) -> TransportResult<(Vec<RawMessage>, u64)> {
+    async fn query_messages_on(
+        &self,
+        client: &reqwest::Client,
+        clause: WhereClause,
+        with: &[&str],
+        sort: &str,
+        limit: u32,
+        offset: u32,
+    ) -> TransportResult<(Vec<RawMessage>, u64)> {
         let body = json!({ "with": with, "where": [clause.to_json()], "sort": sort, "limit": limit, "offset": offset });
-        let envelope: Envelope<Vec<RawMessage>> = self.envelope(client, reqwest::Method::POST, "/message/query", &[], Body::Json(body), REQUEST_TIMEOUT).await?;
+        let envelope: Envelope<Vec<RawMessage>> = self
+            .envelope(client, reqwest::Method::POST, "/message/query", &[], Body::Json(body), REQUEST_TIMEOUT)
+            .await?;
         let rows = envelope.data.unwrap_or_default();
         let total = envelope.metadata.as_ref().and_then(|metadata| metadata.get("total")).and_then(Value::as_u64);
-        Ok((rows, total.ok_or_else(|| TransportError::Server { status: 200, message: "The server did not count the messages".into() })?))
+        Ok((
+            rows,
+            total.ok_or_else(|| TransportError::Server {
+                status: 200,
+                message: "The server did not count the messages".into(),
+            })?,
+        ))
     }
 
     async fn guid_at(&self, row: i64) -> TransportResult<Option<String>> {
-        let (rows, _) = self.query_messages_on(&self.single_use, WhereClause::new("message.ROWID = :row", Some(json!({ "row": row }))), &[], "ASC", 1, 0).await?;
+        let (rows, _) = self
+            .query_messages_on(
+                &self.single_use,
+                WhereClause::new("message.ROWID = :row", Some(json!({ "row": row }))),
+                &[],
+                "ASC",
+                1,
+                0,
+            )
+            .await?;
         Ok(rows.into_iter().next().map(|raw| raw.guid))
     }
 
@@ -442,19 +546,34 @@ impl Inner {
     }
 
     /// Cached attachment paths for a page of messages.
-    async fn resolve_attachment_paths<'a>(&self, messages: impl IntoIterator<Item = &'a RawMessage>) -> HashMap<String, PathBuf> {
+    async fn resolve_attachment_paths<'a>(
+        &self,
+        messages: impl IntoIterator<Item = &'a RawMessage>,
+    ) -> HashMap<String, PathBuf> {
         let attachments = messages.into_iter().flat_map(|message| message.attachments.iter().flatten());
         let plan = |attachment: &RawAttachment| {
-            download_plan(attachment.transfer_name.as_deref(), attachment.mime_type.as_deref(), attachment.is_sticker.unwrap_or(false))
+            download_plan(
+                attachment.transfer_name.as_deref(),
+                attachment.mime_type.as_deref(),
+                attachment.is_sticker.unwrap_or(false),
+            )
         };
-        self.attachments.resolve(attachments.map(|attachment| (attachment.guid.clone(), plan(attachment))).collect()).await
+        self.attachments
+            .resolve(attachments.map(|attachment| (attachment.guid.clone(), plan(attachment))).collect())
+            .await
     }
 
     /// The people added to or removed from a group by `raws`. Someone who was
     /// removed is in no chat's list, so the handles themselves are asked for.
     async fn people_in<'a>(&self, raws: impl IntoIterator<Item = &'a RawMessage>) -> HashMap<i64, RawHandle> {
-        let rows: Vec<i64> = raws.into_iter().filter(|raw| raw.item_type == 1 && raw.other_handle > 0).map(|raw| raw.other_handle).collect();
-        let known = |people: &People| rows.iter().filter_map(|row| Some((*row, people.by_row.get(row)?.clone()))).collect::<HashMap<_, _>>();
+        let rows: Vec<i64> = raws
+            .into_iter()
+            .filter(|raw| raw.item_type == 1 && raw.other_handle > 0)
+            .map(|raw| raw.other_handle)
+            .collect();
+        let known = |people: &People| {
+            rows.iter().filter_map(|row| Some((*row, people.by_row.get(row)?.clone()))).collect::<HashMap<_, _>>()
+        };
         {
             let people = self.people.read();
             if rows.iter().all(|row| people.by_row.contains_key(row) || people.gone.contains(row)) {
@@ -494,7 +613,8 @@ impl Inner {
         let contacts = self.contacts();
         raws.iter()
             .map(|raw| {
-                let resolved = raw.chats.as_ref().and_then(|chats| chats.first()).map(|chat| chat.guid.as_str()).or(chat_guid);
+                let resolved =
+                    raw.chats.as_ref().and_then(|chats| chats.first()).map(|chat| chat.guid.as_str()).or(chat_guid);
                 let options = MapOptions {
                     contacts: Some(&contacts),
                     attachment_paths: Some(&paths),
@@ -514,16 +634,23 @@ impl Inner {
     async fn map_chats(&self, raws: &[RawChat]) -> Vec<Chat> {
         let paths = self.resolve_attachment_paths(raws.iter().filter_map(|chat| chat.last_message.as_deref())).await;
         let people = self.people_in(raws.iter().filter_map(|chat| chat.last_message.as_deref())).await;
-        let icons = join_all(raws.iter().map(|raw| async move {
-            if raw.style == 43 { self.fetch_chat_icon(&raw.guid).await } else { None }
-        }))
+        let icons = join_all(
+            raws.iter()
+                .map(|raw| async move { if raw.style == 43 { self.fetch_chat_icon(&raw.guid).await } else { None } }),
+        )
         .await;
         let contacts = self.contacts();
         let chats: Vec<Chat> = raws
             .iter()
             .zip(icons)
             .map(|(raw, chat_icon)| {
-                let options = MapOptions { contacts: Some(&contacts), attachment_paths: Some(&paths), people: Some(&people), chat_service: None, chat_icon };
+                let options = MapOptions {
+                    contacts: Some(&contacts),
+                    attachment_paths: Some(&paths),
+                    people: Some(&people),
+                    chat_service: None,
+                    chat_icon,
+                };
                 to_chat(raw, &options)
             })
             .collect();
@@ -536,7 +663,8 @@ impl Inner {
 
     async fn get_chat(&self, chat_guid: &str) -> TransportResult<Chat> {
         let query = [("with", "participants".to_owned())];
-        let raw: RawChat = self.data(reqwest::Method::GET, &format!("/chat/{}", enc(chat_guid)), &query, Body::None).await?;
+        let raw: RawChat =
+            self.data(reqwest::Method::GET, &format!("/chat/{}", enc(chat_guid)), &query, Body::None).await?;
         Ok(self.map_chats(std::slice::from_ref(&raw)).await.remove(0))
     }
 
@@ -568,7 +696,10 @@ impl Inner {
             return None;
         }
         let engine = &base64::engine::general_purpose::STANDARD;
-        let bytes = engine.decode(&encoded).or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(encoded.trim_end_matches('='))).ok()?;
+        let bytes = engine
+            .decode(&encoded)
+            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(encoded.trim_end_matches('=')))
+            .ok()?;
         let unchanged = tokio::fs::metadata(&path).await.is_ok_and(|info| info.len() == bytes.len() as u64);
         if unchanged && tokio::fs::try_exists(&square).await.unwrap_or(false) {
             return Some(path_string(&square));
@@ -581,11 +712,21 @@ impl Inner {
     /// The list with photos runs to megabytes and takes seconds over a tunnel, so it gets the
     /// transfer timeout. Whether the photos came with it is the second value.
     async fn fetch_raw_contacts(&self) -> TransportResult<(Vec<RawContact>, bool)> {
-        let with_avatars = self.request_within(reqwest::Method::GET, "/contact", &[("extraProperties", "avatar".to_owned())], Body::None, TRANSFER_TIMEOUT).await;
+        let with_avatars = self
+            .request_within(
+                reqwest::Method::GET,
+                "/contact",
+                &[("extraProperties", "avatar".to_owned())],
+                Body::None,
+                TRANSFER_TIMEOUT,
+            )
+            .await;
         match with_avatars {
             Ok(Some(contacts)) => Ok((contacts, true)),
             // extraProperties=avatar is an opt-in some server builds reject.
-            Ok(None) | Err(TransportError::Server { .. }) => Ok((self.data(reqwest::Method::GET, "/contact", &[], Body::None).await?, false)),
+            Ok(None) | Err(TransportError::Server { .. }) => {
+                Ok((self.data(reqwest::Method::GET, "/contact", &[], Body::None).await?, false))
+            }
             Err(err) => {
                 tracing::warn!("BlueBubbles: contact photos failed ({}), keeping the cached ones", scrub(&err));
                 Ok((self.data(reqwest::Method::GET, "/contact", &[], Body::None).await?, false))
@@ -686,7 +827,11 @@ impl Inner {
             return known;
         }
         let files = self.icon_files(chat_guid).await;
-        let saved = files.iter().find(|file| file.extension().is_some_and(|extension| extension == "png")).or(files.first()).map(|file| path_string(file));
+        let saved = files
+            .iter()
+            .find(|file| file.extension().is_some_and(|extension| extension == "png"))
+            .or(files.first())
+            .map(|file| path_string(file));
         if let Some(saved) = &saved
             && self.icon_is_current(saved).await
         {
@@ -724,7 +869,9 @@ impl Inner {
         let name = format!("chat-{}-{}", sha1_hex(chat_guid), &sha1_hex(&bytes)[..12]);
         let path = self.avatars_dir().join(format!("{name}.jpg"));
         tokio::fs::write(&path, &bytes).await.ok()?;
-        let icon = write_square(bytes, &self.avatars_dir().join(format!("{name}.png"))).await.unwrap_or_else(|| path_string(&path));
+        let icon = write_square(bytes, &self.avatars_dir().join(format!("{name}.png")))
+            .await
+            .unwrap_or_else(|| path_string(&path));
         for old in files.iter().filter(|file| file.file_stem().is_none_or(|stem| stem.to_string_lossy() != name)) {
             let _ = tokio::fs::remove_file(old).await;
         }
@@ -807,12 +954,16 @@ impl Inner {
         }
         match name {
             "chat-read-status-changed" => {
-                if let (Some(chat_guid), Some(read)) = (data.get("chatGuid").and_then(Value::as_str), data.get("read").and_then(Value::as_bool)) {
+                if let (Some(chat_guid), Some(read)) =
+                    (data.get("chatGuid").and_then(Value::as_str), data.get("read").and_then(Value::as_bool))
+                {
                     self.emit(TransportEvent::Read { chat_guid: chat_guid.to_owned(), read });
                 }
             }
             "typing-indicator" => {
-                if let (Some(chat_guid), Some(typing)) = (data.get("guid").and_then(Value::as_str), data.get("display").and_then(Value::as_bool)) {
+                if let (Some(chat_guid), Some(typing)) =
+                    (data.get("guid").and_then(Value::as_str), data.get("display").and_then(Value::as_bool))
+                {
                     self.emit(TransportEvent::Typing { chat_guid: chat_guid.to_owned(), typing });
                 }
             }
@@ -843,10 +994,21 @@ impl Inner {
                 let caller = parsed.get("caller").and_then(Value::as_str).filter(|caller| !caller.is_empty());
                 let contacts = self.contacts();
                 let from = caller.map(|address| {
-                    let raw = RawHandle { original_rowid: 0, address: address.to_owned(), service: "iMessage".into(), country: None, uncanonicalized_id: None };
+                    let raw = RawHandle {
+                        original_rowid: 0,
+                        address: address.to_owned(),
+                        service: "iMessage".into(),
+                        country: None,
+                        uncanonicalized_id: None,
+                    };
                     to_handle(&raw, Some(&contacts))
                 });
-                self.emit(TransportEvent::FaceTime { call_uuid: String::new(), status: FaceTimeStatus::Incoming, from, can_answer: false });
+                self.emit(TransportEvent::FaceTime {
+                    call_uuid: String::new(),
+                    status: FaceTimeStatus::Incoming,
+                    from,
+                    can_answer: false,
+                });
             }
             _ => {}
         }
@@ -861,7 +1023,10 @@ impl AttachmentSource for Inner {
         let response = self.http.get(url).timeout(TRANSFER_TIMEOUT).send().await.map_err(network)?;
         let status = response.status();
         if !status.is_success() {
-            return Err(TransportError::Server { status: status.as_u16(), message: format!("Failed to download attachment (status {})", status.as_u16()) });
+            return Err(TransportError::Server {
+                status: status.as_u16(),
+                message: format!("Failed to download attachment (status {})", status.as_u16()),
+            });
         }
         stream_to(response, target, progress, network).await
     }
@@ -915,13 +1080,17 @@ fn cocoa_nanos(ms: Millis) -> i64 {
 
 /// Edits and unsends have their own columns from macOS 13 on.
 fn changed_since(since: Millis, until: Option<Millis>, macos_major: u32) -> WhereClause {
-    let columns: &[&str] = if macos_major >= 13 { &["read", "delivered", "edited", "retracted"] } else { &["read", "delivered"] };
+    let columns: &[&str] =
+        if macos_major >= 13 { &["read", "delivered", "edited", "retracted"] } else { &["read", "delivered"] };
     let within = |column: &&str| match until {
         Some(_) => format!("(message.date_{column} > :since AND message.date_{column} <= :until)"),
         None => format!("message.date_{column} > :since"),
     };
     let statement = columns.iter().map(within).collect::<Vec<_>>().join(" OR ");
-    let args = object(vec![("since", Some(json!(cocoa_nanos(since)))), ("until", until.map(|until| json!(cocoa_nanos(until))))]);
+    let args = object(vec![
+        ("since", Some(json!(cocoa_nanos(since)))),
+        ("until", until.map(|until| json!(cocoa_nanos(until)))),
+    ]);
     WhereClause::new(&format!("({statement})"), Some(args))
 }
 
@@ -988,7 +1157,8 @@ impl MessageTable for BlueBubblesTransport {
         let mut cursor = RowCursor { row: totals.get("messages").and_then(Value::as_i64).unwrap_or(0), guid: None };
         loop {
             let beyond = WhereClause::new("message.ROWID > :row", Some(json!({ "row": cursor.row })));
-            let (rows, _) = self.inner.query_messages_on(&self.inner.single_use, beyond, &[], "DESC", PAGE_LIMIT, 0).await?;
+            let (rows, _) =
+                self.inner.query_messages_on(&self.inner.single_use, beyond, &[], "DESC", PAGE_LIMIT, 0).await?;
             let Some(top) = rows.into_iter().max_by_key(|raw| raw.original_rowid) else { break };
             if top.original_rowid <= cursor.row {
                 break;
@@ -1015,7 +1185,10 @@ impl MessageTable for BlueBubblesTransport {
     }
 
     async fn load_rows(&self, after: i64, through: i64) -> TransportResult<Vec<StoredMessage>> {
-        let range = WhereClause::new("message.ROWID > :after AND message.ROWID <= :through", Some(json!({ "after": after, "through": through })));
+        let range = WhereClause::new(
+            "message.ROWID > :after AND message.ROWID <= :through",
+            Some(json!({ "after": after, "through": through })),
+        );
         let limit = u32::try_from(through - after).unwrap_or(PAGE_LIMIT).min(PAGE_LIMIT);
         let (mut raw, _) = self.inner.query_messages(range, &FULL_MESSAGE, "ASC", limit, 0).await?;
         raw.sort_by_key(|raw| raw.original_rowid);
@@ -1026,10 +1199,20 @@ impl MessageTable for BlueBubblesTransport {
         Ok(raw.iter().zip(messages).map(|(raw, message)| StoredMessage { row: raw.original_rowid, message }).collect())
     }
 
-    async fn changed_messages(&self, since: Millis, until: Option<Millis>, limit: u32, offset: u32) -> TransportResult<Page<Message>> {
+    async fn changed_messages(
+        &self,
+        since: Millis,
+        until: Option<Millis>,
+        limit: u32,
+        offset: u32,
+    ) -> TransportResult<Page<Message>> {
         let major = macos_major(self.inner.server_info.read().as_ref());
-        let (raw, total) = self.inner.query_messages(changed_since(since, until, major), &FULL_MESSAGE, "DESC", limit, offset).await?;
-        Ok(Page { has_more: !raw.is_empty() && u64::from(offset) + (raw.len() as u64) < total, items: self.inner.map_messages(&raw, None).await })
+        let (raw, total) =
+            self.inner.query_messages(changed_since(since, until, major), &FULL_MESSAGE, "DESC", limit, offset).await?;
+        Ok(Page {
+            has_more: !raw.is_empty() && u64::from(offset) + (raw.len() as u64) < total,
+            items: self.inner.map_messages(&raw, None).await,
+        })
     }
 }
 
@@ -1107,7 +1290,8 @@ impl Transport for BlueBubblesTransport {
         let limit = options.limit.unwrap_or(200);
         let offset = options.offset.unwrap_or(0);
         // Participants come back by default; "lastmessage" also flips the sort.
-        let body = json!({ "with": ["participants", "lastmessage"], "sort": "lastmessage", "limit": limit, "offset": offset });
+        let body =
+            json!({ "with": ["participants", "lastmessage"], "sort": "lastmessage", "limit": limit, "offset": offset });
         let raw: Vec<RawChat> = self.inner.data(reqwest::Method::POST, "/chat/query", &[], Body::Json(body)).await?;
         let has_more = raw.len() == limit as usize;
         Ok(Page { items: self.inner.map_chats(&raw).await, has_more })
@@ -1131,7 +1315,10 @@ impl Transport for BlueBubblesTransport {
         if options.offset > 0 {
             query.push(("offset", options.offset.to_string()));
         }
-        let raw: Vec<RawMessage> = self.inner.data(reqwest::Method::GET, &format!("/chat/{}/message", enc(chat_guid)), &query, Body::None).await?;
+        let raw: Vec<RawMessage> = self
+            .inner
+            .data(reqwest::Method::GET, &format!("/chat/{}/message", enc(chat_guid)), &query, Body::None)
+            .await?;
         let has_more = raw.len() == options.limit as usize;
         let mut items = self.inner.map_messages(&raw, Some(chat_guid)).await;
         items.sort_by_key(|message| message.date);
@@ -1161,7 +1348,8 @@ impl Transport for BlueBubblesTransport {
             ("before", filters.before.map(Value::from)),
             ("where", (!clauses.is_empty()).then_some(Value::Array(clauses))),
         ]);
-        let raw: Vec<RawMessage> = self.inner.data(reqwest::Method::POST, "/message/query", &[], Body::Json(body)).await?;
+        let raw: Vec<RawMessage> =
+            self.inner.data(reqwest::Method::POST, "/message/query", &[], Body::Json(body)).await?;
         Ok(self.inner.map_messages(&raw, filters.chat_guid.as_deref()).await)
     }
 
@@ -1174,7 +1362,13 @@ impl Transport for BlueBubblesTransport {
         self.inner.refresh_contacts().await
     }
 
-    async fn send_text(&self, _: Cleared, chat_guid: &str, text: &str, options: SendTextOptions) -> TransportResult<Message> {
+    async fn send_text(
+        &self,
+        _: Cleared,
+        chat_guid: &str,
+        text: &str,
+        options: SendTextOptions,
+    ) -> TransportResult<Message> {
         let replying = options.reply_to.is_some();
         let body = object(vec![
             ("chatGuid", Some(Value::from(chat_guid))),
@@ -1195,7 +1389,13 @@ impl Transport for BlueBubblesTransport {
         Upload::read(&fitted).await.map_err(unreadable)
     }
 
-    async fn send_attachment(&self, _: Cleared, chat_guid: &str, upload: Upload, options: SendAttachmentOptions) -> TransportResult<Message> {
+    async fn send_attachment(
+        &self,
+        _: Cleared,
+        chat_guid: &str,
+        upload: Upload,
+        options: SendAttachmentOptions,
+    ) -> TransportResult<Message> {
         let name = options.name.unwrap_or_else(|| file_name(&upload.path));
         let mut form = reqwest::multipart::Form::new()
             .part("attachment", file_part(upload, name.clone()))
@@ -1212,11 +1412,22 @@ impl Transport for BlueBubblesTransport {
         Ok(self.inner.map_message(&raw, Some(chat_guid)).await)
     }
 
-    async fn attachment_path(&self, attachment_guid: &str, options: AttachmentPathOptions, progress: OnProgress) -> TransportResult<PathBuf> {
+    async fn attachment_path(
+        &self,
+        attachment_guid: &str,
+        options: AttachmentPathOptions,
+        progress: OnProgress,
+    ) -> TransportResult<PathBuf> {
         self.inner.attachments.fetch(self.inner.clone(), attachment_guid, options, progress).await
     }
 
-    async fn create_chat(&self, _: Cleared, addresses: &[String], first_message: &str, service: Option<Service>) -> TransportResult<Chat> {
+    async fn create_chat(
+        &self,
+        _: Cleared,
+        addresses: &[String],
+        first_message: &str,
+        service: Option<Service>,
+    ) -> TransportResult<Chat> {
         let body = object(vec![
             ("addresses", Some(json!(addresses))),
             ("message", Some(Value::from(first_message))),
@@ -1231,10 +1442,24 @@ impl Transport for BlueBubblesTransport {
     }
 
     async fn delete_chat(&self, _: Cleared, chat_guid: &str) -> TransportResult<()> {
-        self.inner.once::<IgnoredAny>(reqwest::Method::DELETE, &format!("/chat/{}", enc(chat_guid)), Body::None, DELETE_TIMEOUT).await.map(|_| ())
+        self.inner
+            .once::<IgnoredAny>(
+                reqwest::Method::DELETE,
+                &format!("/chat/{}", enc(chat_guid)),
+                Body::None,
+                DELETE_TIMEOUT,
+            )
+            .await
+            .map(|_| ())
     }
 
-    async fn schedule_text(&self, _: Cleared, chat_guid: &str, text: &str, send_at: Millis) -> TransportResult<ScheduledMessage> {
+    async fn schedule_text(
+        &self,
+        _: Cleared,
+        chat_guid: &str,
+        text: &str,
+        send_at: Millis,
+    ) -> TransportResult<ScheduledMessage> {
         let body = json!({
             "type": "send-message",
             "payload": { "chatGuid": chat_guid, "message": text, "method": self.inner.send_method() },
@@ -1251,7 +1476,8 @@ impl Transport for BlueBubblesTransport {
     }
 
     async fn list_scheduled(&self) -> TransportResult<Vec<ScheduledMessage>> {
-        let raw: Vec<RawScheduledMessage> = self.inner.data(reqwest::Method::GET, "/message/schedule", &[], Body::None).await?;
+        let raw: Vec<RawScheduledMessage> =
+            self.inner.data(reqwest::Method::GET, "/message/schedule", &[], Body::None).await?;
         Ok(raw.iter().filter(|item| item.kind == "send-message").filter_map(to_scheduled_message).collect())
     }
 
@@ -1259,7 +1485,14 @@ impl Transport for BlueBubblesTransport {
         self.inner.call(reqwest::Method::DELETE, &format!("/message/schedule/{}", enc(id)), Body::None).await
     }
 
-    async fn react(&self, _: Cleared, chat_guid: &str, message_guid: &str, kind: TapbackKind, options: ReactOptions) -> TransportResult<()> {
+    async fn react(
+        &self,
+        _: Cleared,
+        chat_guid: &str,
+        message_guid: &str,
+        kind: TapbackKind,
+        options: ReactOptions,
+    ) -> TransportResult<()> {
         // A v2 server takes any emoji beside the name. A 1.x one checks the name against its fixed
         // list and refuses this one, which `Capabilities::emoji_reactions` keeps out of the UI.
         let emoji = options.emoji.filter(|_| kind == TapbackKind::Emoji);
@@ -1276,7 +1509,10 @@ impl Transport for BlueBubblesTransport {
 
     async fn set_typing(&self, chat_guid: &str, typing: bool) -> TransportResult<()> {
         if typing {
-            return self.inner.call(reqwest::Method::POST, &format!("/chat/{}/typing", enc(chat_guid)), Body::None).await;
+            return self
+                .inner
+                .call(reqwest::Method::POST, &format!("/chat/{}/typing", enc(chat_guid)), Body::None)
+                .await;
         }
         // Server 1.9.9's DELETE /chat/:guid/typing calls startTyping, so the
         // other side keeps the bubble; the socket route is wired to the real stop.
@@ -1294,23 +1530,48 @@ impl Transport for BlueBubblesTransport {
         self.inner.call(reqwest::Method::POST, &format!("/chat/{}/unread", enc(chat_guid)), Body::None).await
     }
 
-    async fn edit_message(&self, _: Cleared, chat_guid: &str, message_guid: &str, text: &str, options: EditOptions) -> TransportResult<Message> {
+    async fn edit_message(
+        &self,
+        _: Cleared,
+        chat_guid: &str,
+        message_guid: &str,
+        text: &str,
+        options: EditOptions,
+    ) -> TransportResult<Message> {
         let body = object(vec![
             ("editedMessage", Some(Value::from(text))),
-            ("backwardsCompatibilityMessage", Some(Value::from(options.backwards_compat_text.unwrap_or_else(|| text.to_owned())))),
+            (
+                "backwardsCompatibilityMessage",
+                Some(Value::from(options.backwards_compat_text.unwrap_or_else(|| text.to_owned()))),
+            ),
             ("partIndex", options.part_index.map(Value::from)),
         ]);
-        let raw: RawMessage = self.inner.send(&format!("/message/{}/edit", enc(message_guid)), Body::Json(body), REQUEST_TIMEOUT).await?;
+        let raw: RawMessage =
+            self.inner.send(&format!("/message/{}/edit", enc(message_guid)), Body::Json(body), REQUEST_TIMEOUT).await?;
         Ok(self.inner.map_message(&raw, Some(chat_guid)).await)
     }
 
-    async fn unsend_message(&self, _: Cleared, _chat_guid: &str, message_guid: &str, part_index: Option<u32>) -> TransportResult<()> {
+    async fn unsend_message(
+        &self,
+        _: Cleared,
+        _chat_guid: &str,
+        message_guid: &str,
+        part_index: Option<u32>,
+    ) -> TransportResult<()> {
         let body = object(vec![("partIndex", part_index.map(Value::from))]);
-        self.inner.call(reqwest::Method::POST, &format!("/message/{}/unsend", enc(message_guid)), Body::Json(body)).await
+        self.inner
+            .call(reqwest::Method::POST, &format!("/message/{}/unsend", enc(message_guid)), Body::Json(body))
+            .await
     }
 
     async fn rename_group(&self, _: Cleared, chat_guid: &str, name: &str) -> TransportResult<()> {
-        self.inner.call(reqwest::Method::PUT, &format!("/chat/{}", enc(chat_guid)), Body::Json(json!({ "displayName": name }))).await
+        self.inner
+            .call(
+                reqwest::Method::PUT,
+                &format!("/chat/{}", enc(chat_guid)),
+                Body::Json(json!({ "displayName": name })),
+            )
+            .await
     }
 
     async fn add_participant(&self, _: Cleared, chat_guid: &str, address: &str) -> TransportResult<()> {
@@ -1328,15 +1589,24 @@ impl Transport for BlueBubblesTransport {
     }
 
     async fn set_group_icon(&self, _: Cleared, chat_guid: &str, path: &Path) -> TransportResult<()> {
-        let form = reqwest::multipart::Form::new().part("icon", file_part(Upload::read(path).await.map_err(unreadable)?, file_name(path)));
-        self.inner.once::<IgnoredAny>(reqwest::Method::POST, &format!("/chat/{}/icon", enc(chat_guid)), Body::Form(form), TRANSFER_TIMEOUT).await?;
+        let form = reqwest::multipart::Form::new()
+            .part("icon", file_part(Upload::read(path).await.map_err(unreadable)?, file_name(path)));
+        self.inner
+            .once::<IgnoredAny>(
+                reqwest::Method::POST,
+                &format!("/chat/{}/icon", enc(chat_guid)),
+                Body::Form(form),
+                TRANSFER_TIMEOUT,
+            )
+            .await?;
         self.inner.forget_chat_icon(chat_guid).await;
         Ok(())
     }
 
     /// The helper answers "unknown" for a Focus the person does not share, the same as none from here.
     async fn focus_status(&self, address: &str) -> TransportResult<FocusStatus> {
-        let data: Value = self.inner.data(reqwest::Method::GET, &format!("/handle/{}/focus", enc(address)), &[], Body::None).await?;
+        let data: Value =
+            self.inner.data(reqwest::Method::GET, &format!("/handle/{}/focus", enc(address)), &[], Body::None).await?;
         Ok(match data.get("status").and_then(Value::as_str) {
             Some("silenced") => FocusStatus::Silenced,
             Some("none") => FocusStatus::None,
@@ -1356,7 +1626,8 @@ impl Transport for BlueBubblesTransport {
     /// The Mac answers, mints a link, admits the first joiner and hangs up its own
     /// side about 15 s later (bluebubbles-helper#38); the link still joins from a browser.
     async fn answer_facetime(&self, _: Cleared, call_uuid: &str) -> TransportResult<String> {
-        let data: Value = self.inner.send(&format!("/facetime/answer/{}", enc(call_uuid)), Body::None, REQUEST_TIMEOUT).await?;
+        let data: Value =
+            self.inner.send(&format!("/facetime/answer/{}", enc(call_uuid)), Body::None, REQUEST_TIMEOUT).await?;
         link(&data)
     }
 
@@ -1437,7 +1708,10 @@ mod tests {
 
     #[test]
     fn an_empty_chat_guids_array_returns_nothing_rather_than_everything() {
-        assert_eq!(build_search_where(&SearchFilters { chat_guids: Some(vec![]), ..filters() }), vec![WhereClause::new("1 = 0", None)]);
+        assert_eq!(
+            build_search_where(&SearchFilters { chat_guids: Some(vec![]), ..filters() }),
+            vec![WhereClause::new("1 = 0", None)]
+        );
     }
 
     #[test]
@@ -1449,7 +1723,10 @@ mod tests {
             ..filters()
         });
         assert_eq!(clauses.len(), 3);
-        assert_eq!(clauses[2].to_json(), json!({ "statement": "chat.guid IN (:...chatGuids)", "args": { "chatGuids": ["a"] } }));
+        assert_eq!(
+            clauses[2].to_json(),
+            json!({ "statement": "chat.guid IN (:...chatGuids)", "args": { "chatGuids": ["a"] } })
+        );
         assert_eq!(clauses[1].to_json(), json!({ "statement": "attachment.mime_type LIKE 'video/%'", "args": {} }));
     }
 
@@ -1474,13 +1751,20 @@ mod tests {
 
     fn transport() -> BlueBubblesTransport {
         BlueBubblesTransport::new(
-            BlueBubblesOptions { url: "http://mac.local:1234/ignored".into(), password: "p&w".into(), attachments_dir: "/cache/attachments".into() },
+            BlueBubblesOptions {
+                url: "http://mac.local:1234/ignored".into(),
+                password: "p&w".into(),
+                attachments_dir: "/cache/attachments".into(),
+            },
             reqwest::Client::new(),
         )
     }
 
     fn transport_at(url: &str, dir: &Path) -> BlueBubblesTransport {
-        BlueBubblesTransport::new(BlueBubblesOptions { url: url.into(), password: "p".into(), attachments_dir: dir.join("attachments") }, reqwest::Client::new())
+        BlueBubblesTransport::new(
+            BlueBubblesOptions { url: url.into(), password: "p".into(), attachments_dir: dir.join("attachments") },
+            reqwest::Client::new(),
+        )
     }
 
     #[tokio::test]
@@ -1497,7 +1781,10 @@ mod tests {
         let inner = &transport.inner;
         let first = inner.fetch_chat_icon("group").await.unwrap();
         assert_eq!(std::fs::read(&first).unwrap(), b"first");
-        assert_eq!(transport_at(&server.url, &dir.join("cache")).inner.fetch_chat_icon("group").await, Some(first.clone()));
+        assert_eq!(
+            transport_at(&server.url, &dir.join("cache")).inner.fetch_chat_icon("group").await,
+            Some(first.clone())
+        );
         assert_eq!(server.requests.lock().len(), 1);
 
         photo.lock().1 = b"second".to_vec();
@@ -1517,7 +1804,11 @@ mod tests {
         let current = answer.clone();
         let server = serve(move |request| {
             let (status, body) = current.lock().clone();
-            if request.path().ends_with("/icon") { Response { content_type: "image/jpeg", ..Response::bytes(status, &body) } } else { Response::json(404, json!({ "status": 404 })) }
+            if request.path().ends_with("/icon") {
+                Response { content_type: "image/jpeg", ..Response::bytes(status, &body) }
+            } else {
+                Response::json(404, json!({ "status": 404 }))
+            }
         })
         .await;
         let dir = crate::dedupe::tests::TestDir::new("icon-doubt");
@@ -1548,8 +1839,12 @@ mod tests {
         let server = serve(move |request| {
             let (status, bytes) = current.lock().clone();
             match request.path() {
-                "/api/v1/server/statistics/totals" => Response::json(200, json!({ "status": 200, "data": { "messages": 0 } })),
-                "/api/v1/message/query" => Response::json(200, json!({ "status": 200, "data": [], "metadata": { "total": 0 } })),
+                "/api/v1/server/statistics/totals" => {
+                    Response::json(200, json!({ "status": 200, "data": { "messages": 0 } }))
+                }
+                "/api/v1/message/query" => {
+                    Response::json(200, json!({ "status": 200, "data": [], "metadata": { "total": 0 } }))
+                }
                 _ => Response::bytes(status, &bytes),
             }
         })
@@ -1583,11 +1878,17 @@ mod tests {
         })
         .await;
         let dir = crate::dedupe::tests::TestDir::new("by-guid");
-        let found = transport_at(&server.url, &dir.join("cache")).messages_by_guid(&["photo".into(), "gone".into()]).await.unwrap();
+        let found = transport_at(&server.url, &dir.join("cache"))
+            .messages_by_guid(&["photo".into(), "gone".into()])
+            .await
+            .unwrap();
         assert_eq!(found.len(), 1);
         assert!(!found[0].attachment_pending && found[0].attachments.len() == 1);
         let asked = asked.lock().clone();
-        assert_eq!(asked["where"][0], json!({ "statement": "message.guid IN (:...guids)", "args": { "guids": ["photo", "gone"] } }));
+        assert_eq!(
+            asked["where"][0],
+            json!({ "statement": "message.guid IN (:...guids)", "args": { "guids": ["photo", "gone"] } })
+        );
         assert_eq!(asked["limit"], 2);
         assert!(asked["with"].as_array().unwrap().contains(&json!("attachments")));
     }
@@ -1621,7 +1922,9 @@ mod tests {
             transport.inner.handle_event("participant-added", vec![added.clone()]).await;
             let Some(TransportEvent::Message(message)) = events.recv().await else { panic!("no message") };
             assert_eq!(message.sender.unwrap().address, "+15555550102");
-            let Some(crate::model::GroupEvent::Join { who: Some(who) }) = message.group_event else { panic!("nobody joined") };
+            let Some(crate::model::GroupEvent::Join { who: Some(who) }) = message.group_event else {
+                panic!("nobody joined")
+            };
             assert_eq!(who.address, "+15555550107");
         }
         assert_eq!(server.requests.lock().iter().filter(|request| request.path() == "/api/v1/handle/query").count(), 1);
@@ -1645,7 +1948,8 @@ mod tests {
             for _ in 0..2 {
                 assert!(transport.inner.people_in([&joined]).await.is_empty());
             }
-            let offsets: Vec<i64> = server.requests.lock().iter().map(|request| request.json()["offset"].as_i64().unwrap()).collect();
+            let offsets: Vec<i64> =
+                server.requests.lock().iter().map(|request| request.json()["offset"].as_i64().unwrap()).collect();
             assert_eq!(offsets, [0, 1000]);
         }
     }
@@ -1667,18 +1971,28 @@ mod tests {
         };
         let queued = json!({ "status": 400, "message": "bad", "error": { "message": "Message is already queued to be sent! (Temp GUID: t)" } });
         assert!(matches!(send(400, queued).await, TransportError::Queued(_)));
-        assert!(matches!(send(400, json!({ "status": 400, "message": "No such chat" })).await, TransportError::Server { status: 400, .. }));
+        assert!(matches!(
+            send(400, json!({ "status": 400, "message": "No such chat" })).await,
+            TransportError::Server { status: 400, .. }
+        ));
         assert!(matches!(send(200, json!({ "status": 200, "message": "Success" })).await, TransportError::Network(_)));
-        assert!(matches!(send(200, json!({ "status": 200, "message": "Success", "data": { "guid": 5 } })).await, TransportError::Network(_)));
+        assert!(matches!(
+            send(200, json!({ "status": 200, "message": "Success", "data": { "guid": 5 } })).await,
+            TransportError::Network(_)
+        ));
     }
 
     #[tokio::test]
     async fn only_a_connection_that_was_never_made_says_a_send_did_not_leave() {
         // Bound and never accepting is a port nobody else gets; dropped, it refuses.
-        let closed = format!("http://{}", tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap());
+        let closed =
+            format!("http://{}", tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap());
         let dir = crate::dedupe::tests::TestDir::new("unsent");
         let nobody = transport_at(&closed, &dir.join("cache"));
-        assert!(matches!(nobody.send_text(Cleared::unchecked(), "chat", "hi", SendTextOptions::default()).await, Err(TransportError::Unsent(_))));
+        assert!(matches!(
+            nobody.send_text(Cleared::unchecked(), "chat", "hi", SendTextOptions::default()).await,
+            Err(TransportError::Unsent(_))
+        ));
 
         type Answer = fn(&str) -> Response;
         let answers: [Answer; 5] = [
@@ -1686,7 +2000,9 @@ mod tests {
             |to| Response::redirect(307, to),
             |_| Response { status: 302, ..Response::json(302, json!({ "status": 400, "message": "No" })) },
             |_| Response::lost(),
-            |_| Response::json(200, json!({ "status": 200, "message": "Success", "data": { "guid": "g" } })).cut_short(),
+            |_| {
+                Response::json(200, json!({ "status": 200, "message": "Success", "data": { "guid": "g" } })).cut_short()
+            },
         ];
         for (index, answer) in answers.into_iter().enumerate() {
             let to = closed.clone();
@@ -1707,7 +2023,8 @@ mod tests {
         let dir = crate::dedupe::tests::TestDir::new("changes");
         let transport = transport_at("http://127.0.0.1:1", &dir.join("cache"));
         let mut events = transport.subscribe();
-        let message = json!({ "guid": "g", "text": "hi", "dateCreated": 1, "isFromMe": false, "chats": [{ "guid": "chat" }] });
+        let message =
+            json!({ "guid": "g", "text": "hi", "dateCreated": 1, "isFromMe": false, "chats": [{ "guid": "chat" }] });
         for name in ["new-message", "updated-message", "message-send-error"] {
             transport.inner.handle_event(name, vec![message.clone()]).await;
             let event = events.recv().await.unwrap();
@@ -1718,24 +2035,34 @@ mod tests {
 
     #[test]
     fn rest_urls_carry_the_password_and_encode_guids() {
-        let url = transport().inner.url(&format!("/chat/{}/message", enc("any;-;+15555550100")), &[("limit", "10".into())]);
-        assert_eq!(url.as_str(), "http://mac.local:1234/api/v1/chat/any%3B-%3B%2B15555550100/message?password=p%26w&limit=10");
+        let url =
+            transport().inner.url(&format!("/chat/{}/message", enc("any;-;+15555550100")), &[("limit", "10".into())]);
+        assert_eq!(
+            url.as_str(),
+            "http://mac.local:1234/api/v1/chat/any%3B-%3B%2B15555550100/message?password=p%26w&limit=10"
+        );
         assert_eq!(transport().inner.avatars_dir(), PathBuf::from("/cache/avatars"));
     }
 
     #[test]
     fn envelopes_unwrap_to_data_or_the_servers_message() {
-        let ok: Envelope<Vec<u32>> = serde_json::from_str(r#"{"status":200,"message":"Success","data":[1,2]}"#).unwrap();
+        let ok: Envelope<Vec<u32>> =
+            serde_json::from_str(r#"{"status":200,"message":"Success","data":[1,2]}"#).unwrap();
         assert!(ok.failure(reqwest::StatusCode::OK).is_none());
         assert_eq!(ok.data, Some(vec![1, 2]));
-        let failed: Envelope<IgnoredAny> =
-            serde_json::from_str(r#"{"status":404,"message":"Not found","error":{"type":"Database Error","message":"Chat does not exist"}}"#).unwrap();
+        let failed: Envelope<IgnoredAny> = serde_json::from_str(
+            r#"{"status":404,"message":"Not found","error":{"type":"Database Error","message":"Chat does not exist"}}"#,
+        )
+        .unwrap();
         assert_eq!(
             failed.failure(reqwest::StatusCode::NOT_FOUND),
             Some(TransportError::Server { status: 404, message: "Chat does not exist".into() })
         );
-        let encrypted: Envelope<IgnoredAny> = serde_json::from_str(r#"{"status":200,"encrypted":true,"data":"abc"}"#).unwrap();
-        assert!(matches!(encrypted.failure(reqwest::StatusCode::OK), Some(TransportError::Server { message, .. }) if message.contains("Encrypt communications")));
+        let encrypted: Envelope<IgnoredAny> =
+            serde_json::from_str(r#"{"status":200,"encrypted":true,"data":"abc"}"#).unwrap();
+        assert!(
+            matches!(encrypted.failure(reqwest::StatusCode::OK), Some(TransportError::Server { message, .. }) if message.contains("Encrypt communications"))
+        );
     }
 
     #[test]
@@ -1748,7 +2075,9 @@ mod tests {
         let scheduled = to_scheduled_message(&raw).unwrap();
         assert_eq!(scheduled.id, "7");
         assert_eq!(scheduled.send_at, 1_790_330_400_000);
-        let epoch: RawScheduledMessage = serde_json::from_value(json!({ "id": "8", "type": "send-message", "payload": {}, "scheduledFor": 5 })).unwrap();
+        let epoch: RawScheduledMessage =
+            serde_json::from_value(json!({ "id": "8", "type": "send-message", "payload": {}, "scheduledFor": 5 }))
+                .unwrap();
         assert_eq!(to_scheduled_message(&epoch).unwrap().send_at, 5);
     }
 
@@ -1761,10 +2090,15 @@ mod tests {
     async fn a_contact_list_without_photos_keeps_the_ones_already_saved() {
         let dir = crate::dedupe::tests::TestDir::new("avatars");
         let transport = BlueBubblesTransport::new(
-            BlueBubblesOptions { url: "http://mac.local:1234".into(), password: "p".into(), attachments_dir: dir.join("attachments") },
+            BlueBubblesOptions {
+                url: "http://mac.local:1234".into(),
+                password: "p".into(),
+                attachments_dir: dir.join("attachments"),
+            },
             reqwest::Client::new(),
         );
-        let raw: RawContact = serde_json::from_value(json!({ "id": "1", "displayName": "Riley", "avatar": "aGVsbG8=" })).unwrap();
+        let raw: RawContact =
+            serde_json::from_value(json!({ "id": "1", "displayName": "Riley", "avatar": "aGVsbG8=" })).unwrap();
         let saved = transport.inner.save_contact_avatar(&raw, true).await.unwrap();
         let bare: RawContact = serde_json::from_value(json!({ "id": "1", "displayName": "Riley" })).unwrap();
         assert_eq!(transport.inner.save_contact_avatar(&bare, false).await, Some(saved));
@@ -1779,8 +2113,14 @@ mod tests {
         let before = read(json!([casey, drew]));
         assert_eq!(before, read(json!([drew, casey])));
         assert_ne!(before, read(json!([casey])));
-        assert_ne!(before, read(json!([casey, { "id": "2", "displayName": "Drew B", "emails": [{ "address": "drew@example.com" }] }])));
-        assert_ne!(before, read(json!([casey, { "id": "2", "displayName": "Drew", "emails": [{ "address": "drew@example.org" }] }])));
+        assert_ne!(
+            before,
+            read(json!([casey, { "id": "2", "displayName": "Drew B", "emails": [{ "address": "drew@example.com" }] }]))
+        );
+        assert_ne!(
+            before,
+            read(json!([casey, { "id": "2", "displayName": "Drew", "emails": [{ "address": "drew@example.org" }] }]))
+        );
     }
 
     /// Read-only calls against the server in `~/.config/messages/config.json`:
@@ -1790,8 +2130,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore]
     async fn live_server() {
-        let config_dir = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| dirs::home_dir().unwrap().join(".config"));
-        let config: Value = serde_json::from_slice(&std::fs::read(config_dir.join("messages/config.json")).unwrap()).unwrap();
+        let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| dirs::home_dir().unwrap().join(".config"));
+        let config: Value =
+            serde_json::from_slice(&std::fs::read(config_dir.join("messages/config.json")).unwrap()).unwrap();
         let url = config["server"]["url"].as_str().unwrap().to_owned();
         let password = config["server"]["password"].as_str().unwrap().to_owned();
         let dir = crate::dedupe::tests::TestDir::new("live");
@@ -1803,33 +2146,59 @@ mod tests {
 
         let started = std::time::Instant::now();
         let info = transport.connect().await.unwrap();
-        println!("connected in {:?}: server {} macOS {:?} private_api {} helper {}", started.elapsed(), info.version, info.macos_version, info.private_api, info.helper_connected);
+        println!(
+            "connected in {:?}: server {} macOS {:?} private_api {} helper {}",
+            started.elapsed(),
+            info.version,
+            info.macos_version,
+            info.private_api,
+            info.helper_connected
+        );
 
         let chats = transport.list_chats(ListChatsOptions { limit: Some(10), offset: None }).await.unwrap();
         let groups = chats.items.iter().filter(|chat| chat.is_group).count();
         let icons = chats.items.iter().filter(|chat| chat.icon.is_some()).count();
-        println!("chats: {} (groups {groups}, icons {icons}), services {:?}", chats.items.len(), chats.items.iter().map(|chat| chat.service).collect::<Vec<_>>());
+        println!(
+            "chats: {} (groups {groups}, icons {icons}), services {:?}",
+            chats.items.len(),
+            chats.items.iter().map(|chat| chat.service).collect::<Vec<_>>()
+        );
 
         let first = &chats.items[0];
-        let page = transport.load_messages(&first.guid, LoadMessagesOptions { limit: 10, before: None, offset: 0 }).await.unwrap();
+        let page = transport
+            .load_messages(&first.guid, LoadMessagesOptions { limit: 10, before: None, offset: 0 })
+            .await
+            .unwrap();
         let sorted = page.items.windows(2).all(|pair| pair[0].date <= pair[1].date);
-        println!("page: {} messages, has_more {}, ascending {sorted}, with parts {}", page.items.len(), page.has_more, page.items.iter().filter(|m| m.parts.is_some()).count());
+        println!(
+            "page: {} messages, has_more {}, ascending {sorted}, with parts {}",
+            page.items.len(),
+            page.has_more,
+            page.items.iter().filter(|m| m.parts.is_some()).count()
+        );
 
         let now = chrono::Utc::now().timestamp_millis();
         let sweep = transport
-            .search_messages("", &SearchFilters { after: Some(now - 7 * 24 * 3_600_000), limit: Some(10), ..Default::default() })
+            .search_messages(
+                "",
+                &SearchFilters { after: Some(now - 7 * 24 * 3_600_000), limit: Some(10), ..Default::default() },
+            )
             .await
             .unwrap();
         println!("search: {} messages since a week ago", sweep.len());
         let contacts = transport.list_contacts().await.unwrap();
         let everyone = transport.list_chats(ListChatsOptions { limit: Some(200), offset: None }).await.unwrap().items;
         let named = everyone.iter().flat_map(|chat| &chat.participants).find_map(|handle| handle.name.clone());
-        let mut queries: Vec<String> = ["has:photo", "has:video", "has:file", "has:link", "from:me", "in:nobody-by-this-name"].map(str::to_owned).to_vec();
+        let mut queries: Vec<String> =
+            ["has:photo", "has:video", "has:file", "has:link", "from:me", "in:nobody-by-this-name"]
+                .map(str::to_owned)
+                .to_vec();
         queries.extend(named.map(|name| format!("from:\"{name}\"")));
         let shared: Vec<Arc<Chat>> = everyone.into_iter().map(Arc::new).collect();
         for query in queries {
             let context = crate::search::SearchContext { contacts: &contacts, chats: &shared };
-            let (text, filters) = crate::search::resolve_search_query(&crate::search::parse_search_query(&query), &context);
+            let (text, filters) =
+                crate::search::resolve_search_query(&crate::search::parse_search_query(&query), &context);
             let found = transport.search_messages(&text, &SearchFilters { limit: Some(20), ..filters }).await.unwrap();
             println!("search {}: {} messages", query.split('"').next().unwrap(), found.len());
         }
@@ -1843,11 +2212,18 @@ mod tests {
             .flat_map(|message| message.attachments.iter())
             .find(|attachment| attachment.bytes < 20_000_000);
         if let Some(attachment) = attachment {
-            let options = AttachmentPathOptions { name: Some(attachment.name.clone()), mime: Some(attachment.mime.clone()), sticker: attachment.is_sticker };
+            let options = AttachmentPathOptions {
+                name: Some(attachment.name.clone()),
+                mime: Some(attachment.mime.clone()),
+                sticker: attachment.is_sticker,
+            };
             let path = transport.attachment_path(&attachment.guid, options, Arc::new(|_| {})).await.unwrap();
             let size = std::fs::metadata(&path).unwrap().len();
             let header = crate::image::image_size(&path.to_string_lossy()).await;
-            println!("attachment {} ({}): {size} bytes, header size {header:?}, server size {:?}x{:?}", attachment.mime, attachment.bytes, attachment.width, attachment.height);
+            println!(
+                "attachment {} ({}): {size} bytes, header size {header:?}, server size {:?}x{:?}",
+                attachment.mime, attachment.bytes, attachment.width, attachment.height
+            );
         } else {
             println!("attachment: none in the sample");
         }
@@ -1859,10 +2235,16 @@ mod tests {
                 TransportEvent::Connection { status, error } => format!("connection {status:?} {error:?}"),
                 TransportEvent::Server(_) => "server".into(),
                 TransportEvent::MessageChanged(_) => "message changed".into(),
-                TransportEvent::Message(message) => format!("message reaction={} attachments={}", message.reaction.is_some(), message.attachments.len()),
+                TransportEvent::Message(message) => {
+                    format!("message reaction={} attachments={}", message.reaction.is_some(), message.attachments.len())
+                }
                 TransportEvent::Chat(_) => "chat".into(),
                 TransportEvent::ChatRemoved { .. } => "chat removed".into(),
-                TransportEvent::Contacts(list) => format!("contacts {} photos {}", list.len(), list.iter().filter(|contact| contact.avatar.is_some()).count()),
+                TransportEvent::Contacts(list) => format!(
+                    "contacts {} photos {}",
+                    list.len(),
+                    list.iter().filter(|contact| contact.avatar.is_some()).count()
+                ),
                 TransportEvent::Typing { typing, .. } => format!("typing {typing}"),
                 TransportEvent::Read { read, .. } => format!("read {read}"),
                 TransportEvent::FaceTime { status, .. } => format!("facetime {status:?}"),

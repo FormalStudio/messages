@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 #[cfg(any(test, all(unix, not(target_os = "macos"))))]
-use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 #[cfg(not(windows))]
 use tokio::process::Command;
 
@@ -21,7 +21,12 @@ pub fn parse_uri_list(text: &str) -> Vec<PathBuf> {
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .filter(|line| line.starts_with("file://"))
-        .filter_map(|line| percent_encoding::percent_decode_str(&line["file://".len()..]).decode_utf8().ok().map(|s| PathBuf::from(s.into_owned())))
+        .filter_map(|line| {
+            percent_encoding::percent_decode_str(&line["file://".len()..])
+                .decode_utf8()
+                .ok()
+                .map(|s| PathBuf::from(s.into_owned()))
+        })
         .filter(|path| path.exists())
         .collect()
 }
@@ -63,7 +68,11 @@ async fn save_clipboard_image(dir: &Path, mime: &str, bytes: &[u8]) -> io::Resul
 #[cfg(all(unix, not(target_os = "macos")))]
 async fn linux_clipboard_attachments(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-    let types = if wayland { command_lines("wl-paste", &["--list-types"]).await } else { command_lines("xclip", &["-selection", "clipboard", "-t", "TARGETS", "-o"]).await };
+    let types = if wayland {
+        command_lines("wl-paste", &["--list-types"]).await
+    } else {
+        command_lines("xclip", &["-selection", "clipboard", "-t", "TARGETS", "-o"]).await
+    };
 
     if types.iter().any(|t| t == "text/uri-list") {
         let bytes = if wayland {
@@ -78,18 +87,25 @@ async fn linux_clipboard_attachments(dir: &Path) -> io::Result<Vec<PathBuf>> {
     }
 
     let Some(image_type) = types.into_iter().find(|t| t.starts_with("image/")) else { return Ok(vec![]) };
-    let bytes = if wayland { command_output("wl-paste", &["--type", &image_type]).await } else { command_output("xclip", &["-selection", "clipboard", "-t", &image_type, "-o"]).await };
+    let bytes = if wayland {
+        command_output("wl-paste", &["--type", &image_type]).await
+    } else {
+        command_output("xclip", &["-selection", "clipboard", "-t", &image_type, "-o"]).await
+    };
     Ok(vec![save_clipboard_image(dir, &image_type, &bytes).await?])
 }
 
 #[cfg(target_os = "macos")]
 async fn run_osascript(script: &str) -> Option<String> {
-    let output = Command::new("osascript").arg("-e").arg(script).stdout(Stdio::piped()).stderr(Stdio::null()).output().await.ok()?;
-    if output.status.success() {
-        Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-    } else {
-        None
-    }
+    let output = Command::new("osascript")
+        .arg("-e")
+        .arg(script)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if output.status.success() { Some(String::from_utf8_lossy(&output.stdout).trim().to_owned()) } else { None }
 }
 
 #[cfg(target_os = "macos")]
@@ -125,7 +141,8 @@ elseif ([Windows.Forms.Clipboard]::ContainsImage()) {{\n\
   }} catch {{ '{UNSAVED}' + $_.Exception.GetBaseException().Message }}\n\
 }}"
     );
-    let env: std::collections::HashMap<&str, String> = [("MESSAGES_TARGET", target.to_string_lossy().into_owned())].into_iter().collect();
+    let env: std::collections::HashMap<&str, String> =
+        [("MESSAGES_TARGET", target.to_string_lossy().into_owned())].into_iter().collect();
     pasted(&crate::windows::powershell(&script, &env).await.unwrap_or_default(), made)
 }
 
@@ -141,7 +158,13 @@ fn pasted(printed: &str, made: io::Result<()>) -> io::Result<Vec<PathBuf>> {
         made?;
         return Err(io::Error::other(reason.to_owned()));
     }
-    Ok(printed.lines().map(str::trim).filter(|line| !line.is_empty()).map(PathBuf::from).filter(|path| path.exists()).collect())
+    Ok(printed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.exists())
+        .collect())
 }
 
 /// Local paths of what the clipboard holds: its files, or its image, saved in `dir`. Empty when
@@ -181,7 +204,13 @@ pub async fn copy_text(text: &str) {
         } else {
             ("xclip", &["-selection", "clipboard"])
         };
-        let mut child = match Command::new(cmd).args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+        let mut child = match Command::new(cmd)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
             Ok(child) => child,
             Err(error) => {
                 tracing::error!("clipboard: {error}");
@@ -257,11 +286,27 @@ const ENCODE_URI_SAFE: &AsciiSet = &NON_ALPHANUMERIC
 async fn linux_copy_file(source: &Path, mime: &str) {
     let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
     let png = if mime.starts_with("image/") { png_for(source, mime).await } else { None };
-    let mime_type = if png.is_some() { "image/png".to_owned() } else if mime.starts_with("image/") { mime.to_owned() } else { "text/uri-list".to_owned() };
+    let mime_type = if png.is_some() {
+        "image/png".to_owned()
+    } else if mime.starts_with("image/") {
+        mime.to_owned()
+    } else {
+        "text/uri-list".to_owned()
+    };
 
     if mime_type == "text/uri-list" {
-        let command = if wayland { vec!["wl-copy", "--type", &mime_type] } else { vec!["xclip", "-selection", "clipboard", "-t", &mime_type] };
-        let mut child = match Command::new(command[0]).args(&command[1..]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+        let command = if wayland {
+            vec!["wl-copy", "--type", &mime_type]
+        } else {
+            vec!["xclip", "-selection", "clipboard", "-t", &mime_type]
+        };
+        let mut child = match Command::new(command[0])
+            .args(&command[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
             Ok(child) => child,
             Err(error) => {
                 tracing::error!("clipboard: {error}");
@@ -286,8 +331,18 @@ async fn linux_copy_file(source: &Path, mime: &str) {
             return;
         }
     };
-    let command = if wayland { vec!["wl-copy", "--type", &mime_type] } else { vec!["xclip", "-selection", "clipboard", "-t", &mime_type] };
-    let _ = Command::new(command[0]).args(&command[1..]).stdin(Stdio::from(file)).stdout(Stdio::null()).stderr(Stdio::null()).status().await;
+    let command = if wayland {
+        vec!["wl-copy", "--type", &mime_type]
+    } else {
+        vec!["xclip", "-selection", "clipboard", "-t", &mime_type]
+    };
+    let _ = Command::new(command[0])
+        .args(&command[1..])
+        .stdin(Stdio::from(file))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
 }
 
 /// An image goes on as the bitmap plus the file, so a browser pastes the picture and Finder pastes the file.
@@ -305,7 +360,15 @@ async fn mac_copy_file(source: &Path, mime: &str) {
         "ObjC.import('AppKit')\nconst pb = $.NSPasteboard.generalPasteboard\npb.clearContents\nconst items = $.NSMutableArray.alloc.init\n{image_line}\nitems.addObject($.NSURL.fileURLWithPath({0}))\npb.writeObjects(items)\n",
         serde_json::to_string(&source.to_string_lossy()).unwrap_or_default()
     );
-    let _ = Command::new("osascript").arg("-l").arg("JavaScript").arg("-e").arg(&script).stdout(Stdio::null()).stderr(Stdio::null()).status().await;
+    let _ = Command::new("osascript")
+        .arg("-l")
+        .arg("JavaScript")
+        .arg("-e")
+        .arg(&script)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
 }
 
 /// Same pairing as macOS: the bitmap for whatever pastes pictures, the file drop for Explorer.
@@ -318,8 +381,12 @@ $files = New-Object Collections.Specialized.StringCollection\n\
 [void]$files.Add($env:MESSAGES_SOURCE)\n\
 $data.SetFileDropList($files)\n\
 [Windows.Forms.Clipboard]::SetDataObject($data, $true)";
-    let env: std::collections::HashMap<&str, String> =
-        [("MESSAGES_SOURCE", source.to_string_lossy().into_owned()), ("MESSAGES_IMAGE", if mime.starts_with("image/") { "1".to_owned() } else { "0".to_owned() })].into_iter().collect();
+    let env: std::collections::HashMap<&str, String> = [
+        ("MESSAGES_SOURCE", source.to_string_lossy().into_owned()),
+        ("MESSAGES_IMAGE", if mime.starts_with("image/") { "1".to_owned() } else { "0".to_owned() }),
+    ]
+    .into_iter()
+    .collect();
     let _ = crate::windows::powershell(script, &env).await;
 }
 
@@ -374,7 +441,10 @@ mod tests {
     async fn an_image_that_cannot_be_saved_is_an_error() {
         let dir = crate::testing::temp_dir("paste");
         let saved = save_clipboard_image(&dir.join("new"), "image/jpeg", b"pixels").await.unwrap();
-        assert_eq!((saved.extension().unwrap().to_str(), std::fs::read(&saved).unwrap()), (Some("jpg"), b"pixels".to_vec()));
+        assert_eq!(
+            (saved.extension().unwrap().to_str(), std::fs::read(&saved).unwrap()),
+            (Some("jpg"), b"pixels".to_vec())
+        );
         assert!(save_clipboard_image(&saved, "image/png", b"pixels").await.is_err());
         assert!(save_clipboard_image(&dir, "image/png", b"").await.is_err());
         std::fs::remove_dir_all(&dir).ok();

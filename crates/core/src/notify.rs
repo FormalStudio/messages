@@ -1,7 +1,7 @@
 //! What a notification says about an incoming message. nd-system shows it, under the app id
 //! the package ships (`dev.formalsnake.messages`).
 
-use crate::model::{chat_title, handle_name, tapback_glyph, Chat, Message};
+use crate::model::{Chat, Message, chat_title, handle_name, tapback_glyph};
 
 fn summary(message: &Message) -> String {
     if message.date_retracted.is_some() {
@@ -53,7 +53,10 @@ pub fn notification_body(chat: &Chat, message: &Message, target: Option<&Message
                 }
             },
         );
-        return Some(format!("{sender} reacted {} to {quoted}", tapback_glyph(reaction.kind, reaction.emoji.as_deref())));
+        return Some(format!(
+            "{sender} reacted {} to {quoted}",
+            tapback_glyph(reaction.kind, reaction.emoji.as_deref())
+        ));
     }
     let text = summary(message);
     Some(if chat.is_group && message.sender.is_some() { format!("{sender}: {text}") } else { text })
@@ -85,11 +88,23 @@ mod tests {
     }
 
     fn sender() -> Handle {
-        Handle { address: "+15551234567".to_owned(), service: Service::IMessage, name: Some("Alex".to_owned()), avatar: None }
+        Handle {
+            address: "+15551234567".to_owned(),
+            service: Service::IMessage,
+            name: Some("Alex".to_owned()),
+            avatar: None,
+        }
     }
 
     fn message(text: &str) -> Message {
-        Message { guid: "m1".to_owned(), chat_guid: "c1".to_owned(), text: text.to_owned(), sender: Some(sender()), service: Service::IMessage, ..Default::default() }
+        Message {
+            guid: "m1".to_owned(),
+            chat_guid: "c1".to_owned(),
+            text: text.to_owned(),
+            sender: Some(sender()),
+            service: Service::IMessage,
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -105,14 +120,26 @@ mod tests {
     #[test]
     fn a_removed_tapback_produces_no_notification() {
         let mut m = message("");
-        m.reaction = Some(Reaction { target_guid: "t1".to_owned(), kind: TapbackKind::Love, emoji: None, removed: true, part: 0 });
+        m.reaction = Some(Reaction {
+            target_guid: "t1".to_owned(),
+            kind: TapbackKind::Love,
+            emoji: None,
+            removed: true,
+            part: 0,
+        });
         assert_eq!(notification_body(&chat(false), &m, None), None);
     }
 
     #[test]
     fn a_tapback_quotes_the_target_message() {
         let mut m = message("");
-        m.reaction = Some(Reaction { target_guid: "t1".to_owned(), kind: TapbackKind::Love, emoji: None, removed: false, part: 0 });
+        m.reaction = Some(Reaction {
+            target_guid: "t1".to_owned(),
+            kind: TapbackKind::Love,
+            emoji: None,
+            removed: false,
+            part: 0,
+        });
         let target = message("Still on for Friday?");
         let body = notification_body(&chat(false), &m, Some(&target)).unwrap();
         assert!(body.contains("Alex reacted"));
@@ -133,7 +160,13 @@ mod tests {
         let body = notification_body(&chat(true), &pending, None).unwrap();
         assert!(body.ends_with(": Sent an attachment"), "{body}");
         let reaction = Message {
-            reaction: Some(Reaction { target_guid: "m1".to_owned(), kind: TapbackKind::Love, emoji: None, removed: false, part: 0 }),
+            reaction: Some(Reaction {
+                target_guid: "m1".to_owned(),
+                kind: TapbackKind::Love,
+                emoji: None,
+                removed: false,
+                part: 0,
+            }),
             ..message("")
         };
         assert!(notification_body(&chat(false), &reaction, Some(&pending)).unwrap().ends_with("to an attachment"));

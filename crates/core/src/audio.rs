@@ -178,7 +178,11 @@ fn open_stream() -> Option<Opened> {
     Some((stream, format, shared))
 }
 
-fn build<T: SizedSample + FromSample<f32>>(device: &cpal::Device, config: cpal::StreamConfig, shared: Arc<Shared>) -> Option<cpal::Stream> {
+fn build<T: SizedSample + FromSample<f32>>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    shared: Arc<Shared>,
+) -> Option<cpal::Stream> {
     let callback = move |out: &mut [T], _: &cpal::OutputCallbackInfo| fill(out, &shared);
     match device.build_output_stream(config, callback, |error| tracing::warn!("audio stream: {error}"), None) {
         Ok(stream) => Some(stream),

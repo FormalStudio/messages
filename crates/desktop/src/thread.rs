@@ -640,7 +640,11 @@ impl Thread {
                 .filter(|a| !a.hidden)
                 .filter_map(|a| {
                     let path = a.local_path.clone()?;
-                    let source = if a.mime.starts_with("image/") { format!("img-{}", a.guid) } else { format!("att-{}", a.guid) };
+                    let source = if a.mime.starts_with("image/") {
+                        format!("img-{}", a.guid)
+                    } else {
+                        format!("att-{}", a.guid)
+                    };
                     Some((a.guid.clone(), nd::system::PreviewItem { path, source: Some(source.into()) }))
                 })
                 .collect()

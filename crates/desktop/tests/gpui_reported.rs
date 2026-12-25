@@ -181,7 +181,9 @@ fn real_the_gif_favourites_scroll() {
         .collect();
     let json = serde_json::json!({ "server": null, "klipy": { "apiKey": "test" }, "gifFavorites": favorites });
     std::fs::write(config.join("messages/config.json"), json.to_string()).unwrap();
-    let app = open_alex(LaunchOptions::new(env!("CARGO_BIN_EXE_messages")).env("XDG_CONFIG_HOME", config.display().to_string()));
+    let app = open_alex(
+        LaunchOptions::new(env!("CARGO_BIN_EXE_messages")).env("XDG_CONFIG_HOME", config.display().to_string()),
+    );
     app.get_by_test_id("composer.attach").click().unwrap();
     app.get_by_text("GIFs").click().unwrap();
     let results = app.get_by_test_id("gif-results");
@@ -201,7 +203,10 @@ fn real_the_gif_favourites_scroll() {
     shot(&app, "gif-favourites-scrolled");
     let after = last.bounding_box().unwrap().expect("the last favourite is laid out");
 
-    assert!(after.y + after.height <= r.y + r.height + 1., "the last favourite scrolled into the grid: {after:?} in {r:?}");
+    assert!(
+        after.y + after.height <= r.y + r.height + 1.,
+        "the last favourite scrolled into the grid: {after:?} in {r:?}"
+    );
 }
 
 /// The details inspector slides in: part way through, it shows a part of its width.
@@ -261,10 +266,10 @@ fn real_the_tray_shows_the_app_icon() {
     let data = dir.join("data");
     let icon = data.join("icons/hicolor/512x512/apps/dev.formalsnake.messages.png");
     std::fs::create_dir_all(icon.parent().unwrap()).unwrap();
-    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../../packaging/linux/dev.formalsnake.messages.png"), &icon).unwrap();
-    let app = open_alex(
-        LaunchOptions::new(env!("CARGO_BIN_EXE_messages")).env("XDG_DATA_HOME", data.display().to_string()),
-    );
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../../packaging/linux/dev.formalsnake.messages.png"), &icon)
+        .unwrap();
+    let app =
+        open_alex(LaunchOptions::new(env!("CARGO_BIN_EXE_messages")).env("XDG_DATA_HOME", data.display().to_string()));
     let mut bar = app.client(&waybar).arg("-c").arg(&config).arg("-s").arg(&style).spawn().unwrap();
     std::thread::sleep(Duration::from_secs(4));
     let names = std::process::Command::new("busctl").args(["--user", "list", "--no-legend"]).output().unwrap();

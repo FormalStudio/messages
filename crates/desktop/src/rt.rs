@@ -67,10 +67,7 @@ pub fn pump<T: Send + 'static>(
 ) {
     type Handle<T> = std::rc::Rc<dyn Fn(T, &mut App)>;
     let handle = std::rc::Rc::new(handle);
-    fn next<T: Send + 'static>(
-        mut rx: tokio::sync::mpsc::UnboundedReceiver<T>,
-        handle: Handle<T>,
-    ) {
+    fn next<T: Send + 'static>(mut rx: tokio::sync::mpsc::UnboundedReceiver<T>, handle: Handle<T>) {
         spawn(
             async move {
                 let first = rx.recv().await?;

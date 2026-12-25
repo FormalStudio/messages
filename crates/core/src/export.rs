@@ -7,7 +7,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Local};
 
 use crate::format::hhmm;
-use crate::model::{chat_title, handle_name, tapback_glyph, Chat, GroupEvent, Handle, Message, Millis};
+use crate::model::{Chat, GroupEvent, Handle, Message, Millis, chat_title, handle_name, tapback_glyph};
 
 fn day_heading(ms: Millis) -> String {
     DateTime::from_timestamp_millis(ms).unwrap_or_default().with_timezone(&Local).format("%A, %B %-d, %Y").to_string()
@@ -28,7 +28,13 @@ fn attachments_text(message: &Message) -> String {
     if message.attachment_pending {
         return "[Attachment]".to_owned();
     }
-    message.attachments.iter().filter(|item| !item.hidden).map(|item| format!("[{}]", item.name)).collect::<Vec<_>>().join(" ")
+    message
+        .attachments
+        .iter()
+        .filter(|item| !item.hidden)
+        .map(|item| format!("[{}]", item.name))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn tapback_text(tapbacks: &[crate::model::Tapback]) -> String {
@@ -63,7 +69,10 @@ fn message_line(message: &Message) -> String {
     } else {
         message.text.clone()
     };
-    let parts: Vec<String> = [body, attachments_text(message), tapback_text(&message.tapbacks)].into_iter().filter(|p| !p.is_empty()).collect();
+    let parts: Vec<String> = [body, attachments_text(message), tapback_text(&message.tapbacks)]
+        .into_iter()
+        .filter(|p| !p.is_empty())
+        .collect();
     format!("**{who}** {}  {}", hhmm(message.date), parts.join(" ")).trim_end().to_owned()
 }
 
@@ -94,12 +103,17 @@ fn sanitize_filename(name: &str) -> String {
 
 /// `~/Downloads/<title with /\\:*?"<>| replaced> <YYYY-MM-DD>.md`.
 pub fn export_file_path(chat: &Chat, now: Millis) -> PathBuf {
-    let date = DateTime::from_timestamp_millis(now).unwrap_or_default().with_timezone(&Local).format("%Y-%m-%d").to_string();
+    let date =
+        DateTime::from_timestamp_millis(now).unwrap_or_default().with_timezone(&Local).format("%Y-%m-%d").to_string();
     let home = dirs::home_dir().unwrap_or_default();
     home.join("Downloads").join(format!("{} {date}.md", sanitize_filename(&chat_title(chat))))
 }
 
-pub async fn write_conversation_export(chat: &Chat, handles: &[Handle], messages: &[Arc<Message>]) -> anyhow::Result<PathBuf> {
+pub async fn write_conversation_export(
+    chat: &Chat,
+    handles: &[Handle],
+    messages: &[Arc<Message>],
+) -> anyhow::Result<PathBuf> {
     let now = chrono::Utc::now().timestamp_millis();
     let file_path = export_file_path(chat, now);
     if let Some(parent) = file_path.parent() {
@@ -116,11 +130,21 @@ mod tests {
     use crate::model::{Attachment, Service, Tapback, TapbackKind};
 
     fn alex() -> Handle {
-        Handle { address: "+14155550134".to_owned(), service: Service::IMessage, name: Some("Alex Rivera".to_owned()), avatar: None }
+        Handle {
+            address: "+14155550134".to_owned(),
+            service: Service::IMessage,
+            name: Some("Alex Rivera".to_owned()),
+            avatar: None,
+        }
     }
 
     fn ben() -> Handle {
-        Handle { address: "+14155550170".to_owned(), service: Service::IMessage, name: Some("Ben Okafor".to_owned()), avatar: None }
+        Handle {
+            address: "+14155550170".to_owned(),
+            service: Service::IMessage,
+            name: Some("Ben Okafor".to_owned()),
+            avatar: None,
+        }
     }
 
     fn chat(is_group: bool, display_name: Option<&str>) -> Chat {
@@ -180,7 +204,8 @@ mod tests {
 
     #[test]
     fn formats_a_line_as_sender_hhmm_text() {
-        let markdown = format_conversation_markdown(&chat(false, None), &[alex()], &[Arc::new(message("coffee at 4?"))]);
+        let markdown =
+            format_conversation_markdown(&chat(false, None), &[alex()], &[Arc::new(message("coffee at 4?"))]);
         assert!(markdown.contains("**Alex Rivera** 09:15  coffee at 4?"));
     }
 
@@ -203,7 +228,8 @@ mod tests {
         let mut m3 = message("c");
         m3.guid = "m3".to_owned();
         m3.date = day2();
-        let markdown = format_conversation_markdown(&chat(false, None), &[alex()], &[Arc::new(m1), Arc::new(m2), Arc::new(m3)]);
+        let markdown =
+            format_conversation_markdown(&chat(false, None), &[alex()], &[Arc::new(m1), Arc::new(m2), Arc::new(m3)]);
         assert_eq!(markdown.lines().filter(|l| l.starts_with("## ")).count(), 2);
     }
 
@@ -258,9 +284,30 @@ mod tests {
     fn renders_tapbacks_as_a_trailing_count_list() {
         let mut m = message("shipped");
         m.tapbacks = vec![
-            Tapback { guid: "t1".to_owned(), kind: TapbackKind::Love, emoji: None, from_me: true, sender: None, part: 0 },
-            Tapback { guid: "t2".to_owned(), kind: TapbackKind::Love, emoji: None, from_me: false, sender: Some(ben()), part: 0 },
-            Tapback { guid: "t3".to_owned(), kind: TapbackKind::Like, emoji: None, from_me: false, sender: Some(ben()), part: 0 },
+            Tapback {
+                guid: "t1".to_owned(),
+                kind: TapbackKind::Love,
+                emoji: None,
+                from_me: true,
+                sender: None,
+                part: 0,
+            },
+            Tapback {
+                guid: "t2".to_owned(),
+                kind: TapbackKind::Love,
+                emoji: None,
+                from_me: false,
+                sender: Some(ben()),
+                part: 0,
+            },
+            Tapback {
+                guid: "t3".to_owned(),
+                kind: TapbackKind::Like,
+                emoji: None,
+                from_me: false,
+                sender: Some(ben()),
+                part: 0,
+            },
         ];
         let markdown = format_conversation_markdown(&chat(false, None), &[alex()], &[Arc::new(m)]);
         assert!(markdown.contains("**Alex Rivera** 09:15  shipped (\u{2764}\u{FE0F} 2, \u{1F44D} 1)"));

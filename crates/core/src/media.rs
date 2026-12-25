@@ -47,7 +47,11 @@ pub struct MediaWorker {
 
 impl MediaWorker {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self { ffmpeg_available: which::which("ffmpeg").is_ok(), slot: Semaphore::new(2), inflight: parking_lot::Mutex::new(HashMap::new()) })
+        Arc::new(Self {
+            ffmpeg_available: which::which("ffmpeg").is_ok(),
+            slot: Semaphore::new(2),
+            inflight: parking_lot::Mutex::new(HashMap::new()),
+        })
     }
 
     /// Runs `job` at most once per `target`, however many callers ask concurrently for the same output file.
@@ -55,7 +59,8 @@ impl MediaWorker {
     where
         Fut: std::future::Future<Output = Option<PathBuf>>,
     {
-        let cell = { self.inflight.lock().entry(target.to_path_buf()).or_insert_with(|| Arc::new(OnceCell::new())).clone() };
+        let cell =
+            { self.inflight.lock().entry(target.to_path_buf()).or_insert_with(|| Arc::new(OnceCell::new())).clone() };
         let result = cell.get_or_init(move || job).await.clone();
         self.inflight.lock().remove(target);
         result
@@ -64,7 +69,13 @@ impl MediaWorker {
     /// Runs `command` in one of the two slots, killed after FFMPEG_TIMEOUT or when the caller drops the future.
     async fn run_ffmpeg(&self, mut command: tokio::process::Command, target: &Path) -> Option<PathBuf> {
         let _permit = self.slot.acquire().await.ok()?;
-        let status = tokio::time::timeout(FFMPEG_TIMEOUT, command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).status()).await.ok()?.ok()?;
+        let status = tokio::time::timeout(
+            FFMPEG_TIMEOUT,
+            command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).status(),
+        )
+        .await
+        .ok()?
+        .ok()?;
         if status.success() && tokio::fs::try_exists(target).await.unwrap_or(false) {
             Some(target.to_path_buf())
         } else {
@@ -74,7 +85,11 @@ impl MediaWorker {
 
     /// Frame at 0.5 s, 640 px wide, `<attachments>/<guid>.poster.jpg`. Needs ffmpeg.
     pub async fn video_poster(&self, video: &Path, guid: &str) -> Option<PathBuf> {
-        let target = video.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")).join(format!("{guid}.poster.jpg"));
+        let target = video
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!("{guid}.poster.jpg"));
         if tokio::fs::try_exists(&target).await.unwrap_or(false) {
             return Some(target);
         }
@@ -85,7 +100,11 @@ impl MediaWorker {
         let target_job = target.clone();
         self.once(&target, async move {
             let mut command = crate::process::async_command("ffmpeg");
-            command.args(["-y", "-ss", "0.5", "-i"]).arg(&video).args(["-frames:v", "1", "-vf", "scale=640:-1"]).arg(&target_job);
+            command
+                .args(["-y", "-ss", "0.5", "-i"])
+                .arg(&video)
+                .args(["-frames:v", "1", "-vf", "scale=640:-1"])
+                .arg(&target_job);
             self.run_ffmpeg(command, &target_job).await
         })
         .await
@@ -109,7 +128,11 @@ fn decode_gif_sync(path: &Path) -> Option<GifAnimation> {
         let frame = frame.ok()?;
         let (numer, denom) = frame.delay().numer_denom_ms();
         let delay_ms = numer.checked_div(denom).map_or(GIF_SLOW_FRAME.as_millis() as u32, |ms| ms.max(1));
-        let delay = if delay_ms < GIF_MIN_DELAY.as_millis() as u32 { GIF_SLOW_FRAME } else { Duration::from_millis(delay_ms as u64) };
+        let delay = if delay_ms < GIF_MIN_DELAY.as_millis() as u32 {
+            GIF_SLOW_FRAME
+        } else {
+            Duration::from_millis(delay_ms as u64)
+        };
         let buffer = frame.into_buffer();
         width = buffer.width();
         height = buffer.height();

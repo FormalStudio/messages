@@ -26,9 +26,12 @@ fn real_cold_start() {
         return;
     }
     let bin = std::env::var("MESSAGES_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_messages").to_owned());
-    let compositor =
-        ndshell::hyprland::Hyprland::start(ndshell::hyprland::Options { width: 1400, height: 900, ..Default::default() })
-            .unwrap();
+    let compositor = ndshell::hyprland::Hyprland::start(ndshell::hyprland::Options {
+        width: 1400,
+        height: 900,
+        ..Default::default()
+    })
+    .unwrap();
     let (mut first, mut rows) = (Vec::new(), Vec::new());
     for run in 0..10 {
         let mut child = compositor

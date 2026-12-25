@@ -61,12 +61,17 @@ fn original(raw: &proto::Message) -> bool {
 }
 
 fn received(messages: &[proto::Message]) -> Vec<Received> {
-    messages.iter().filter(|message| original(message)).map(|message| Received { message: plain(message), written: message.text() }).collect()
+    messages
+        .iter()
+        .filter(|message| original(message))
+        .map(|message| Received { message: plain(message), written: message.text() })
+        .collect()
 }
 
 impl Petrel {
     pub fn new(server: &ServerConfig) -> Result<Self, String> {
-        let server = Server::new(&server.url, &server.password).map_err(|error| format!("The Messages server cannot be asked: {error}."))?;
+        let server = Server::new(&server.url, &server.password)
+            .map_err(|error| format!("The Messages server cannot be asked: {error}."))?;
         let http = server.http().map_err(|error| error.to_string())?;
         Ok(Self { http, server })
     }
@@ -76,11 +81,19 @@ impl Petrel {
     }
 
     /// The answer, and what time the server had.
-    async fn ask_at<T: DeserializeOwned>(&self, route: Route, query: &[(&str, String)]) -> Result<(T, Option<Millis>), String> {
+    async fn ask_at<T: DeserializeOwned>(
+        &self,
+        route: Route,
+        query: &[(&str, String)],
+    ) -> Result<(T, Option<Millis>), String> {
         let lost = |error| format!("The Messages server cannot be reached: {}", describe(error));
-        let request = self.server.request(&self.http, reqwest::Method::GET, &[route.path()], query).timeout(REQUEST_TIMEOUT);
+        let request =
+            self.server.request(&self.http, reqwest::Method::GET, &[route.path()], query).timeout(REQUEST_TIMEOUT);
         let response = request.send().await.map_err(lost)?;
-        let date = response.headers().get(reqwest::header::DATE).and_then(|date| chrono::DateTime::parse_from_rfc2822(date.to_str().ok()?).ok());
+        let date = response
+            .headers()
+            .get(reqwest::header::DATE)
+            .and_then(|date| chrono::DateTime::parse_from_rfc2822(date.to_str().ok()?).ok());
         let status = response.status();
         let body = response.bytes().await.map_err(lost)?;
         if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -89,7 +102,8 @@ impl Petrel {
         if status != reqwest::StatusCode::OK {
             return Err(format!("The Messages server answered with status {}.", status.as_u16()));
         }
-        let data = serde_json::from_slice(&body).map_err(|_| "The Messages server sent something unreadable.".to_owned())?;
+        let data =
+            serde_json::from_slice(&body).map_err(|_| "The Messages server sent something unreadable.".to_owned())?;
         Ok((data, date.map(|date| date.timestamp_millis())))
     }
 
@@ -97,7 +111,8 @@ impl Petrel {
     pub async fn contacts(&self) -> Result<(Vec<Contact>, bool), String> {
         let raw: Vec<proto::Contact> = self.ask(Route::Contacts, &[]).await?;
         let contacts: Vec<Contact> = raw.iter().map(|raw| to_contact(raw, None)).collect();
-        let whole = contacts.iter().flat_map(|contact| &contact.addresses).all(|address| usable(address)) && names_somebody(&contacts);
+        let whole = contacts.iter().flat_map(|contact| &contact.addresses).all(|address| usable(address))
+            && names_somebody(&contacts);
         Ok((contacts, whole))
     }
 
@@ -147,8 +162,14 @@ impl Petrel {
         Ok(Cursor { row: info.row, time })
     }
 
-    pub async fn messages(&self, text: Option<&str>, chats: Option<Vec<String>>, limit: usize) -> Result<Vec<Message>, String> {
-        let query: Vec<(&str, String)> = [("limit", limit.to_string())].into_iter().chain(text.map(|text| ("q", text.to_owned()))).collect();
+    pub async fn messages(
+        &self,
+        text: Option<&str>,
+        chats: Option<Vec<String>>,
+        limit: usize,
+    ) -> Result<Vec<Message>, String> {
+        let query: Vec<(&str, String)> =
+            [("limit", limit.to_string())].into_iter().chain(text.map(|text| ("q", text.to_owned()))).collect();
         let mut found: Vec<proto::Message> = Vec::new();
         match chats {
             None => found = self.ask::<proto::Page>(Route::Search, &query).await?.messages,

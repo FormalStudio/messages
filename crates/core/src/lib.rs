@@ -29,10 +29,10 @@ pub mod private;
 pub mod process;
 pub mod search;
 pub mod store;
-pub mod transport;
-pub mod video;
 #[cfg(test)]
 mod testing;
+pub mod transport;
+pub mod video;
 #[cfg(windows)]
 pub mod windows;
 

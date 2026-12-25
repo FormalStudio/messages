@@ -119,8 +119,11 @@ impl AttachmentCache {
         if wanted.is_empty() {
             return HashMap::new();
         }
-        let candidates: Vec<(String, PathBuf)> =
-            wanted.into_iter().map(|(guid, plan)| (self.path(&guid, &plan.extension), guid)).map(|(path, guid)| (guid, path)).collect();
+        let candidates: Vec<(String, PathBuf)> = wanted
+            .into_iter()
+            .map(|(guid, plan)| (self.path(&guid, &plan.extension), guid))
+            .map(|(path, guid)| (guid, path))
+            .collect();
         tokio::task::spawn_blocking(move || {
             candidates.into_iter().filter_map(|(guid, path)| Some((guid, cached_file_blocking(&path)?))).collect()
         })
@@ -130,7 +133,13 @@ impl AttachmentCache {
 
     /// Every entry ends up as a link to a file named by its content, so the same
     /// GIF sent forty times is one file and one decode, and that shared path is returned.
-    pub(crate) async fn fetch(self: &Arc<Self>, source: Arc<dyn AttachmentSource>, guid: &str, options: AttachmentPathOptions, progress: OnProgress) -> TransportResult<PathBuf> {
+    pub(crate) async fn fetch(
+        self: &Arc<Self>,
+        source: Arc<dyn AttachmentSource>,
+        guid: &str,
+        options: AttachmentPathOptions,
+        progress: OnProgress,
+    ) -> TransportResult<PathBuf> {
         let plan = download_plan(options.name.as_deref(), options.mime.as_deref(), options.sticker);
         let job = {
             let mut downloads = self.downloads.lock();
@@ -144,7 +153,10 @@ impl AttachmentCache {
                         let _end = End { cache: cache.clone(), guid: wanted.clone(), progress: progress.clone() };
                         cache.fill(&*source, &wanted, plan, &progress).await
                     });
-                    let job = async move { task.await.unwrap_or_else(|err| Err(TransportError::Network(err.to_string()))) }.boxed().shared();
+                    let job =
+                        async move { task.await.unwrap_or_else(|err| Err(TransportError::Network(err.to_string()))) }
+                            .boxed()
+                            .shared();
                     downloads.insert(guid.to_owned(), job.clone());
                     job
                 }
@@ -153,7 +165,13 @@ impl AttachmentCache {
         job.await
     }
 
-    async fn fill(&self, source: &dyn AttachmentSource, guid: &str, plan: DownloadPlan, progress: &OnProgress) -> TransportResult<PathBuf> {
+    async fn fill(
+        &self,
+        source: &dyn AttachmentSource,
+        guid: &str,
+        plan: DownloadPlan,
+        progress: &OnProgress,
+    ) -> TransportResult<PathBuf> {
         let path = self.path(guid, &plan.extension);
         match cached_file(&path).await {
             Some(existing) if existing != path => return Ok(existing),
@@ -164,12 +182,24 @@ impl AttachmentCache {
     }
 
     async fn has_ffmpeg(&self) -> bool {
-        *self.ffmpeg.get_or_init(|| async { tokio::task::spawn_blocking(|| which::which("ffmpeg").is_ok()).await.unwrap_or(false) }).await
+        *self
+            .ffmpeg
+            .get_or_init(|| async {
+                tokio::task::spawn_blocking(|| which::which("ffmpeg").is_ok()).await.unwrap_or(false)
+            })
+            .await
     }
 
     /// A sticker comes down as the original HEIC and is decoded here, alpha and all;
     /// when that cannot happen the server's flattened JPEG is taken instead.
-    async fn download(&self, source: &dyn AttachmentSource, guid: &str, path: &Path, plan: &DownloadPlan, progress: &OnProgress) -> TransportResult<()> {
+    async fn download(
+        &self,
+        source: &dyn AttachmentSource,
+        guid: &str,
+        path: &Path,
+        plan: &DownloadPlan,
+        progress: &OnProgress,
+    ) -> TransportResult<()> {
         tokio::fs::create_dir_all(&self.dir).await.map_err(io_error)?;
         let mut part = path.as_os_str().to_owned();
         part.push(".part");
@@ -220,7 +250,8 @@ pub(crate) async fn stream_to(
     progress: &OnProgress,
     network: impl Fn(reqwest::Error) -> TransportError,
 ) -> TransportResult<()> {
-    let mut meter = Meter { at: DownloadProgress { received: 0, total: response.content_length() }, told: Instant::now() };
+    let mut meter =
+        Meter { at: DownloadProgress { received: 0, total: response.content_length() }, told: Instant::now() };
     progress(Some(meter.at));
     let file = tokio::fs::File::create(target).await.map_err(io_error)?;
     let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, file);
@@ -266,7 +297,13 @@ mod tests {
 
     #[async_trait]
     impl AttachmentSource for Source {
-        async fn download(&self, _guid: &str, _original: bool, target: &Path, progress: &OnProgress) -> TransportResult<()> {
+        async fn download(
+            &self,
+            _guid: &str,
+            _original: bool,
+            target: &Path,
+            progress: &OnProgress,
+        ) -> TransportResult<()> {
             progress(Some(DownloadProgress { received: 1, total: Some(4) }));
             self.go.acquire().await.unwrap().forget();
             assert!(!self.panics, "a download that panics");
@@ -282,13 +319,22 @@ mod tests {
     fn listener() -> (Told, OnProgress) {
         let told = Told::default();
         let list = told.clone();
-        (told, Arc::new(move |progress: Option<DownloadProgress>| list.lock().push(progress.map(|progress| progress.received))))
+        (
+            told,
+            Arc::new(move |progress: Option<DownloadProgress>| {
+                list.lock().push(progress.map(|progress| progress.received))
+            }),
+        )
     }
 
     #[tokio::test]
     async fn a_download_tells_its_first_caller_how_far_it_is_and_when_it_is_over() {
         for (fails, panics) in [(false, false), (true, false), (true, true)] {
-            let cache = AttachmentCache::new(std::env::temp_dir().join(format!("messages-progress-{}-{fails}-{panics}-{}", std::process::id(), fastrand::u64(..))));
+            let cache = AttachmentCache::new(std::env::temp_dir().join(format!(
+                "messages-progress-{}-{fails}-{panics}-{}",
+                std::process::id(),
+                fastrand::u64(..)
+            )));
             let source = Arc::new(Source { fails, panics, go: tokio::sync::Semaphore::new(0) });
             let options = || AttachmentPathOptions { name: Some("a.bin".into()), ..Default::default() };
             let ((first, tell_first), (second, tell_second)) = (listener(), listener());
@@ -298,8 +344,11 @@ mod tests {
                 }
                 source.go.add_permits(1);
             };
-            let (one, two, ()) =
-                tokio::join!(cache.fetch(source.clone(), "a", options(), tell_first), cache.fetch(source.clone(), "a", options(), tell_second), go);
+            let (one, two, ()) = tokio::join!(
+                cache.fetch(source.clone(), "a", options(), tell_first),
+                cache.fetch(source.clone(), "a", options(), tell_second),
+                go
+            );
             assert_eq!((one.is_err(), two.is_err()), (fails, fails));
             assert_eq!((first.lock().clone(), second.lock().clone()), (vec![Some(1), None], vec![]));
             assert!(cache.downloads.lock().is_empty());
@@ -316,8 +365,10 @@ mod tests {
     fn a_download_is_told_of_now_and_then_and_when_it_is_whole() {
         let start = Instant::now();
         let mut meter = Meter { at: DownloadProgress { received: 0, total: Some(50) }, told: start };
-        let told: Vec<_> =
-            [30, 90, 120, 150, 230].into_iter().map(|ms| meter.add(10, start + Duration::from_millis(ms)).map(|at| at.received)).collect();
+        let told: Vec<_> = [30, 90, 120, 150, 230]
+            .into_iter()
+            .map(|ms| meter.add(10, start + Duration::from_millis(ms)).map(|at| at.received))
+            .collect();
         assert_eq!(told, [None, None, Some(30), None, Some(50)]);
         let mut whole = Meter { at: DownloadProgress { received: 0, total: Some(10) }, told: start };
         assert_eq!(whole.add(10, start).map(|at| at.received), Some(10));
@@ -325,9 +376,19 @@ mod tests {
 
     #[test]
     fn only_the_formats_a_server_converts_have_no_size_beforehand() {
-        assert!(may_be_converted(Some("IMG_1.HEIC"), None) && may_be_converted(None, Some("image/heic-sequence")) && may_be_converted(Some("a.caf"), None));
-        assert!(may_be_converted(Some("IMG_1.HEIC.jpeg"), Some("image/jpeg")) && !may_be_converted(Some("a.jpeg"), Some("image/jpeg")));
-        assert!(!may_be_converted(Some("clip.mov"), Some("video/quicktime")) && !may_be_converted(Some("a.jpg"), Some("image/jpeg")));
+        assert!(
+            may_be_converted(Some("IMG_1.HEIC"), None)
+                && may_be_converted(None, Some("image/heic-sequence"))
+                && may_be_converted(Some("a.caf"), None)
+        );
+        assert!(
+            may_be_converted(Some("IMG_1.HEIC.jpeg"), Some("image/jpeg"))
+                && !may_be_converted(Some("a.jpeg"), Some("image/jpeg"))
+        );
+        assert!(
+            !may_be_converted(Some("clip.mov"), Some("video/quicktime"))
+                && !may_be_converted(Some("a.jpg"), Some("image/jpeg"))
+        );
     }
 
     #[test]

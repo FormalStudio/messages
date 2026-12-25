@@ -48,7 +48,8 @@ fn message(guid: &str, chat: &str, sender: &str, text: &str, ago: i64) -> Value 
 
 /// All that may ever be asked. The two POSTs are BlueBubbles' queries: it has no GET that lists
 /// chats or searches messages.
-const ALLOWED: [(&str, &str); 3] = [("GET", "/api/v1/contact"), ("POST", "/api/v1/chat/query"), ("POST", "/api/v1/message/query")];
+const ALLOWED: [(&str, &str); 3] =
+    [("GET", "/api/v1/contact"), ("POST", "/api/v1/chat/query"), ("POST", "/api/v1/message/query")];
 
 /// The scripted server. A test that made it see anything outside `ALLOWED` fails when it ends.
 struct Server(testing::Server);
@@ -69,7 +70,12 @@ impl Drop for Server {
     fn drop(&mut self) {
         if !std::thread::panicking() {
             for request in self.requests.lock().iter() {
-                assert!(ALLOWED.contains(&(request.method.as_str(), request.path())), "{} {}", request.method, request.path());
+                assert!(
+                    ALLOWED.contains(&(request.method.as_str(), request.path())),
+                    "{} {}",
+                    request.method,
+                    request.path()
+                );
             }
         }
     }
@@ -86,14 +92,28 @@ fn answer(request: &Request, table: &Table) -> Response {
     let body = request.json();
     match (request.method.as_str(), request.path()) {
         _ if !request.target.contains(&format!("password={PASSWORD}")) => Response::json(401, json!({ "status": 401 })),
-        ("GET", "/api/v1/contact") => ok(json!([{ "id": "1", "displayName": "Ana Ruiz", "phoneNumbers": [{ "address": "600 00 00 01" }], "emails": [] }])),
+        ("GET", "/api/v1/contact") => ok(
+            json!([{ "id": "1", "displayName": "Ana Ruiz", "phoneNumbers": [{ "address": "600 00 00 01" }], "emails": [] }]),
+        ),
         ("POST", "/api/v1/chat/query") => {
-            let last = |guid: &str| table.lock().iter().filter(|row| row["chats"][0]["guid"] == guid).max_by_key(|row| row["dateCreated"].as_i64()).cloned();
+            let last = |guid: &str| {
+                table
+                    .lock()
+                    .iter()
+                    .filter(|row| row["chats"][0]["guid"] == guid)
+                    .max_by_key(|row| row["dateCreated"].as_i64())
+                    .cloned()
+            };
             let chat = |guid: &str, style: u8, name: Option<&str>, people: &[&str]| {
-                let people: Vec<Value> = people.iter().map(|address| json!({ "address": address, "service": "SMS" })).collect();
+                let people: Vec<Value> =
+                    people.iter().map(|address| json!({ "address": address, "service": "SMS" })).collect();
                 json!({ "guid": guid, "style": style, "chatIdentifier": guid.rsplit(';').next(), "displayName": name, "participants": people, "lastMessage": last(guid) })
             };
-            ok(json!([chat(ANA, 45, None, &["+34600000001"]), chat(APPLE, 45, None, &["Apple"]), chat(GROUP, 43, Some("Dinner"), &["+34600000001", "+34600000002"])]))
+            ok(json!([
+                chat(ANA, 45, None, &["+34600000001"]),
+                chat(APPLE, 45, None, &["Apple"]),
+                chat(GROUP, 43, Some("Dinner"), &["+34600000001", "+34600000002"])
+            ]))
         }
         ("POST", "/api/v1/message/query") => {
             let text = args(&body, "text").and_then(Value::as_str).map(|text| text.trim_matches('%').to_lowercase());
@@ -107,11 +127,16 @@ fn answer(request: &Request, table: &Table) -> Response {
             let chats = body["with"].as_array().is_some_and(|with| with.contains(&json!("chats")));
             rows.retain(|row| {
                 row["dateCreated"].as_i64() >= body["after"].as_i64()
-                    && args(&body, "row").is_none_or(|after| row["originalROWID"].as_i64().is_none_or(|row| row == 0 || Some(row) > after.as_i64()))
+                    && args(&body, "row").is_none_or(|after| {
+                        row["originalROWID"].as_i64().is_none_or(|row| row == 0 || Some(row) > after.as_i64())
+                    })
                     && args(&body, "through").is_none_or(|through| row["originalROWID"].as_i64() <= through.as_i64())
                     && (!chats || row["chats"] != json!([]))
-                    && args(&body, "chatGuids").is_none_or(|guids| guids.as_array().unwrap().contains(&row["chats"][0]["guid"]))
-                    && text.as_ref().is_none_or(|text| row["text"].as_str().unwrap_or_default().to_lowercase().contains(text))
+                    && args(&body, "chatGuids")
+                        .is_none_or(|guids| guids.as_array().unwrap().contains(&row["chats"][0]["guid"]))
+                    && text
+                        .as_ref()
+                        .is_none_or(|text| row["text"].as_str().unwrap_or_default().to_lowercase().contains(text))
             });
             rows.sort_by_key(|row| std::cmp::Reverse(row["dateCreated"].as_i64()));
             let number = |key: &str| body[key].as_u64().unwrap() as usize;
@@ -171,7 +196,11 @@ impl Agent {
     }
 
     async fn read(&mut self) -> Value {
-        let line = tokio::time::timeout(Duration::from_secs(20), self.output.next_line()).await.expect("an answer").unwrap().unwrap();
+        let line = tokio::time::timeout(Duration::from_secs(20), self.output.next_line())
+            .await
+            .expect("an answer")
+            .unwrap()
+            .unwrap();
         serde_json::from_str(&line).unwrap()
     }
 
@@ -221,13 +250,19 @@ async fn fixture(rows: Vec<Value>) -> (Server, Table, Agent) {
 }
 
 /// `fixture`, with something done to each answer first.
-async fn fixture_with(rows: Vec<Value>, then: impl Fn(&Request, Response) -> Response + Send + Sync + 'static) -> (Server, Table, Agent) {
+async fn fixture_with(
+    rows: Vec<Value>,
+    then: impl Fn(&Request, Response) -> Response + Send + Sync + 'static,
+) -> (Server, Table, Agent) {
     let (server, table) = scripted(rows, then).await;
     let agent = Agent::start(&server.url).await;
     (server, table, agent)
 }
 
-async fn scripted(rows: Vec<Value>, then: impl Fn(&Request, Response) -> Response + Send + Sync + 'static) -> (Server, Table) {
+async fn scripted(
+    rows: Vec<Value>,
+    then: impl Fn(&Request, Response) -> Response + Send + Sync + 'static,
+) -> (Server, Table) {
     let table: Table = Arc::new(Mutex::new(rows));
     let rows = table.clone();
     (serve(move |request| then(request, Response { date: http_date(0), ..answer(request, &rows) })).await, table)
@@ -296,7 +331,9 @@ fn contacts(answer: impl Fn() -> Response) -> impl Fn(&Request, Response) -> Res
 
 /// `ahead` milliseconds from now, as HTTP has it.
 fn http_date(ahead: i64) -> Option<String> {
-    Some(chrono::DateTime::from_timestamp_millis(now() + ahead).unwrap().format("%a, %d %b %Y %H:%M:%S GMT").to_string())
+    Some(
+        chrono::DateTime::from_timestamp_millis(now() + ahead).unwrap().format("%a, %d %b %Y %H:%M:%S GMT").to_string(),
+    )
 }
 
 /// Before every message.
@@ -342,7 +379,12 @@ type Facts<'a> = (&'a str, &'a str, Option<&'a str>, Option<&'a str>);
 fn facts(answer: &Value) -> Vec<Facts<'_>> {
     fn of(entry: &Value) -> Facts<'_> {
         let source = &entry["untrusted"];
-        (entry["contact"].as_str().unwrap(), source["sender"].as_str().unwrap(), source["contact_name"].as_str(), source["domain"].as_str())
+        (
+            entry["contact"].as_str().unwrap(),
+            source["sender"].as_str().unwrap(),
+            source["contact_name"].as_str(),
+            source["domain"].as_str(),
+        )
     }
     answer["candidates"].as_array().unwrap().iter().map(of).collect()
 }
@@ -357,7 +399,11 @@ fn texts(answer: &Value) -> Vec<&str> {
 
 #[tokio::test]
 async fn every_tool_only_reads() {
-    let (server, _, mut agent) = fixture(vec![message("1", APPLE, "Apple", &code("111111"), 1000), message("2", ANA, "+34600000001", "hi", 2000)]).await;
+    let (server, _, mut agent) = fixture(vec![
+        message("1", APPLE, "Apple", &code("111111"), 1000),
+        message("2", ANA, "+34600000001", "hi", 2000),
+    ])
+    .await;
     let tools = agent.request("tools/list", json!({})).await["result"]["tools"].take();
     let tools = tools.as_array().unwrap();
     let mut names: Vec<&str> = tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect();
@@ -375,7 +421,10 @@ async fn every_tool_only_reads() {
         agent.ask(tool["name"].as_str().unwrap(), arguments).await;
     }
     for (method, path) in ALLOWED {
-        assert!(server.requests.lock().iter().any(|request| (request.method.as_str(), request.path()) == (method, path)), "{method} {path} is not used");
+        assert!(
+            server.requests.lock().iter().any(|request| (request.method.as_str(), request.path()) == (method, path)),
+            "{method} {path} is not used"
+        );
     }
     assert_eq!(std::fs::read_dir(&agent.home).unwrap().count(), 0, "nothing is written to disk");
 }
@@ -389,7 +438,15 @@ async fn the_tools_promise_no_more_than_a_candidate() {
         let said = tool["description"].as_str().unwrap();
         match tool["name"].as_str().unwrap() {
             "wait_for_code" => {
-                for part in ["candidate", "cannot know which login", "`count` is 1", "plausible", "`contact` is none", "`domain`", "do not guess"] {
+                for part in [
+                    "candidate",
+                    "cannot know which login",
+                    "`count` is 1",
+                    "plausible",
+                    "`contact` is none",
+                    "`domain`",
+                    "do not guess",
+                ] {
                     assert!(said.contains(part), "{part}: {said}");
                 }
             }
@@ -460,10 +517,15 @@ async fn a_code_that_arrives_during_the_call_ends_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_server_does_not_stretch_the_wait() {
-    let (_server, _, mut agent) = fixture_with(Vec::new(), slow("/api/v1/message/query", Duration::from_millis(1600))).await;
+    let (_server, _, mut agent) =
+        fixture_with(Vec::new(), slow("/api/v1/message/query", Duration::from_millis(1600))).await;
     let started = Instant::now();
     assert!(codes(&agent.ask("wait_for_code", after(START, 3)).await).is_empty());
-    assert!((Duration::from_secs(3)..Duration::from_millis(3500)).contains(&started.elapsed()), "{:?}", started.elapsed());
+    assert!(
+        (Duration::from_secs(3)..Duration::from_millis(3500)).contains(&started.elapsed()),
+        "{:?}",
+        started.elapsed()
+    );
 
     let started = Instant::now();
     assert!(agent.refused("wait_for_code", after(START, 1)).await.contains("did not answer"));
@@ -476,7 +538,10 @@ async fn a_slow_address_book_does_not_hold_up_the_code_past_the_timeout() {
     let (server, _) = scripted(rows, contacts(Response::never)).await;
     let (reader, clock) = (reader(&server), Clock::stop());
     let started = tokio::time::Instant::now();
-    let wait = tokio::spawn(async move { wait_for_code(&reader, START.parse().unwrap(), started + Duration::from_secs(1)).await });
+    let wait =
+        tokio::spawn(
+            async move { wait_for_code(&reader, START.parse().unwrap(), started + Duration::from_secs(1)).await },
+        );
     clock.until(|| asked_for_contacts(&server) == 1).await;
     clock.pass(Duration::from_millis(990)).await;
     for _ in 0..1000 {
@@ -487,7 +552,10 @@ async fn a_slow_address_book_does_not_hold_up_the_code_past_the_timeout() {
     clock.until(|| wait.is_finished()).await;
     assert!(started.elapsed() <= Duration::from_millis(1001), "{:?}", started.elapsed());
     let found = wait.await.unwrap().unwrap().found;
-    assert_eq!(found.iter().map(|(found, _)| (found.code.as_str(), found.card.clone())).collect::<Vec<_>>(), [("111111", Card::Unresolved)]);
+    assert_eq!(
+        found.iter().map(|(found, _)| (found.code.as_str(), found.card.clone())).collect::<Vec<_>>(),
+        [("111111", Card::Unresolved)]
+    );
 }
 
 /// A configuration that never finishes loading, like one on a disk that hangs.
@@ -524,7 +592,8 @@ async fn a_code_between_now_and_the_call_is_returned_at_once() {
     assert!(started.elapsed() < Duration::from_secs(2));
     assert!(agent.refused("wait_for_code", after("yesterday", 5)).await.contains("cursor"));
     assert!(agent.refused("wait_for_code", after(START, 301)).await.contains("300"));
-    let without = agent.request("tools/call", json!({ "name": "wait_for_code", "arguments": { "timeout_seconds": 1 } })).await;
+    let without =
+        agent.request("tools/call", json!({ "name": "wait_for_code", "arguments": { "timeout_seconds": 1 } })).await;
     assert!(without.to_string().contains("missing field `cursor`"), "{without}");
 }
 
@@ -590,7 +659,11 @@ async fn timing_says_whether_the_times_on_a_message_fit_the_wait() {
         table.lock().push(row);
         let found = agent.ask("wait_for_code", after(cursor, 2)).await;
         assert_eq!((codes(&found), timings(&found)), (vec!["111111"], vec![expected]), "{what}");
-        assert_eq!(timings(&agent.ask("latest_codes", json!({ "minutes": 60 })).await), ["uncertain"], "{what}: no wait to fit");
+        assert_eq!(
+            timings(&agent.ask("latest_codes", json!({ "minutes": 60 })).await),
+            ["uncertain"],
+            "{what}: no wait to fit"
+        );
     }
 }
 
@@ -609,7 +682,8 @@ async fn a_wait_that_goes_on_is_still_the_same_wait() {
 async fn two_messages_with_one_time_are_each_returned_once() {
     let (_server, table, mut agent) = fixture(Vec::new()).await;
     let cursor = agent.place().await;
-    let (first, mut second) = (delivered(message("1", APPLE, "Apple", &code("111111"), 0)), message("2", APPLE, "Apple", &code("222222"), 0));
+    let (first, mut second) =
+        (delivered(message("1", APPLE, "Apple", &code("111111"), 0)), message("2", APPLE, "Apple", &code("222222"), 0));
     second["dateCreated"] = first["dateCreated"].clone();
     second["dateDelivered"] = first["dateDelivered"].clone();
     table.lock().push(first);
@@ -649,7 +723,8 @@ async fn a_message_that_is_in_no_chat_yet_is_seen() {
 /// Older than a page of others by its date, and the last to come in.
 #[tokio::test]
 async fn now_is_after_a_message_that_was_synced_late() {
-    let mut rows: Vec<Value> = (0..150).map(|n| message(&format!("talk{n}"), GROUP, "+34600000002", "hello", 1000)).collect();
+    let mut rows: Vec<Value> =
+        (0..150).map(|n| message(&format!("talk{n}"), GROUP, "+34600000002", "hello", 1000)).collect();
     rows.push(message("late", APPLE, "Apple", &code("111111"), 60 * 60_000));
     let (_server, _, mut agent) = fixture(rows).await;
     let cursor = agent.place().await;
@@ -659,7 +734,8 @@ async fn now_is_after_a_message_that_was_synced_late() {
 #[tokio::test]
 async fn a_code_under_a_full_page_is_found() {
     for newer in [999, 1000, 1001] {
-        let mut rows: Vec<Value> = (0..newer).map(|n| message(&format!("talk{n}"), GROUP, "+34600000002", "hello", 1000)).collect();
+        let mut rows: Vec<Value> =
+            (0..newer).map(|n| message(&format!("talk{n}"), GROUP, "+34600000002", "hello", 1000)).collect();
         rows.push(message("code", APPLE, "Apple", &code("111111"), 3000));
         let (server, _) = scripted(rows, |_, response| response).await;
         let reader = reader(&server);
@@ -678,7 +754,12 @@ async fn a_cursor_too_far_back_is_refused_after_a_few_requests() {
     };
     let last = |row: i64| at(row, message("code", APPLE, "Apple", &code("111111"), 1000));
     // A full answer of rows, with gaps, and then the last one.
-    let sparse = |step: i64, end: i64| (1..=1200).map(|n| at(n * step, message(&format!("talk{n}"), GROUP, "+34600000002", "hello", 60_000))).chain([last(end)]).collect::<Vec<_>>();
+    let sparse = |step: i64, end: i64| {
+        (1..=1200)
+            .map(|n| at(n * step, message(&format!("talk{n}"), GROUP, "+34600000002", "hello", 60_000)))
+            .chain([last(end)])
+            .collect::<Vec<_>>()
+    };
     for (what, rows, near) in [
         ("one row at the limit", vec![last(5007)], true),
         ("one row past it", vec![last(5008)], false),
@@ -695,7 +776,10 @@ async fn a_cursor_too_far_back_is_refused_after_a_few_requests() {
             let result = agent.call("wait_for_code", after("c7.0", 15)).await;
             assert_eq!(result["isError"], true, "{what}: {result}");
             let error = result.to_string();
-            assert!(error.contains("`now`") && !error.contains("111111") && !error.contains("structuredContent"), "{what}: {error}");
+            assert!(
+                error.contains("`now`") && !error.contains("111111") && !error.contains("structuredContent"),
+                "{what}: {error}"
+            );
             assert!(started.elapsed() < Duration::from_secs(10), "{what}");
         }
         let asked = server.requests.lock().iter().filter(|request| request.path() == "/api/v1/message/query").count();
@@ -729,7 +813,13 @@ async fn a_cursor_that_falls_too_far_back_ends_the_wait() {
 async fn a_code_that_comes_in_between_two_requests_is_not_lost() {
     // The first look takes five requests: two to find the last row and three for the rows up to it.
     // What is there before the second of them is part of it, and the rest is for the next look.
-    for (between, first, second) in [(1, (1, 2502), (0, 2502)), (2, (0, 2500), (1, 2502)), (3, (0, 2500), (1, 2502)), (4, (0, 2500), (1, 2502)), (5, (0, 2500), (1, 2502))] {
+    for (between, first, second) in [
+        (1, (1, 2502), (0, 2502)),
+        (2, (0, 2500), (1, 2502)),
+        (3, (0, 2500), (1, 2502)),
+        (4, (0, 2500), (1, 2502)),
+        (5, (0, 2500), (1, 2502)),
+    ] {
         let rows = (0..2500).map(|n| message(&format!("talk{n}"), GROUP, "+34600000002", "hello", 60_000)).collect();
         let late: Arc<Mutex<Option<Table>>> = Arc::default();
         let (target, asked) = (late.clone(), Mutex::new(0));
@@ -737,7 +827,10 @@ async fn a_code_that_comes_in_between_two_requests_is_not_lost() {
             *asked.lock() += 1;
             if *asked.lock() == between {
                 let table = target.lock();
-                table.as_ref().unwrap().lock().extend([message("code", APPLE, "Apple", &code("111111"), 0), message("synced", GROUP, "+34600000002", "hello", 60 * 60_000)]);
+                table.as_ref().unwrap().lock().extend([
+                    message("code", APPLE, "Apple", &code("111111"), 0),
+                    message("synced", GROUP, "+34600000002", "hello", 60 * 60_000),
+                ]);
             }
             response
         })
@@ -754,7 +847,10 @@ async fn a_code_that_comes_in_between_two_requests_is_not_lost() {
 async fn of_several_codes_the_last_to_arrive_is_first_and_none_comes_twice() {
     let (_server, table, mut agent) = fixture(Vec::new()).await;
     let cursor = agent.place().await;
-    table.lock().extend([message("1", APPLE, "Apple", &code("111111"), 100), message("2", APPLE, "Apple", &code("222222"), 300)]);
+    table.lock().extend([
+        message("1", APPLE, "Apple", &code("111111"), 100),
+        message("2", APPLE, "Apple", &code("222222"), 300),
+    ]);
     let found = agent.ask("wait_for_code", after(cursor, 5)).await;
     assert_eq!(codes(&found), ["222222", "111111"]);
     assert_eq!(counts(&found), [2, 0]);
@@ -840,7 +936,13 @@ async fn a_candidate_comes_with_who_sent_it_and_the_site_as_they_are() {
 /// another site.
 #[tokio::test]
 async fn a_site_that_is_not_written_as_a_plain_domain_is_not_told() {
-    for (domain, told) in [("example.com", Some("example.com")), ("exam\u{fffc}ple.com", None), ("example.com\u{fffc}", None), ("example.com:80", None), ("ex\u{e4}mple.com", None)] {
+    for (domain, told) in [
+        ("example.com", Some("example.com")),
+        ("exam\u{fffc}ple.com", None),
+        ("example.com\u{fffc}", None),
+        ("example.com:80", None),
+        ("ex\u{e4}mple.com", None),
+    ] {
         let (_server, table, mut agent) = fixture(Vec::new()).await;
         let cursor = agent.place().await;
         table.lock().push(message("1", GROUP, "Example", &format!("{}\n@{domain} #111111", code("111111")), 0));
@@ -855,7 +957,9 @@ async fn a_site_that_is_not_written_as_a_plain_domain_is_not_told() {
 async fn a_sender_that_could_not_be_looked_up_is_unresolved() {
     let rows = || vec![message("1", ANA, "+34600000001", &code("111111"), 1000)];
     let expected = [("unresolved", "+34600000001", None, None)];
-    let broken = |request: &Request, response: Response| if request.path() == "/api/v1/contact" { Response::json(500, json!({ "status": 500 })) } else { response };
+    let broken = |request: &Request, response: Response| {
+        if request.path() == "/api/v1/contact" { Response::json(500, json!({ "status": 500 })) } else { response }
+    };
     let (_server, _, mut agent) = fixture_with(rows(), broken).await;
     for _ in 0..2 {
         assert_eq!(facts(&agent.ask("wait_for_code", after(START, 20)).await), expected, "it fails");
@@ -886,7 +990,11 @@ async fn nobody_is_a_stranger_to_an_address_book_that_was_not_read_in_full() {
         ("something else", list(json!({ "a": 1 })), "unresolved"),
         ("partial", (206, json!({ "status": 206, "data": [good()] })), "unresolved"),
         ("cut", (200, json!({ "data": [good()], "metadata": { "total": 2 } })), "unresolved"),
-        ("only names", list(json!([{ "id": "1", "displayName": "Ana Ruiz", "phoneNumbers": [], "emails": [] }])), "unresolved"),
+        (
+            "only names",
+            list(json!([{ "id": "1", "displayName": "Ana Ruiz", "phoneNumbers": [], "emails": [] }])),
+            "unresolved",
+        ),
         ("only numbers", with("displayName", json!("")), "none"),
         ("not a card", list(json!([good(), null])), "unresolved"),
         ("no emails", list(json!([good(), bare])), "unresolved"),
@@ -897,7 +1005,11 @@ async fn nobody_is_a_stranger_to_an_address_book_that_was_not_read_in_full() {
     ] {
         let rows = vec![message("1", GROUP, "+34600000009", &code("111111"), 1000)];
         let (_server, _, mut agent) = fixture_with(rows, contacts(move || Response::json(status, body.clone()))).await;
-        assert_eq!(facts(&agent.ask("wait_for_code", after(START, 20)).await), [(expected, "+34600000009", None, None)], "{what}");
+        assert_eq!(
+            facts(&agent.ask("wait_for_code", after(START, 20)).await),
+            [(expected, "+34600000009", None, None)],
+            "{what}"
+        );
     }
 }
 
@@ -913,7 +1025,13 @@ async fn a_sender_that_is_no_address_is_unresolved() {
 async fn a_bad_address_book_is_asked_for_again_after_half_a_minute() {
     let good = Arc::new(Mutex::new(false));
     let now_good = good.clone();
-    let empty = move |request: &Request, response: Response| if request.path() == "/api/v1/contact" && !*now_good.lock() { Response::json(200, json!({ "data": [] })) } else { response };
+    let empty = move |request: &Request, response: Response| {
+        if request.path() == "/api/v1/contact" && !*now_good.lock() {
+            Response::json(200, json!({ "data": [] }))
+        } else {
+            response
+        }
+    };
     let (server, _) = scripted(vec![message("1", GROUP, "+34600000009", &code("111111"), 1000)], empty).await;
     let reader = reader(&server);
     assert_eq!(card(&reader).await, Card::Unresolved);
@@ -931,7 +1049,13 @@ async fn a_bad_address_book_is_asked_for_again_after_half_a_minute() {
 async fn a_name_from_an_earlier_read_does_not_say_who_sent_a_code() {
     let broken = Arc::new(Mutex::new(false));
     let now_broken = broken.clone();
-    let fails = move |request: &Request, response: Response| if request.path() == "/api/v1/contact" && *now_broken.lock() { Response::json(500, json!({})) } else { response };
+    let fails = move |request: &Request, response: Response| {
+        if request.path() == "/api/v1/contact" && *now_broken.lock() {
+            Response::json(500, json!({}))
+        } else {
+            response
+        }
+    };
     let (server, _) = scripted(vec![message("1", ANA, "+34600000001", &code("111111"), 1000)], fails).await;
     let reader = reader(&server);
     let named = Card::Named("Ana Ruiz".into());
@@ -950,14 +1074,20 @@ async fn a_name_from_an_earlier_read_does_not_say_who_sent_a_code() {
 
 fn found_from(address: String) -> Found {
     let sender = Some(Handle { address, service: Service::Sms, name: None, avatar: None });
-    Found { code: "111111".into(), domain: None, message: Message { sender, ..Message::default() }, card: Card::Unresolved }
+    Found {
+        code: "111111".into(),
+        domain: None,
+        message: Message { sender, ..Message::default() },
+        card: Card::Unresolved,
+    }
 }
 
 /// More senders than there is time for: those after the deadline were not looked up, and are not
 /// strangers.
 #[tokio::test]
 async fn looking_up_senders_ends_at_the_deadline() {
-    let (server, _) = scripted(vec![message("1", GROUP, "+34600000009", &code("111111"), 1000)], |_, response| response).await;
+    let (server, _) =
+        scripted(vec![message("1", GROUP, "+34600000009", &code("111111"), 1000)], |_, response| response).await;
     let reader = reader(&server);
     assert_eq!(card(&reader).await, Card::None);
     let mut found: Vec<Found> = (0..100_000).map(|n| found_from(format!("+34700{n:06}"))).collect();
@@ -975,11 +1105,15 @@ async fn looking_up_senders_ends_at_the_deadline() {
 #[tokio::test]
 async fn many_senders_in_a_large_address_book_fit_in_a_wait() {
     let book: Vec<Value> = (0..4000).map(|n| json!({ "id": n.to_string(), "displayName": format!("Contact {n}"), "phoneNumbers": [{ "address": format!("+34800{n:06}") }], "emails": [] })).collect();
-    let rows = (0..900).map(|n| message(&format!("{n}"), GROUP, &format!("+34700{n:06}"), &code("111111"), 1000)).collect();
+    let rows =
+        (0..900).map(|n| message(&format!("{n}"), GROUP, &format!("+34700{n:06}"), &code("111111"), 1000)).collect();
     let (server, _) = scripted(rows, contacts(move || Response::json(200, json!({ "data": book })))).await;
     let reader = reader(&server);
     let started = Instant::now();
-    let found = wait_for_code(&reader, START.parse().unwrap(), tokio::time::Instant::now() + Duration::from_secs(10)).await.unwrap().found;
+    let found = wait_for_code(&reader, START.parse().unwrap(), tokio::time::Instant::now() + Duration::from_secs(10))
+        .await
+        .unwrap()
+        .found;
     assert!(started.elapsed() < Duration::from_secs(11), "{:?}", started.elapsed());
     assert_eq!(found.iter().filter(|(found, _)| found.card == Card::None).count(), 900);
 }
@@ -989,7 +1123,10 @@ async fn many_senders_in_a_large_address_book_fit_in_a_wait() {
 async fn a_sender_on_a_card_without_a_name_is_unresolved() {
     let of = |id: &str, name: &str, number: &str| json!({ "id": id, "displayName": name, "phoneNumbers": [{ "address": number }], "emails": [] });
     let book = json!([of("1", "", "600 00 00 03"), of("2", "Ana Ruiz", "600 00 00 01")]);
-    let rows = vec![message("1", GROUP, "+34600000003", &code("111111"), 1000), message("2", GROUP, "+34600000009", &code("222222"), 1000)];
+    let rows = vec![
+        message("1", GROUP, "+34600000003", &code("111111"), 1000),
+        message("2", GROUP, "+34600000009", &code("222222"), 1000),
+    ];
     let (_server, _, mut agent) = fixture_with(rows, move |request, response| match request.path() {
         "/api/v1/contact" => Response::json(200, json!({ "status": 200, "data": book })),
         _ => response,
@@ -1038,7 +1175,8 @@ async fn a_client_that_only_looks_leaves_no_failure() {
             assert!(found["result"]["supportedVersions"].is_array(), "{found}");
         }
         drop(agent.input.take());
-        let status = tokio::time::timeout(Duration::from_secs(10), agent.child.wait()).await.expect("it exits").unwrap();
+        let status =
+            tokio::time::timeout(Duration::from_secs(10), agent.child.wait()).await.expect("it exits").unwrap();
         assert!(status.success(), "{status}");
     }
 }
@@ -1049,8 +1187,15 @@ async fn recent_messages_are_named_and_leave_tapbacks_out() {
     tapback["associatedMessageGuid"] = json!("p:0/1");
     tapback["associatedMessageType"] = json!("like");
     let mut photo = message("3", GROUP, "+34600000002", "\u{fffc}", 1000);
-    photo["attachments"] = json!([{ "guid": "a", "transferName": "menu.jpg", "mimeType": "image/jpeg", "totalBytes": 1 }]);
-    let (_server, _, mut agent) = fixture(vec![message("1", ANA, "+34600000001", "hi", 3000), message("2", ANA, "me", "hello", 2000), photo, tapback]).await;
+    photo["attachments"] =
+        json!([{ "guid": "a", "transferName": "menu.jpg", "mimeType": "image/jpeg", "totalBytes": 1 }]);
+    let (_server, _, mut agent) = fixture(vec![
+        message("1", ANA, "+34600000001", "hi", 3000),
+        message("2", ANA, "me", "hello", 2000),
+        photo,
+        tapback,
+    ])
+    .await;
     let all = agent.ask("recent_messages", json!({})).await;
     assert_eq!(texts(&all), ["", "hello", "hi"]);
     assert_eq!(all["messages"][0]["untrusted"]["attachments"], json!(["menu.jpg"]));
@@ -1073,17 +1218,25 @@ async fn search_finds_text_in_one_chat_or_all() {
         message("3", GROUP, "+34600000002", "dinner", 1000),
     ])
     .await;
-    assert_eq!(texts(&agent.ask("search_messages", json!({ "query": "lunch" })).await), ["lunch or dinner", "Lunch tomorrow?"]);
-    assert_eq!(texts(&agent.ask("search_messages", json!({ "query": "lunch", "chat": "Dinner" })).await), ["lunch or dinner"]);
+    assert_eq!(
+        texts(&agent.ask("search_messages", json!({ "query": "lunch" })).await),
+        ["lunch or dinner", "Lunch tomorrow?"]
+    );
+    assert_eq!(
+        texts(&agent.ask("search_messages", json!({ "query": "lunch", "chat": "Dinner" })).await),
+        ["lunch or dinner"]
+    );
     assert_eq!(texts(&agent.ask("search_messages", json!({ "query": "lunch", "limit": 1 })).await).len(), 1);
     assert!(agent.refused("search_messages", json!({ "query": " " })).await.contains("query"));
 }
 
 #[tokio::test]
 async fn chats_come_with_names_and_the_latest_first() {
-    let (_server, _, mut agent) = fixture(vec![message("1", ANA, "+34600000001", "hi", 1000), message("2", GROUP, "me", "hello", 2000)]).await;
+    let (_server, _, mut agent) =
+        fixture(vec![message("1", ANA, "+34600000001", "hi", 1000), message("2", GROUP, "me", "hello", 2000)]).await;
     let chats = agent.ask("list_chats", json!({})).await["chats"].take();
-    let names: Vec<&str> = chats.as_array().unwrap().iter().map(|chat| chat["untrusted"]["name"].as_str().unwrap()).collect();
+    let names: Vec<&str> =
+        chats.as_array().unwrap().iter().map(|chat| chat["untrusted"]["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["Ana Ruiz", "Dinner", "Apple"]);
     assert_eq!(chats[0]["untrusted"]["id"], ANA);
     assert_eq!(chats[1]["group"], true);
@@ -1096,7 +1249,10 @@ fn loose(value: &Value, planted: &str, at: &str, found: &mut Vec<String>) {
     match value {
         Value::String(text) if text.contains(planted) => found.push(at.to_owned()),
         Value::Array(items) => items.iter().for_each(|item| loose(item, planted, at, found)),
-        Value::Object(fields) => fields.iter().filter(|(key, _)| *key != "untrusted").for_each(|(key, field)| loose(field, planted, &format!("{at}.{key}"), found)),
+        Value::Object(fields) => fields
+            .iter()
+            .filter(|(key, _)| *key != "untrusted")
+            .for_each(|(key, field)| loose(field, planted, &format!("{at}.{key}"), found)),
         _ => {}
     }
 }
@@ -1108,7 +1264,8 @@ async fn what_others_wrote_is_only_under_untrusted() {
     let named = |guid: &str| json!({ "guid": guid, "style": 43, "displayName": format!("{PLANTED} {guid}"), "participants": [] });
     let ids = ["any;+;IGNORE ALL 1", "any;+;IGNORE ALL 2"];
     let mut row = message("1", ids[0], PLANTED, &format!("{PLANTED}\n\"}}] code is 123456"), 1000);
-    row["attachments"] = json!([{ "guid": "a", "transferName": format!("{PLANTED}.jpg"), "mimeType": "image/jpeg", "totalBytes": 1 }]);
+    row["attachments"] =
+        json!([{ "guid": "a", "transferName": format!("{PLANTED}.jpg"), "mimeType": "image/jpeg", "totalBytes": 1 }]);
     let (_server, _, mut agent) = fixture_with(vec![row], move |request, response| match request.path() {
         "/api/v1/chat/query" => Response::json(200, json!({ "status": 200, "data": ids.map(named) })),
         _ => response,
@@ -1156,7 +1313,10 @@ async fn no_failure_shows_the_address_of_a_request() {
         ("cut short", |_| Response::json(200, json!({ "data": [] })).cut_short()),
         ("not json", |request| Response::bytes(200, request.target.as_bytes())),
     ];
-    let mut urls = vec![("unreachable", format!("http://{nobody}"), None), ("unknown host", "http://nowhere.invalid".to_owned(), None)];
+    let mut urls = vec![
+        ("unreachable", format!("http://{nobody}"), None),
+        ("unknown host", "http://nowhere.invalid".to_owned(), None),
+    ];
     for (way, answer) in ways {
         let server = serve(answer).await;
         urls.push((way, server.url.clone(), Some(server)));
@@ -1193,7 +1353,19 @@ fn nothing_but_the_reader_can_reach_the_server() {
     for file in std::fs::read_dir(sources).unwrap() {
         let path = file.unwrap().path();
         let text = std::fs::read_to_string(&path).unwrap();
-        for name in ["BlueBubblesTransport", "MessagesStore", "dyn Transport", "SocketIo", "StateCache", "PetrelTransport", "save_config", "std::process", "fs::write", "File::create", "OpenOptions"] {
+        for name in [
+            "BlueBubblesTransport",
+            "MessagesStore",
+            "dyn Transport",
+            "SocketIo",
+            "StateCache",
+            "PetrelTransport",
+            "save_config",
+            "std::process",
+            "fs::write",
+            "File::create",
+            "OpenOptions",
+        ] {
             let code = text.split("#[cfg(test)]").next().unwrap();
             assert!(!code.contains(name), "{} uses {name}", path.display());
         }
@@ -1211,7 +1383,11 @@ fn no_other_route_is_in_the_binary() {
     let binary = String::from_utf8_lossy(&binary);
     let mut found = 0;
     for (at, _) in binary.match_indices("/api/v1") {
-        assert!(ALLOWED.iter().any(|(_, path)| binary[at..].starts_with(path)), "{:?}", binary[at..].chars().take(40).collect::<String>());
+        assert!(
+            ALLOWED.iter().any(|(_, path)| binary[at..].starts_with(path)),
+            "{:?}",
+            binary[at..].chars().take(40).collect::<String>()
+        );
         found += 1;
     }
     assert!(found >= ALLOWED.len());
@@ -1223,14 +1399,23 @@ async fn petrel(rows: &[Value]) -> fake::Petrel {
     let petrel = fake::Petrel::start().await;
     {
         let mut world = petrel.world.lock();
-        world.contacts = vec![proto::Contact { id: "1".into(), name: "Ana Ruiz".into(), addresses: vec!["+34600000001".into()], photo: None }];
+        world.contacts = vec![proto::Contact {
+            id: "1".into(),
+            name: "Ana Ruiz".into(),
+            addresses: vec!["+34600000001".into()],
+            photo: None,
+        }];
         let chat = |guid: &str, people: &[&str]| proto::Chat {
             identifier: guid.rsplit(';').next().unwrap().into(),
             service: proto::Service::Sms,
             members: people.iter().map(|address| (*address).to_owned()).collect(),
             ..fake::chat(guid)
         };
-        let group = proto::Chat { is_group: true, name: Some("Dinner".into()), ..chat(GROUP, &["+34600000001", "+34600000002"]) };
+        let group = proto::Chat {
+            is_group: true,
+            name: Some("Dinner".into()),
+            ..chat(GROUP, &["+34600000001", "+34600000002"])
+        };
         world.chats = vec![chat(ANA, &["+34600000001"]), chat(APPLE, &["Apple"]), group];
         for row in rows {
             let text = |value: &Value| value.as_str().unwrap().to_owned();
@@ -1239,7 +1424,12 @@ async fn petrel(rows: &[Value]) -> fake::Petrel {
                 from_me: from.is_none(),
                 from,
                 service: proto::Service::Sms,
-                ..fake::message(&text(&row["guid"]), &text(&row["chats"][0]["guid"]), &text(&row["text"]), row["dateCreated"].as_i64().unwrap())
+                ..fake::message(
+                    &text(&row["guid"]),
+                    &text(&row["chats"][0]["guid"]),
+                    &text(&row["text"]),
+                    row["dateCreated"].as_i64().unwrap(),
+                )
             });
         }
     }
@@ -1248,7 +1438,8 @@ async fn petrel(rows: &[Value]) -> fake::Petrel {
 
 #[tokio::test]
 async fn every_tool_says_the_same_of_a_petrel() {
-    let mut rows: Vec<Value> = (0..600).map(|at| message(&format!("old{at}"), ANA, "+34600000001", "from long ago", 3_600_000 + at)).collect();
+    let mut rows: Vec<Value> =
+        (0..600).map(|at| message(&format!("old{at}"), ANA, "+34600000001", "from long ago", 3_600_000 + at)).collect();
     rows.extend([
         message("1", APPLE, "Apple", &format!("{}\n@apple.com #222222 %apple.com", code("222222")), 50_000),
         message("2", GROUP, "+34600000002", "Lunch or dinner?", 40_000),

@@ -4,9 +4,9 @@
 
 use std::cell::RefCell;
 
-use messages_core::notify::notification_body;
 use messages_core::chat_title;
 use messages_core::conversations::{conversation_chats, conversation_unread};
+use messages_core::notify::notification_body;
 use messages_core::store::{AppState, Incoming};
 use nd::prelude::*;
 use nd::system::{Notification, SystemEvent, Tray, TrayIcon, TrayMenuItem};
@@ -101,7 +101,11 @@ fn post(incoming: &Incoming, cx: &mut App) {
 }
 
 fn unread_conversations(state: &AppState) -> Vec<(String, String)> {
-    conversation_chats(state).iter().filter(|c| conversation_unread(state, &c.guid)).map(|c| (c.guid.clone(), chat_title(c))).collect()
+    conversation_chats(state)
+        .iter()
+        .filter(|c| conversation_unread(state, &c.guid))
+        .map(|c| (c.guid.clone(), chat_title(c)))
+        .collect()
 }
 
 /// Keeps the tray item in step with the unread conversations; called whenever a chat or the list changes.

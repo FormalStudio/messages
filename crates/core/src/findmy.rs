@@ -10,7 +10,9 @@ pub(crate) fn millis<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Resul
 
 pub(crate) fn opt_millis<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Millis>, D::Error> {
     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(value.and_then(|value| value.as_i64().or_else(|| value.as_f64().filter(|number| number.is_finite()).map(|number| number as Millis))))
+    Ok(value.and_then(|value| {
+        value.as_i64().or_else(|| value.as_f64().filter(|number| number.is_finite()).map(|number| number as Millis))
+    }))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -60,17 +62,17 @@ pub fn normalize_address(address: &str) -> String {
         return address.to_lowercase();
     }
     let digits: String = address.chars().filter(char::is_ascii_digit).collect();
-    if digits.len() >= 9 {
-        digits[digits.len() - 9..].to_owned()
-    } else {
-        digits
-    }
+    if digits.len() >= 9 { digits[digits.len() - 9..].to_owned() } else { digits }
 }
 
 /// Every address of the contact that owns `address`.
 pub fn contact_addresses(contacts: &[crate::model::Contact], address: &str) -> Vec<String> {
     let wanted = normalize_address(address);
-    contacts.iter().find(|contact| contact.addresses.iter().any(|item| normalize_address(item) == wanted)).map(|contact| contact.addresses.clone()).unwrap_or_default()
+    contacts
+        .iter()
+        .find(|contact| contact.addresses.iter().any(|item| normalize_address(item) == wanted))
+        .map(|contact| contact.addresses.clone())
+        .unwrap_or_default()
 }
 
 pub fn match_friend<'a>(friends: &'a [FriendLocation], addresses: &[String]) -> Option<&'a FriendLocation> {
@@ -101,12 +103,26 @@ impl MapSnapshotRequest {
 
     pub fn query(&self) -> String {
         let (lat, lon) = self.rounded();
-        format!("lat={lat:.5}&lon={lon:.5}&w={}&h={}&scale={}&dark={}&span={}", self.width, self.height, self.scale, u8::from(self.dark), self.span)
+        format!(
+            "lat={lat:.5}&lon={lon:.5}&w={}&h={}&scale={}&dark={}&span={}",
+            self.width,
+            self.height,
+            self.scale,
+            u8::from(self.dark),
+            self.span
+        )
     }
 
     pub fn file_name(&self) -> String {
         let (lat, lon) = self.rounded();
-        format!("{lat:.5}_{lon:.5}_{}x{}@{}_{}_{}.png", self.width, self.height, self.scale, if self.dark { "dark" } else { "light" }, self.span)
+        format!(
+            "{lat:.5}_{lon:.5}_{}x{}@{}_{}_{}.png",
+            self.width,
+            self.height,
+            self.scale,
+            if self.dark { "dark" } else { "light" },
+            self.span
+        )
     }
 }
 
@@ -146,7 +162,12 @@ mod tests {
 
     #[test]
     fn contact_addresses_finds_every_address_of_the_owning_contact() {
-        let contacts = vec![Contact { id: "1".to_owned(), name: "Alex".to_owned(), addresses: vec!["+34600111222".to_owned(), "alex@example.com".to_owned()], avatar: None }];
+        let contacts = vec![Contact {
+            id: "1".to_owned(),
+            name: "Alex".to_owned(),
+            addresses: vec!["+34600111222".to_owned(), "alex@example.com".to_owned()],
+            avatar: None,
+        }];
         assert_eq!(contact_addresses(&contacts, "alex@example.com"), vec!["+34600111222", "alex@example.com"]);
         assert!(contact_addresses(&contacts, "nobody@example.com").is_empty());
     }
@@ -178,13 +199,24 @@ mod tests {
         assert_eq!(friends[0].timestamp, 1_720_471_200_123);
         assert_eq!(friends[1].timestamp, 0);
         assert!(friends[1].is_sharing);
-        let device: DeviceLocation = serde_json::from_value(serde_json::json!({ "id": "d", "name": "Mac", "latitude": 1.0, "longitude": 2.0, "timestamp": 5.5 })).unwrap();
+        let device: DeviceLocation = serde_json::from_value(
+            serde_json::json!({ "id": "d", "name": "Mac", "latitude": 1.0, "longitude": 2.0, "timestamp": 5.5 }),
+        )
+        .unwrap();
         assert_eq!(device.timestamp, Some(5));
     }
 
     #[test]
     fn snapshot_requests_round_to_a_metre_for_the_query_and_the_file_name() {
-        let request = MapSnapshotRequest { latitude: 28.123456789, longitude: -15.436349, width: 248, height: 160, scale: 2, dark: true, span: 1500 };
+        let request = MapSnapshotRequest {
+            latitude: 28.123456789,
+            longitude: -15.436349,
+            width: 248,
+            height: 160,
+            scale: 2,
+            dark: true,
+            span: 1500,
+        };
         assert_eq!(request.query(), "lat=28.12346&lon=-15.43635&w=248&h=160&scale=2&dark=1&span=1500");
         let nearby = MapSnapshotRequest { latitude: 28.1234601, ..request.clone() };
         assert_eq!(request.file_name(), nearby.file_name());
@@ -193,8 +225,14 @@ mod tests {
 
     #[test]
     fn maps_url_names_the_place_for_apple_and_only_the_coordinate_for_google() {
-        assert_eq!(maps_url_for(true, 37.7955, -122.3937, Some("Alex Rivera")), "https://maps.apple.com/?ll=37.7955,-122.3937&q=Alex+Rivera");
+        assert_eq!(
+            maps_url_for(true, 37.7955, -122.3937, Some("Alex Rivera")),
+            "https://maps.apple.com/?ll=37.7955,-122.3937&q=Alex+Rivera"
+        );
         assert_eq!(maps_url_for(true, 1.5, 2.5, None), "https://maps.apple.com/?ll=1.5,2.5");
-        assert_eq!(maps_url_for(false, 37.7955, -122.3937, Some("Alex")), "https://www.google.com/maps/search/?api=1&query=37.7955,-122.3937");
+        assert_eq!(
+            maps_url_for(false, 37.7955, -122.3937, Some("Alex")),
+            "https://www.google.com/maps/search/?api=1&query=37.7955,-122.3937"
+        );
     }
 }

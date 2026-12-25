@@ -2,9 +2,9 @@
 //! last event this had. Both over TLS, to the one certificate the pairing link names.
 
 pub mod client;
-pub mod map;
 #[cfg(test)]
 pub(crate) mod fake;
+pub mod map;
 mod stream;
 #[cfg(test)]
 mod tests;
@@ -48,7 +48,11 @@ pub fn is_linked(url: &str, password: &str) -> bool {
 }
 
 fn pairing(url: &str, password: &str) -> Result<Pairing, String> {
-    let link = if url.contains("/#") { url.to_owned() } else { format!("{}/#{}", url.trim().trim_end_matches('/'), password.trim()) };
+    let link = if url.contains("/#") {
+        url.to_owned()
+    } else {
+        format!("{}/#{}", url.trim().trim_end_matches('/'), password.trim())
+    };
     link.parse().map_err(|error: petrel_proto::PairingError| error.to_string())
 }
 
@@ -69,7 +73,8 @@ impl Server {
         // Parsed under a scheme with no port of its own: `https` would hide a 443 that was written.
         let address = Url::parse(&format!("{SCHEME}{}", link.address)).map_err(|_| unusable())?;
         let host = address.host_str().filter(|host| !host.is_empty()).ok_or_else(unusable)?;
-        let base = Url::parse(&format!("https://{host}:{}/v1/", address.port().unwrap_or(DEFAULT_PORT))).map_err(|_| unusable())?;
+        let base = Url::parse(&format!("https://{host}:{}/v1/", address.port().unwrap_or(DEFAULT_PORT)))
+            .map_err(|_| unusable())?;
         let certificate = link.fingerprint.iter().map(|byte| format!("{byte:02x}")).collect();
         Ok(Self { base, token: link.token, certificate, tls: Arc::new(only(link.fingerprint)?) })
     }
@@ -108,7 +113,13 @@ impl Server {
         url
     }
 
-    pub fn request(&self, http: &reqwest::Client, method: reqwest::Method, path: &[&str], query: &[(&str, String)]) -> reqwest::RequestBuilder {
+    pub fn request(
+        &self,
+        http: &reqwest::Client,
+        method: reqwest::Method,
+        path: &[&str],
+        query: &[(&str, String)],
+    ) -> reqwest::RequestBuilder {
         http.request(method, self.url(path, query)).bearer_auth(&self.token)
     }
 }
@@ -117,7 +128,9 @@ impl Server {
 fn only(certificate: [u8; 32]) -> Result<ClientConfig, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = Arc::new(Pinned { certificate, provider: provider.clone() });
-    let config = ClientConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).map_err(|error| error.to_string())?;
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|error| error.to_string())?;
     Ok(config.dangerous().with_custom_certificate_verifier(verifier).with_no_client_auth())
 }
 
@@ -149,11 +162,21 @@ impl ServerCertVerifier for Pinned {
 
     // Anyone can show the certificate. The signature is what proves who has its key.
 
-    fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
         verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
     }
 
-    fn verify_tls13_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
         verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
     }
 
@@ -195,7 +218,11 @@ mod link_tests {
             assert_eq!(server.certificate(), "ab".repeat(32));
         }
         assert!(Server::new("petrel://mac.example:7337", "").is_err());
-        assert!(is_linked(&kept.url, &kept.password) && !is_linked(&kept.url, "") && !is_linked("http://mac.example", &kept.password));
+        assert!(
+            is_linked(&kept.url, &kept.password)
+                && !is_linked(&kept.url, "")
+                && !is_linked("http://mac.example", &kept.password)
+        );
     }
 
     #[test]

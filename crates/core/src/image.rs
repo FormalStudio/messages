@@ -172,7 +172,11 @@ pub fn image_size_from_bytes(bytes: &[u8]) -> Option<ImageSize> {
                 continue;
             }
             let (height, width) = (u16be(bytes, offset + 5)?, u16be(bytes, offset + 7)?);
-            return Some(if orientation >= 5 { ImageSize { width: height, height: width } } else { ImageSize { width, height } });
+            return Some(if orientation >= 5 {
+                ImageSize { width: height, height: width }
+            } else {
+                ImageSize { width, height }
+            });
         }
         return None;
     }
@@ -200,7 +204,8 @@ pub fn image_size_from_bytes(bytes: &[u8]) -> Option<ImageSize> {
     None
 }
 
-const HEIF_BRANDS: [&[u8; 4]; 10] = [b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs", b"mif1", b"msf1"];
+const HEIF_BRANDS: [&[u8; 4]; 10] =
+    [b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs", b"mif1", b"msf1"];
 
 /// An ISO base media file whose major brand is one of the HEIF family.
 pub fn is_heif(bytes: &[u8]) -> bool {
@@ -279,9 +284,14 @@ pub async fn fit_gif_for_send(source: &Path, dir: &Path) -> std::path::PathBuf {
             filters.push(format!("fps={fps}"));
         }
         if let Some(side) = side {
-            filters.push(format!("scale=w='min({side},iw)':h='min({side},ih)':force_original_aspect_ratio=decrease:flags=lanczos"));
+            filters.push(format!(
+                "scale=w='min({side},iw)':h='min({side},ih)':force_original_aspect_ratio=decrease:flags=lanczos"
+            ));
         }
-        filters.push("split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle".into());
+        filters.push(
+            "split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle"
+                .into(),
+        );
         let status = crate::process::async_command("ffmpeg")
             .args(["-y", "-v", "error", "-i"])
             .arg(source)
@@ -337,7 +347,8 @@ pub async fn image_size(source: &str) -> Option<ImageSize> {
 
 /// Scales down to fit, never up, never cropping.
 pub fn fit_inside(size: ImageSize, max_width: u32, max_height: u32) -> ImageSize {
-    let scale = (f64::from(max_width) / f64::from(size.width)).min(f64::from(max_height) / f64::from(size.height)).min(1.0);
+    let scale =
+        (f64::from(max_width) / f64::from(size.width)).min(f64::from(max_height) / f64::from(size.height)).min(1.0);
     ImageSize {
         width: js_round(f64::from(size.width) * scale).max(1),
         height: js_round(f64::from(size.height) * scale).max(1),
@@ -421,7 +432,18 @@ mod tests {
         let dir = test_dir("large");
         let source = dir.join("noise.gif");
         let status = std::process::Command::new("ffmpeg")
-            .args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i", "testsrc2=size=480x360:rate=30:duration=4", "-vf", "noise=alls=40:allf=t"])
+            .args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=480x360:rate=30:duration=4",
+                "-vf",
+                "noise=alls=40:allf=t",
+            ])
             .arg(&source)
             .status()
             .unwrap();
@@ -454,7 +476,38 @@ mod tests {
 
     fn jpeg_with_orientation(width: u32, height: u32, orientation: u8) -> Vec<u8> {
         let exif = [
-            0x45, 0x78, 0x69, 0x66, 0, 0, 0x4d, 0x4d, 0, 0x2a, 0, 0, 0, 8, 0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, orientation, 0, 0, 0, 0, 0, 0,
+            0x45,
+            0x78,
+            0x69,
+            0x66,
+            0,
+            0,
+            0x4d,
+            0x4d,
+            0,
+            0x2a,
+            0,
+            0,
+            0,
+            8,
+            0,
+            1,
+            0x01,
+            0x12,
+            0,
+            3,
+            0,
+            0,
+            0,
+            1,
+            0,
+            orientation,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
         ];
         let app1 = [&[0xff, 0xe1, 0, (exif.len() + 2) as u8][..], &exif].concat();
         [&[0xff, 0xd8][..], &app1, &sof(width, height), &[0xff, 0xda]].concat()
@@ -551,7 +604,9 @@ mod tests {
     fn encode(image: &RgbaImage, format: image::ImageFormat) -> Vec<u8> {
         let mut out = std::io::Cursor::new(Vec::new());
         match format {
-            image::ImageFormat::Jpeg => image::DynamicImage::ImageRgba8(image.clone()).to_rgb8().write_to(&mut out, format).unwrap(),
+            image::ImageFormat::Jpeg => {
+                image::DynamicImage::ImageRgba8(image.clone()).to_rgb8().write_to(&mut out, format).unwrap()
+            }
             _ => image.write_to(&mut out, format).unwrap(),
         }
         out.into_inner()

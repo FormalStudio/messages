@@ -46,7 +46,8 @@ impl Request {
     pub fn reads(&self) -> bool {
         let Some(path) = self.path().strip_prefix("/api/v1/") else { return false };
         let matches = |route: &str| {
-            route.split('/').count() == path.split('/').count() && route.split('/').zip(path.split('/')).all(|(route, sent)| route == "*" || route == sent)
+            route.split('/').count() == path.split('/').count()
+                && route.split('/').zip(path.split('/')).all(|(route, sent)| route == "*" || route == sent)
         };
         self.header("upgrade").is_none() && READS.iter().any(|(method, route)| *method == self.method && matches(route))
     }
@@ -75,7 +76,15 @@ impl Response {
     }
 
     pub fn bytes(status: u16, body: &[u8]) -> Self {
-        Response { status, content_type: "application/octet-stream", body: body.to_vec(), location: None, missing: 0, silent: false, date: None }
+        Response {
+            status,
+            content_type: "application/octet-stream",
+            body: body.to_vec(),
+            location: None,
+            missing: 0,
+            silent: false,
+            date: None,
+        }
     }
 
     /// Hangs up without answering.
@@ -169,9 +178,15 @@ async fn read_request(socket: &mut TcpStream, connection: usize) -> Option<Reque
     let mut first = lines.next().unwrap_or("").split_whitespace();
     let method = first.next().unwrap_or("").to_owned();
     let target = first.next().unwrap_or("/").to_owned();
-    let headers: Vec<(String, String)> =
-        lines.filter_map(|line| line.split_once(':')).map(|(key, value)| (key.trim().to_owned(), value.trim().to_owned())).collect();
-    let length = headers.iter().find(|(key, _)| key.eq_ignore_ascii_case("content-length")).and_then(|(_, value)| value.parse().ok()).unwrap_or(0);
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(key, value)| (key.trim().to_owned(), value.trim().to_owned()))
+        .collect();
+    let length = headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.parse().ok())
+        .unwrap_or(0);
     while buffer.len() < header_end + length {
         match socket.read(&mut chunk).await.ok()? {
             0 => break,
@@ -234,11 +249,16 @@ async fn the_relay_lets_the_reads_through_and_nothing_else() {
     let http = reqwest::Client::new();
     let ask = async |method: &str, path: &str, upgrade: bool| {
         let request = http.request(method.parse().unwrap(), format!("{}/{path}", relay.url));
-        let request = if upgrade { request.header("Connection", "Upgrade").header("Upgrade", "websocket") } else { request };
+        let request =
+            if upgrade { request.header("Connection", "Upgrade").header("Upgrade", "websocket") } else { request };
         request.send().await.unwrap().status().as_u16()
     };
     for (method, route) in READS {
-        assert_eq!(ask(method, &format!("api/v1/{}?password=p", route.replace('*', "any%3B-%3Ba")), false).await, 200, "{method} {route}");
+        assert_eq!(
+            ask(method, &format!("api/v1/{}?password=p", route.replace('*', "any%3B-%3Ba")), false).await,
+            200,
+            "{method} {route}"
+        );
     }
     let through = server.requests.lock().len();
     assert_eq!(through, READS.len());

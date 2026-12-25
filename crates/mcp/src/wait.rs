@@ -99,7 +99,9 @@ pub async fn wait_for_code(reader: &Reader, cursor: Cursor, deadline: Instant) -
             Ok(arrived) => {
                 let received = arrived.messages.iter().filter(|received| !received.message.from_me).count();
                 let Ok(mut found) = timeout_at(deadline, codes_in(arrived.messages)).await else {
-                    return Err("The timeout passed before all the messages were read. Call again with a longer one.".into());
+                    return Err(
+                        "The timeout passed before all the messages were read. Call again with a longer one.".into()
+                    );
                 };
                 next.row = arrived.end.row;
                 without = received - found.len();
@@ -156,7 +158,8 @@ mod tests {
             ("a delivery to come", 5000, Some(20 * MINUTE), Timing::Uncertain),
             ("no date", -START, None, Timing::Uncertain),
         ] {
-            let message = Message { date: START + date, date_delivered: delivered.map(|at| START + at), ..Message::default() };
+            let message =
+                Message { date: START + date, date_delivered: delivered.map(|at| START + at), ..Message::default() };
             assert_eq!(timing(&message, Some(START), Some(START + MINUTE)), expected, "{what}");
             assert_eq!(timing(&message, None, Some(START + MINUTE)), Timing::Uncertain, "{what}, no clock");
         }

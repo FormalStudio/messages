@@ -153,7 +153,9 @@ impl StateCache {
         loop {
             left -= 1;
             match tokio::fs::read(&self.shared.file).await {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound && left > 0 => tokio::time::sleep(READ_AGAIN).await,
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound && left > 0 => {
+                    tokio::time::sleep(READ_AGAIN).await
+                }
                 read => return read,
             }
         }
@@ -161,7 +163,11 @@ impl StateCache {
 
     async fn keep_copy(&self, error: &(dyn std::fmt::Display + Sync)) {
         let file = self.shared.file.clone();
-        tracing::warn!("cache: {} cannot be used, a copy stays beside it: {}", file.display(), crate::private::scrub(error));
+        tracing::warn!(
+            "cache: {} cannot be used, a copy stays beside it: {}",
+            file.display(),
+            crate::private::scrub(error)
+        );
         let copy = file.with_extension("json.unreadable");
         let link = move || {
             std::fs::remove_file(&copy).ok();
@@ -285,15 +291,16 @@ fn write(file: &Path, temp: &Path, state: &CachedState, sync: bool) -> std::io::
 /// Keeps the last 100 settled messages per paged chat, without gaps between them
 /// (rows of any other came off the socket one by one); sends still in flight travel
 /// in `outbox` instead, so they come back as queued rows and not as ghosts.
-pub(crate) fn snapshot_for_cache(state: &AppState, outbox: Vec<crate::store::OutboxItem>, read_at: HashMap<String, Millis>) -> CachedState {
+pub(crate) fn snapshot_for_cache(
+    state: &AppState,
+    outbox: Vec<crate::store::OutboxItem>,
+    read_at: HashMap<String, Millis>,
+) -> CachedState {
     let mut messages = HashMap::with_capacity(state.messages.len());
     for (guid, list) in &state.messages {
         let Some(reach) = state.reach.get(guid) else { continue };
-        let settled: Vec<Arc<Message>> = list
-            .iter()
-            .filter(|message| !message.local() && reach.holds(message.date))
-            .cloned()
-            .collect();
+        let settled: Vec<Arc<Message>> =
+            list.iter().filter(|message| !message.local() && reach.holds(message.date)).cloned().collect();
         if settled.is_empty() {
             continue;
         }
@@ -331,7 +338,9 @@ pub(crate) mod crashes {
 
     pub(crate) fn note(file: &Path) {
         let mut watched = WATCHED.lock();
-        let Some((dir, taken)) = watched.iter_mut().find(|(dir, _)| Some(dir.as_path()) == file.parent()) else { return };
+        let Some((dir, taken)) = watched.iter_mut().find(|(dir, _)| Some(dir.as_path()) == file.parent()) else {
+            return;
+        };
         let files = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path());
         taken.push(Left(files.filter_map(|path| Some((path.clone(), std::fs::read(path).ok()?))).collect()));
     }
@@ -359,7 +368,8 @@ mod tests {
     use crate::model::{Attachment, Service, UNKNOWN_MIME};
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("messages-cache-{name}-{}-{}", std::process::id(), fastrand::u64(..)));
+        let dir =
+            std::env::temp_dir().join(format!("messages-cache-{name}-{}-{}", std::process::id(), fastrand::u64(..)));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -440,7 +450,20 @@ mod tests {
         let dir = temp_dir("debounce");
         let cache = StateCache::new(&dir);
         let snapshot = |n: i64| -> Snapshot {
-            Box::new(move || CachedState { version: VERSION, synced_at: n, cursor: None, stream: None, selected_chat: None, chats: vec![], messages: HashMap::new(), contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new(), server_account: None, announced: vec![] })
+            Box::new(move || CachedState {
+                version: VERSION,
+                synced_at: n,
+                cursor: None,
+                stream: None,
+                selected_chat: None,
+                chats: vec![],
+                messages: HashMap::new(),
+                contacts: Arc::new(vec![]),
+                outbox: vec![],
+                read_at: HashMap::new(),
+                server_account: None,
+                announced: vec![],
+            })
         };
         cache.schedule(snapshot(1));
         cache.schedule(snapshot(2));
@@ -466,7 +489,10 @@ mod tests {
         let mut rows: Vec<Arc<Message>> = (0..150).map(|n| Arc::new(message("a", &format!("m{n}"), n))).collect();
         rows.push(Arc::new(Message { temp_guid: Some("temp-1".into()), ..message("a", "temp-1", 200) }));
         state.messages.insert("a".into(), rows);
-        state.messages.insert("b".into(), vec![Arc::new(Message { temp_guid: Some("temp-2".into()), ..message("b", "temp-2", 1) })]);
+        state.messages.insert(
+            "b".into(),
+            vec![Arc::new(Message { temp_guid: Some("temp-2".into()), ..message("b", "temp-2", 1) })],
+        );
         state.messages.insert("never paged".into(), vec![Arc::new(message("never paged", "m", 1))]);
         state.reach = HashMap::from([("a".into(), Reach::From(0)), ("b".into(), Reach::From(0))]);
         let snapshot = snapshot_for_cache(&state, vec![], HashMap::new());
@@ -481,7 +507,14 @@ mod tests {
     #[ignore]
     fn cache_parse_timing() {
         let chats: Vec<Arc<Chat>> = (0..40)
-            .map(|n| Arc::new(Chat { guid: format!("iMessage;-;+1555000{n:04}"), identifier: format!("+1555000{n:04}"), last_activity: n, ..Chat::default() }))
+            .map(|n| {
+                Arc::new(Chat {
+                    guid: format!("iMessage;-;+1555000{n:04}"),
+                    identifier: format!("+1555000{n:04}"),
+                    last_activity: n,
+                    ..Chat::default()
+                })
+            })
             .collect();
         let mut messages = HashMap::new();
         for chat in &chats {
@@ -500,7 +533,9 @@ mod tests {
                             height: Some(800),
                             measured: true,
                             is_sticker: false,
-                            local_path: Some(PathBuf::from("/home/me/.cache/messages/attachments/0123456789abcdef.jpg")),
+                            local_path: Some(PathBuf::from(
+                                "/home/me/.cache/messages/attachments/0123456789abcdef.jpg",
+                            )),
                             hidden: false,
                             duration_ms: None,
                         });
@@ -510,7 +545,20 @@ mod tests {
                 .collect();
             messages.insert(chat.guid.clone(), rows);
         }
-        let state = CachedState { version: VERSION, synced_at: 0, cursor: None, stream: None, selected_chat: None, chats, messages, contacts: Arc::new(vec![]), outbox: vec![], read_at: HashMap::new(), server_account: None, announced: vec![] };
+        let state = CachedState {
+            version: VERSION,
+            synced_at: 0,
+            cursor: None,
+            stream: None,
+            selected_chat: None,
+            chats,
+            messages,
+            contacts: Arc::new(vec![]),
+            outbox: vec![],
+            read_at: HashMap::new(),
+            server_account: None,
+            announced: vec![],
+        };
         let bytes = serde_json::to_vec(&state).unwrap();
         let started = std::time::Instant::now();
         let runs = 20;

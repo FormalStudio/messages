@@ -3,7 +3,7 @@
 use chrono::NaiveDate;
 
 use crate::contacts::AddressMap;
-use crate::model::{chat_title, Chat, Contact, Millis};
+use crate::model::{Chat, Contact, Millis, chat_title};
 use crate::transport::{AttachmentFilter, SearchFilters};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -24,7 +24,9 @@ pub struct ParsedSearchQuery {
 
 fn parse_local_date(value: &str) -> Option<Millis> {
     // Exactly YYYY-MM-DD; chrono alone would take `2026-9-3`.
-    if value.len() != 10 || !value.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() }) {
+    if value.len() != 10
+        || !value.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() })
+    {
         return None;
     }
     let date = NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()?;
@@ -94,7 +96,12 @@ pub struct SearchContext<'a> {
 fn resolve_sender(token: &str, context: &SearchContext<'_>) -> Vec<String> {
     let needle = token.to_lowercase();
     let named = |name: &str| name.to_lowercase().contains(&needle);
-    let mut addresses: Vec<String> = context.contacts.iter().filter(|contact| named(&contact.name)).flat_map(|contact| contact.addresses.clone()).collect();
+    let mut addresses: Vec<String> = context
+        .contacts
+        .iter()
+        .filter(|contact| named(&contact.name))
+        .flat_map(|contact| contact.addresses.clone())
+        .collect();
     if addresses.is_empty() {
         addresses.push(token.to_owned());
     }
@@ -103,7 +110,9 @@ fn resolve_sender(token: &str, context: &SearchContext<'_>) -> Vec<String> {
         wanted.insert(address, ());
     }
     for handle in context.chats.iter().flat_map(|chat| &chat.participants) {
-        if (handle.name.as_deref().is_some_and(named) || wanted.get(&handle.address).is_some()) && !addresses.contains(&handle.address) {
+        if (handle.name.as_deref().is_some_and(named) || wanted.get(&handle.address).is_some())
+            && !addresses.contains(&handle.address)
+        {
             addresses.push(handle.address.clone());
         }
     }
@@ -112,7 +121,12 @@ fn resolve_sender(token: &str, context: &SearchContext<'_>) -> Vec<String> {
 
 fn resolve_chat_name(token: &str, context: &SearchContext<'_>) -> Vec<String> {
     let needle = token.to_lowercase();
-    context.chats.iter().filter(|chat| chat_title(chat).to_lowercase().contains(&needle)).map(|chat| chat.guid.clone()).collect()
+    context
+        .chats
+        .iter()
+        .filter(|chat| chat_title(chat).to_lowercase().contains(&needle))
+        .map(|chat| chat.guid.clone())
+        .collect()
 }
 
 /// Resolves `from:` and `in:`. An `in:` with no match yields Some(empty) chat guids, which returns nothing.
@@ -141,7 +155,8 @@ pub fn resolve_search_query(parsed: &ParsedSearchQuery, context: &SearchContext<
         filters.before = Some(before - 1);
     }
     if !parsed.chat_names.is_empty() {
-        filters.chat_guids = Some(parsed.chat_names.iter().flat_map(|token| resolve_chat_name(token, context)).collect());
+        filters.chat_guids =
+            Some(parsed.chat_names.iter().flat_map(|token| resolve_chat_name(token, context)).collect());
     }
     (parsed.text.clone(), filters)
 }
@@ -153,7 +168,12 @@ mod tests {
     use std::sync::Arc;
 
     fn contact(name: &str, addresses: &[&str]) -> Contact {
-        Contact { id: name.to_owned(), name: name.to_owned(), addresses: addresses.iter().map(|s| s.to_string()).collect(), avatar: None }
+        Contact {
+            id: name.to_owned(),
+            name: name.to_owned(),
+            addresses: addresses.iter().map(|s| s.to_string()).collect(),
+            avatar: None,
+        }
     }
 
     fn handle(address: &str, name: Option<&str>) -> Handle {
@@ -259,7 +279,10 @@ mod tests {
     }
 
     fn context() -> (Vec<Contact>, Vec<Arc<Chat>>) {
-        let contacts = vec![contact("Alex Rivera", &["+14155550134", "alex@example.com"]), contact("Priya Natarajan", &["priya@example.com"])];
+        let contacts = vec![
+            contact("Alex Rivera", &["+14155550134", "alex@example.com"]),
+            contact("Priya Natarajan", &["priya@example.com"]),
+        ];
         let chats = vec![
             chat("iMessage;-;+14155550188", vec![handle("+14155550188", Some("Jordan Lee"))]),
             chat("iMessage;+;chat1", vec![handle("+14155550101", Some("Mom"))]),

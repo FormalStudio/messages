@@ -13,8 +13,8 @@ use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
 use crate::model::{
-    Attachment, Chat, Contact, FocusStatus, GroupEvent, Handle, Message, MessagePart, Millis, Reaction, RichRun, ScheduledMessage, ServerInfo, Service, Tapback,
-    TapbackKind, TextEffect, UrlPreview,
+    Attachment, Chat, Contact, FocusStatus, GroupEvent, Handle, Message, MessagePart, Millis, Reaction, RichRun,
+    ScheduledMessage, ServerInfo, Service, Tapback, TapbackKind, TextEffect, UrlPreview,
 };
 use crate::open::{TextSegment, split_links};
 use crate::store::{mime_for_path, now_ms};
@@ -105,7 +105,12 @@ pub fn friends() -> Vec<crate::findmy::FriendLocation> {
 fn people() -> People {
     People {
         alex: handle("+14155550134", Service::IMessage, Some("Alex Rivera"), Some(avatar(200, 260, "AR"))),
-        priya: handle("priya.natarajan@icloud.com", Service::IMessage, Some("Priya Natarajan"), Some(avatar(320, 20, "PN"))),
+        priya: handle(
+            "priya.natarajan@icloud.com",
+            Service::IMessage,
+            Some("Priya Natarajan"),
+            Some(avatar(320, 20, "PN")),
+        ),
         jordan: handle("+14155550188", Service::Sms, Some("Jordan Lee"), None),
         mom: handle("+14155550101", Service::IMessage, Some("Mom"), None),
         dad: handle("+14155550102", Service::IMessage, Some("Dad"), None),
@@ -119,7 +124,18 @@ fn people() -> People {
 
 impl People {
     fn all(&self) -> [&Handle; 10] {
-        [&self.alex, &self.priya, &self.jordan, &self.mom, &self.dad, &self.sam, &self.nadia, &self.ben, &self.chloe, &self.unknown]
+        [
+            &self.alex,
+            &self.priya,
+            &self.jordan,
+            &self.mom,
+            &self.dad,
+            &self.sam,
+            &self.nadia,
+            &self.ben,
+            &self.chloe,
+            &self.unknown,
+        ]
     }
 }
 
@@ -224,7 +240,29 @@ fn clip_mp4() -> Option<PathBuf> {
     std::fs::create_dir_all(path.parent()?).ok()?;
     let tmp = path.with_extension("mp4.tmp");
     let status = std::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=3", "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-c:v", "mpeg4", "-q:v", "4", "-c:a", "aac", "-shortest", "-f", "mp4"])
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=30:duration=3",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=3",
+            "-c:v",
+            "mpeg4",
+            "-q:v",
+            "4",
+            "-c:a",
+            "aac",
+            "-shortest",
+            "-f",
+            "mp4",
+        ])
         .arg(&tmp)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -255,7 +293,14 @@ fn clip(guid: &str) -> Attachment {
 }
 
 fn sticker(guid: &str) -> Attachment {
-    Attachment { name: "sticker.png".into(), bytes: 24_110, width: Some(240), height: Some(200), is_sticker: true, ..attachment(guid, "", 0, 0) }
+    Attachment {
+        name: "sticker.png".into(),
+        bytes: 24_110,
+        width: Some(240),
+        height: Some(200),
+        is_sticker: true,
+        ..attachment(guid, "", 0, 0)
+    }
 }
 
 fn voice_note(guid: &str, seconds: f64) -> Attachment {
@@ -330,22 +375,32 @@ fn seeds(p: &People, now: Millis) -> Vec<Seed> {
             participants: vec![p.alex.clone()],
             rows: vec![
                 row("did you end up trying the vulkan build on the thinkpad?", 3 * HOUR + 22 * MIN, alex),
-                row("Yeah, it boots. Scrolling a 10k row list at 120 fps on integrated graphics.", 3 * HOUR + 20 * MIN, None),
+                row(
+                    "Yeah, it boots. Scrolling a 10k row list at 120 fps on integrated graphics.",
+                    3 * HOUR + 20 * MIN,
+                    None,
+                ),
                 row("ok that is genuinely wild", 3 * HOUR + 19 * MIN, alex),
-                row("Tapbacks work too, react to this one", 3 * HOUR + 18 * MIN, None).with(|m| m.tapbacks = vec![tapback("demo-tb-1", TapbackKind::Laugh, alex)]),
+                row("Tapbacks work too, react to this one", 3 * HOUR + 18 * MIN, None)
+                    .with(|m| m.tapbacks = vec![tapback("demo-tb-1", TapbackKind::Laugh, alex)]),
                 row("coffee at 4? the place on valencia", 41 * MIN, alex),
                 row("Works for me. Grabbing the laptop.", 39 * MIN, None).with(|m| {
                     m.date_delivered = Some(now - 39 * MIN);
                     m.date_read = Some(now - 38 * MIN);
                 }),
-                row("", 30 * MIN, None).with(|m| m.attachments = vec![attachment("demo-att-11", "IMG_2203.PNG", 1170, 2532)]),
+                row("", 30 * MIN, None)
+                    .with(|m| m.attachments = vec![attachment("demo-att-11", "IMG_2203.PNG", 1170, 2532)]),
                 row("it says applied and a new chat still says 2 days", 29 * MIN, None),
                 row("", 28 * MIN, None).with(|m| {
-                    m.attachments = vec![attachment("demo-att-9", "IMG_2201.PNG", 1170, 2532), attachment("demo-att-10", "IMG_2202.PNG", 1170, 2532)]
+                    m.attachments = vec![
+                        attachment("demo-att-9", "IMG_2201.PNG", 1170, 2532),
+                        attachment("demo-att-10", "IMG_2202.PNG", 1170, 2532),
+                    ]
                 }),
                 row("the tall screenshots must not run under these bubbles", 27 * MIN, None),
                 row("the buttons are wrong and the layout is broken", 26 * MIN, None),
-                row("bring the charger this time 🔌", 12 * MIN, alex).with(|m| m.reply_to = Some("demo-msg-0006".into())),
+                row("bring the charger this time 🔌", 12 * MIN, alex)
+                    .with(|m| m.reply_to = Some("demo-msg-0006".into())),
                 row("", 11 * MIN, alex).with(|m| m.attachments = vec![wave("demo-gif-1")]),
                 row("", 10 * MIN, alex).with(|m| m.attachments = vec![clip("demo-video-1")]),
             ],
@@ -359,15 +414,22 @@ fn seeds(p: &People, now: Millis) -> Vec<Seed> {
             icon: Some(avatar(20, 340, "F")),
             participants: vec![p.mom.clone(), p.dad.clone(), p.sam.clone()],
             rows: vec![
-                row("", 2 * DAY + 5 * HOUR, mom).with(|m| m.group_event = Some(GroupEvent::Rename { title: "Family".into() })),
+                row("", 2 * DAY + 5 * HOUR, mom)
+                    .with(|m| m.group_event = Some(GroupEvent::Rename { title: "Family".into() })),
                 row("Sunday lunch is at ours, 1pm. Bring the good bread.", 2 * DAY + 4 * HOUR, mom),
-                row("On it 🥖", 2 * DAY + 3 * HOUR + 50 * MIN, None)
-                    .with(|m| m.tapbacks = vec![tapback("demo-tb-2", TapbackKind::Love, mom), tapback("demo-tb-3", TapbackKind::Like, Some(&p.dad))]),
-                row("Look at this from the hike", DAY + 2 * HOUR, sam).with(|m| m.attachments = vec![attachment("demo-att-1", "IMG_4021.HEIC", 1200, 800)]),
+                row("On it 🥖", 2 * DAY + 3 * HOUR + 50 * MIN, None).with(|m| {
+                    m.tapbacks = vec![
+                        tapback("demo-tb-2", TapbackKind::Love, mom),
+                        tapback("demo-tb-3", TapbackKind::Like, Some(&p.dad)),
+                    ]
+                }),
+                row("Look at this from the hike", DAY + 2 * HOUR, sam)
+                    .with(|m| m.attachments = vec![attachment("demo-att-1", "IMG_4021.HEIC", 1200, 800)]),
                 row("Gorgeous!! Which trail?", DAY + HOUR + 55 * MIN, mom),
                 row("Tomales Point, we saw elk", DAY + HOUR + 40 * MIN, sam),
                 row("Can someone grab dad from the airport friday", 5 * HOUR, sam),
-                row("I can. Flight number?", 4 * HOUR + 58 * MIN, None).with(|m| m.date_delivered = Some(now - 4 * HOUR + 57 * MIN)),
+                row("I can. Flight number?", 4 * HOUR + 58 * MIN, None)
+                    .with(|m| m.date_delivered = Some(now - 4 * HOUR + 57 * MIN)),
             ],
         },
         Seed {
@@ -384,7 +446,8 @@ fn seeds(p: &People, now: Millis) -> Vec<Seed> {
                     m.date_delivered = Some(now - DAY);
                     m.date_read = Some(now - DAY);
                 }),
-                row("Reordered. Also fixed the typo you did not mention 😅", 20 * HOUR, priya).with(|m| m.date_edited = Some(now - 19 * HOUR)),
+                row("Reordered. Also fixed the typo you did not mention 😅", 20 * HOUR, priya)
+                    .with(|m| m.date_edited = Some(now - 19 * HOUR)),
                 row("", 19 * HOUR, priya).with(|m| m.attachments = vec![sticker("demo-sticker-1")]),
             ],
         },
@@ -397,8 +460,13 @@ fn seeds(p: &People, now: Millis) -> Vec<Seed> {
             icon: None,
             participants: vec![p.jordan.clone()],
             rows: vec![
-                row("Hey its Jordan from the climbing gym, still up for thursday?", 2 * DAY + 3 * HOUR, Some(&p.jordan)),
-                row("Yes! 7pm at Dogpatch?", 2 * DAY + 2 * HOUR + 45 * MIN, None).with(|m| m.date_delivered = Some(now - 2 * DAY)),
+                row(
+                    "Hey its Jordan from the climbing gym, still up for thursday?",
+                    2 * DAY + 3 * HOUR,
+                    Some(&p.jordan),
+                ),
+                row("Yes! 7pm at Dogpatch?", 2 * DAY + 2 * HOUR + 45 * MIN, None)
+                    .with(|m| m.date_delivered = Some(now - 2 * DAY)),
                 row("Perfect see you there", 2 * DAY + 2 * HOUR + 30 * MIN, Some(&p.jordan)),
             ],
         },
@@ -411,11 +479,22 @@ fn seeds(p: &People, now: Millis) -> Vec<Seed> {
             icon: None,
             participants: vec![p.chloe.clone(), p.ben.clone(), p.nadia.clone()],
             rows: vec![
-                row("New composer states, tear it apart", 6 * DAY, chloe).with(|m| m.attachments = vec![attachment("demo-att-2", "composer-states.png", 1200, 800)]),
-                row("The send button reads as disabled even when it is not. Try the filled circle.", 6 * DAY - 20 * MIN, ben),
+                row("New composer states, tear it apart", 6 * DAY, chloe)
+                    .with(|m| m.attachments = vec![attachment("demo-att-2", "composer-states.png", 1200, 800)]),
+                row(
+                    "The send button reads as disabled even when it is not. Try the filled circle.",
+                    6 * DAY - 20 * MIN,
+                    ben,
+                ),
                 row("Agree with Ben. Also the placeholder contrast is under 3:1.", 6 * DAY - 15 * MIN, None),
-                row("fixed both, thanks 🙏", 5 * DAY, chloe).with(|m| m.tapbacks = vec![tapback("demo-tb-4", TapbackKind::Like, None)]),
-                row("The spacing is close but the last frame is off by a hair, and the old radius is gone", 3 * HOUR, ben).with(|m| {
+                row("fixed both, thanks 🙏", 5 * DAY, chloe)
+                    .with(|m| m.tapbacks = vec![tapback("demo-tb-4", TapbackKind::Like, None)]),
+                row(
+                    "The spacing is close but the last frame is off by a hair, and the old radius is gone",
+                    3 * HOUR,
+                    ben,
+                )
+                .with(|m| {
                     m.parts = Some(vec![MessagePart::Text {
                         runs: vec![
                             run("The spacing is "),
@@ -431,11 +510,16 @@ fn seeds(p: &People, now: Millis) -> Vec<Seed> {
                 }),
                 row("You should look at the fold, it drifts two pixels there", 2 * HOUR + 50 * MIN, chloe).with(|m| {
                     m.parts = Some(vec![MessagePart::Text {
-                        runs: vec![RichRun { mention: Some("you@icloud.com".into()), ..run("You") }, run(" should look at the fold, it drifts two pixels there")],
+                        runs: vec![
+                            RichRun { mention: Some("you@icloud.com".into()), ..run("You") },
+                            run(" should look at the fold, it drifts two pixels there"),
+                        ],
                     }])
                 }),
                 row("shipped 🎉", 2 * HOUR + 40 * MIN, None).with(|m| {
-                    m.parts = Some(vec![MessagePart::Text { runs: vec![RichRun { effect: Some(TextEffect::Big), ..run("shipped") }, run(" 🎉")] }]);
+                    m.parts = Some(vec![MessagePart::Text {
+                        runs: vec![RichRun { effect: Some(TextEffect::Big), ..run("shipped") }, run(" 🎉")],
+                    }]);
                     m.date_delivered = Some(now - 2 * HOUR - 39 * MIN);
                 }),
             ],
@@ -448,7 +532,11 @@ fn seeds(p: &People, now: Millis) -> Vec<Seed> {
             display_name: None,
             icon: None,
             participants: vec![p.unknown.clone()],
-            rows: vec![row("Hi, this is Morgan from the bike shop. Your wheel is ready for pickup.", 26 * MIN, Some(&p.unknown))],
+            rows: vec![row(
+                "Hi, this is Morgan from the bike shop. Your wheel is ready for pickup.",
+                26 * MIN,
+                Some(&p.unknown),
+            )],
         },
         Seed {
             guid: "iMessage;-;+34612345678",
@@ -459,7 +547,8 @@ fn seeds(p: &People, now: Millis) -> Vec<Seed> {
             icon: None,
             participants: vec![p.nadia.clone()],
             rows: vec![
-                row("Landed in Madrid. It is 38 degrees.", 3 * DAY + 4 * HOUR, nadia).with(|m| m.attachments = vec![attachment("demo-att-3", "IMG_0911.HEIC", 1200, 800)]),
+                row("Landed in Madrid. It is 38 degrees.", 3 * DAY + 4 * HOUR, nadia)
+                    .with(|m| m.attachments = vec![attachment("demo-att-3", "IMG_0911.HEIC", 1200, 800)]),
                 // Like the live server: no dimensions, and the file arrives after the row is on screen.
                 row("", 3 * DAY + 3 * HOUR + 40 * MIN, None).with(|m| {
                     m.attachments = vec![Attachment {
@@ -491,14 +580,15 @@ fn seeds(p: &People, now: Millis) -> Vec<Seed> {
                     m.date_delivered = Some(now - 3 * DAY);
                     m.date_read = Some(now - 3 * DAY);
                 }),
-                row("The roof terrace at sunset\nAnd the same spot at 7am, nobody about", 2 * DAY + 6 * HOUR, nadia).with(|m| {
-                    m.attachments = vec![attachment("demo-att-4", "IMG_1042.HEIC", 1200, 800)];
-                    m.parts = Some(vec![
-                        MessagePart::Text { runs: vec![run("The roof terrace at sunset")] },
-                        MessagePart::Attachment { guid: "demo-att-4".into(), part: 1 },
-                        MessagePart::Text { runs: vec![run("And the same spot at 7am, nobody about")] },
-                    ]);
-                }),
+                row("The roof terrace at sunset\nAnd the same spot at 7am, nobody about", 2 * DAY + 6 * HOUR, nadia)
+                    .with(|m| {
+                        m.attachments = vec![attachment("demo-att-4", "IMG_1042.HEIC", 1200, 800)];
+                        m.parts = Some(vec![
+                            MessagePart::Text { runs: vec![run("The roof terrace at sunset")] },
+                            MessagePart::Attachment { guid: "demo-att-4".into(), part: 1 },
+                            MessagePart::Text { runs: vec![run("And the same spot at 7am, nobody about")] },
+                        ]);
+                    }),
                 row("Three more from the roof", 2 * DAY + 5 * HOUR + 30 * MIN, nadia).with(|m| {
                     m.attachments = vec![
                         attachment("demo-att-6", "IMG_1043.HEIC", 1200, 800),
@@ -545,8 +635,14 @@ fn seeds(p: &People, now: Millis) -> Vec<Seed> {
             display_name: None,
             icon: None,
             participants: vec![p.chloe.clone()],
-            rows: vec![row("Do you still have that Inter alternative you mentioned? The one with the tabular figures", 9 * DAY, chloe)
-                .with(|m| m.subject = Some("Typefaces".into()))],
+            rows: vec![
+                row(
+                    "Do you still have that Inter alternative you mentioned? The one with the tabular figures",
+                    9 * DAY,
+                    chloe,
+                )
+                .with(|m| m.subject = Some("Typefaces".into())),
+            ],
         },
         // Pinned, unnamed, and titled longer than a pinned tile: Messages cuts it to one line.
         Seed {
@@ -637,7 +733,9 @@ impl DemoTransport {
                 })
                 .collect();
             let last = list.last().cloned();
-            let unread = last.as_ref().is_some_and(|last| !last.from_me && last.date_read.is_none() && seed.guid.ends_with("0199"));
+            let unread = last
+                .as_ref()
+                .is_some_and(|last| !last.from_me && last.date_read.is_none() && seed.guid.ends_with("0199"));
             state.chats.insert(
                 seed.guid.into(),
                 Chat {
@@ -682,7 +780,12 @@ impl DemoInner {
     }
 
     fn chat(&self, chat_guid: &str) -> TransportResult<Chat> {
-        self.state.lock().chats.get(chat_guid).cloned().ok_or_else(|| TransportError::Network(format!("No chat {chat_guid}")))
+        self.state
+            .lock()
+            .chats
+            .get(chat_guid)
+            .cloned()
+            .ok_or_else(|| TransportError::Network(format!("No chat {chat_guid}")))
     }
 
     fn push(&self, message: Message, update_chat: bool) {
@@ -694,7 +797,8 @@ impl DemoInner {
                 Some(index) => list[index] = message.clone(),
                 None => list.push(message.clone()),
             }
-            if update_chat && message.reaction.is_none()
+            if update_chat
+                && message.reaction.is_none()
                 && let Some(chat) = state.chats.get_mut(&message.chat_guid)
             {
                 chat.last_activity = chat.last_activity.max(message.date);
@@ -749,7 +853,12 @@ impl DemoInner {
         }
     }
 
-    async fn send_text(self: &Arc<Self>, chat_guid: &str, text: &str, options: SendTextOptions) -> TransportResult<Message> {
+    async fn send_text(
+        self: &Arc<Self>,
+        chat_guid: &str,
+        text: &str,
+        options: SendTextOptions,
+    ) -> TransportResult<Message> {
         let chat = self.chat(chat_guid)?;
         let message = Message {
             guid: self.next_guid(),
@@ -808,7 +917,13 @@ impl MessageTable for DemoTransport {
         Ok(Vec::new())
     }
 
-    async fn changed_messages(&self, _since: Millis, _until: Option<Millis>, _limit: u32, _offset: u32) -> TransportResult<Page<Message>> {
+    async fn changed_messages(
+        &self,
+        _since: Millis,
+        _until: Option<Millis>,
+        _limit: u32,
+        _offset: u32,
+    ) -> TransportResult<Page<Message>> {
         Ok(Page { items: Vec::new(), has_more: false })
     }
 }
@@ -826,7 +941,9 @@ impl Transport for DemoTransport {
     async fn connect(&self) -> TransportResult<ServerInfo> {
         self.inner.emit(TransportEvent::Connection { status: ConnectionStatus::Connecting, error: None });
         let info = self.server_info().await?;
-        self.inner.later(50, |inner| inner.emit(TransportEvent::Connection { status: ConnectionStatus::Online, error: None }));
+        self.inner.later(50, |inner| {
+            inner.emit(TransportEvent::Connection { status: ConnectionStatus::Online, error: None })
+        });
         let contacts = self.list_contacts().await?;
         self.inner.emit(TransportEvent::Contacts(contacts));
         Ok(info)
@@ -875,7 +992,9 @@ impl Transport for DemoTransport {
         let all: Vec<&Message> = state
             .messages
             .get(chat_guid)
-            .map(|list| list.iter().filter(|message| options.before.is_none_or(|before| message.date <= before)).collect())
+            .map(|list| {
+                list.iter().filter(|message| options.before.is_none_or(|before| message.date <= before)).collect()
+            })
             .unwrap_or_default();
         let end = all.len().saturating_sub(options.offset as usize);
         let start = end.saturating_sub(options.limit as usize);
@@ -908,7 +1027,9 @@ impl Transport for DemoTransport {
                 if filters.from_me && !message.from_me {
                     continue;
                 }
-                if !filters.senders.is_empty() && !message.sender.as_ref().is_some_and(|sender| filters.senders.contains(&sender.address)) {
+                if !filters.senders.is_empty()
+                    && !message.sender.as_ref().is_some_and(|sender| filters.senders.contains(&sender.address))
+                {
                     continue;
                 }
                 if let Some(filter) = filters.attachments
@@ -916,7 +1037,10 @@ impl Transport for DemoTransport {
                 {
                     continue;
                 }
-                if filters.links && message.url_preview.is_none() && !split_links(&message.text).iter().any(|segment| matches!(segment, TextSegment::Link { .. })) {
+                if filters.links
+                    && message.url_preview.is_none()
+                    && !split_links(&message.text).iter().any(|segment| matches!(segment, TextSegment::Link { .. }))
+                {
                     continue;
                 }
                 if !needle.is_empty() && !message.text.to_lowercase().contains(&needle) {
@@ -942,12 +1066,23 @@ impl Transport for DemoTransport {
             .into_iter()
             .filter_map(|handle| {
                 let name = handle.name.clone()?;
-                Some(Contact { id: handle.address.clone(), name, addresses: vec![handle.address.clone()], avatar: handle.avatar.clone() })
+                Some(Contact {
+                    id: handle.address.clone(),
+                    name,
+                    addresses: vec![handle.address.clone()],
+                    avatar: handle.avatar.clone(),
+                })
             })
             .collect())
     }
 
-    async fn send_text(&self, _: Cleared, chat_guid: &str, text: &str, options: SendTextOptions) -> TransportResult<Message> {
+    async fn send_text(
+        &self,
+        _: Cleared,
+        chat_guid: &str,
+        text: &str,
+        options: SendTextOptions,
+    ) -> TransportResult<Message> {
         self.inner.send_text(chat_guid, text, options).await
     }
 
@@ -955,7 +1090,13 @@ impl Transport for DemoTransport {
         Upload::read(path).await.map_err(|error| TransportError::Unsent(error.to_string()))
     }
 
-    async fn send_attachment(&self, _: Cleared, chat_guid: &str, upload: Upload, options: SendAttachmentOptions) -> TransportResult<Message> {
+    async fn send_attachment(
+        &self,
+        _: Cleared,
+        chat_guid: &str,
+        upload: Upload,
+        options: SendAttachmentOptions,
+    ) -> TransportResult<Message> {
         let chat = self.inner.chat(chat_guid)?;
         let Upload { path, bytes } = upload;
         let name = options
@@ -994,7 +1135,12 @@ impl Transport for DemoTransport {
         Ok(message)
     }
 
-    async fn attachment_path(&self, attachment_guid: &str, _options: AttachmentPathOptions, _progress: OnProgress) -> TransportResult<PathBuf> {
+    async fn attachment_path(
+        &self,
+        attachment_guid: &str,
+        _options: AttachmentPathOptions,
+        _progress: OnProgress,
+    ) -> TransportResult<PathBuf> {
         if attachment_guid == "demo-file-1" {
             tokio::time::sleep(Duration::from_millis(400)).await;
             return booking_pdf().ok_or_else(|| TransportError::Network("Could not write the demo PDF".into()));
@@ -1004,7 +1150,13 @@ impl Transport for DemoTransport {
             .ok_or_else(|| TransportError::Network(format!("Attachment {attachment_guid} is not in the demo set")))
     }
 
-    async fn create_chat(&self, _: Cleared, addresses: &[String], first_message: &str, service: Option<Service>) -> TransportResult<Chat> {
+    async fn create_chat(
+        &self,
+        _: Cleared,
+        addresses: &[String],
+        first_message: &str,
+        service: Option<Service>,
+    ) -> TransportResult<Chat> {
         let service = service.unwrap_or_default();
         let first = addresses.first().cloned().unwrap_or_else(|| "unknown".into());
         let prefix = match service {
@@ -1062,7 +1214,13 @@ impl Transport for DemoTransport {
         Ok(())
     }
 
-    async fn schedule_text(&self, _: Cleared, chat_guid: &str, text: &str, send_at: Millis) -> TransportResult<ScheduledMessage> {
+    async fn schedule_text(
+        &self,
+        _: Cleared,
+        chat_guid: &str,
+        text: &str,
+        send_at: Millis,
+    ) -> TransportResult<ScheduledMessage> {
         let id = {
             let mut state = self.inner.state.lock();
             state.scheduled_seq += 1;
@@ -1103,7 +1261,14 @@ impl Transport for DemoTransport {
         Ok(())
     }
 
-    async fn react(&self, _: Cleared, chat_guid: &str, message_guid: &str, kind: TapbackKind, options: ReactOptions) -> TransportResult<()> {
+    async fn react(
+        &self,
+        _: Cleared,
+        chat_guid: &str,
+        message_guid: &str,
+        kind: TapbackKind,
+        options: ReactOptions,
+    ) -> TransportResult<()> {
         let chat = self.inner.chat(chat_guid)?;
         let reaction = Message {
             guid: self.inner.next_guid(),
@@ -1111,7 +1276,13 @@ impl Transport for DemoTransport {
             from_me: true,
             date: now_ms(),
             service: chat.service,
-            reaction: Some(Reaction { target_guid: message_guid.into(), kind, emoji: options.emoji, removed: options.remove, part: options.part_index.unwrap_or(0) }),
+            reaction: Some(Reaction {
+                target_guid: message_guid.into(),
+                kind,
+                emoji: options.emoji,
+                removed: options.remove,
+                part: options.part_index.unwrap_or(0),
+            }),
             ..Message::default()
         };
         self.inner.later(250, move |inner| inner.push(reaction, false));
@@ -1127,14 +1298,27 @@ impl Transport for DemoTransport {
         Ok(())
     }
 
-    async fn edit_message(&self, _: Cleared, chat_guid: &str, message_guid: &str, text: &str, _options: EditOptions) -> TransportResult<Message> {
+    async fn edit_message(
+        &self,
+        _: Cleared,
+        chat_guid: &str,
+        message_guid: &str,
+        text: &str,
+        _options: EditOptions,
+    ) -> TransportResult<Message> {
         let target = self.find(chat_guid, message_guid)?;
         let updated = Message { text: text.into(), date_edited: Some(now_ms()), ..target };
         self.inner.push(updated.clone(), false);
         Ok(updated)
     }
 
-    async fn unsend_message(&self, _: Cleared, chat_guid: &str, message_guid: &str, _part_index: Option<u32>) -> TransportResult<()> {
+    async fn unsend_message(
+        &self,
+        _: Cleared,
+        chat_guid: &str,
+        message_guid: &str,
+        _part_index: Option<u32>,
+    ) -> TransportResult<()> {
         let target = self.find(chat_guid, message_guid)?;
         self.inner.push(Message { date_retracted: Some(now_ms()), ..target }, false);
         Ok(())
@@ -1225,7 +1409,10 @@ mod tests {
         let chats = demo.list_chats(ListChatsOptions::default()).await.unwrap().items;
         assert_eq!(chats.len(), 10);
         assert_eq!(chats[0].guid, "iMessage;-;+14155550134");
-        let alex = demo.load_messages("iMessage;-;+14155550134", LoadMessagesOptions { limit: 50, before: None, offset: 0 }).await.unwrap();
+        let alex = demo
+            .load_messages("iMessage;-;+14155550134", LoadMessagesOptions { limit: 50, before: None, offset: 0 })
+            .await
+            .unwrap();
         assert_eq!(alex.items.len(), 14);
         assert_eq!(alex.items[13].attachments[0].mime, "video/mp4");
         assert_eq!(alex.items[12].attachments[0].mime, "image/gif");
@@ -1242,7 +1429,12 @@ mod tests {
         let demo = DemoTransport::new();
         let mut events = demo.subscribe();
         let sent = demo
-            .send_text(Cleared::unchecked(), "SMS;-;+14155550188", "hi", SendTextOptions { temp_guid: Some("temp-1".into()), ..SendTextOptions::default() })
+            .send_text(
+                Cleared::unchecked(),
+                "SMS;-;+14155550188",
+                "hi",
+                SendTextOptions { temp_guid: Some("temp-1".into()), ..SendTextOptions::default() },
+            )
             .await
             .unwrap();
         assert_eq!(sent.temp_guid.as_deref(), Some("temp-1"));
@@ -1253,14 +1445,19 @@ mod tests {
         }
         assert!(matches!(&seen[0], TransportEvent::Message(message) if message.guid == sent.guid));
         assert!(seen.iter().any(|event| matches!(event, TransportEvent::MessageChanged(message) if message.guid == sent.guid && message.date_delivered.is_some())));
-        assert!(seen.iter().any(|event| matches!(event, TransportEvent::Message(message) if !message.from_me && message.text == "👍")));
+        assert!(seen.iter().any(
+            |event| matches!(event, TransportEvent::Message(message) if !message.from_me && message.text == "👍")
+        ));
     }
 
     #[tokio::test]
     async fn sweeps_everything_after_a_date() {
         let demo = DemoTransport::new();
         let now = now_ms();
-        let recent = demo.search_messages("", &SearchFilters { after: Some(now - 30 * MIN), ..SearchFilters::default() }).await.unwrap();
+        let recent = demo
+            .search_messages("", &SearchFilters { after: Some(now - 30 * MIN), ..SearchFilters::default() })
+            .await
+            .unwrap();
         assert!(recent.iter().all(|message| message.date > now - 30 * MIN));
         assert_eq!(recent.len(), 8);
     }

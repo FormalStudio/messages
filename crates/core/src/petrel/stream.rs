@@ -13,8 +13,8 @@ use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config, tungstenite};
 
 use super::client::Inner;
-use super::{WRONG_SERVER, explain};
 use super::map::{to_features, to_reaction, to_server_info};
+use super::{WRONG_SERVER, explain};
 use crate::model::{Message, Millis, ServerInfo};
 use crate::store::now_ms;
 use crate::transport::{ConnectionStatus, StreamPoint, TransportError, TransportEvent, TransportResult};
@@ -51,7 +51,11 @@ const CLOSED: &str = "The server closed the connection";
 fn shown(error: &tungstenite::Error) -> String {
     use std::io::ErrorKind::*;
     match error {
-        tungstenite::Error::Io(error) if matches!(error.kind(), UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe) => CLOSED.into(),
+        tungstenite::Error::Io(error)
+            if matches!(error.kind(), UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe) =>
+        {
+            CLOSED.into()
+        }
         _ if explain(format!("{error:?}")) == WRONG_SERVER => WRONG_SERVER.into(),
         error => error.to_string(),
     }
@@ -87,13 +91,19 @@ impl Inner {
         let mut url = self.server.url(&["stream"], &[("epoch", from.epoch.clone()), ("after", from.seq.to_string())]);
         url.set_scheme("wss").expect("both have a host");
         let mut request = url.as_str().into_client_request().map_err(|error| failed(error.to_string()))?;
-        let token = format!("Bearer {}", self.server.token()).parse().map_err(|_| failed("the pairing link is damaged".into()))?;
+        let token = format!("Bearer {}", self.server.token())
+            .parse()
+            .map_err(|_| failed("the pairing link is damaged".into()))?;
         request.headers_mut().insert(AUTHORIZATION, token);
         let opening = async {
-            let (mut socket, _) = connect_async_tls_with_config(request, None, true, Some(Connector::Rustls(self.server.tls()))).await.map_err(|error| failed(shown(&error)))?;
+            let (mut socket, _) =
+                connect_async_tls_with_config(request, None, true, Some(Connector::Rustls(self.server.tls())))
+                    .await
+                    .map_err(|error| failed(shown(&error)))?;
             while let Some(frame) = socket.next().await {
                 if let Frame::Text(text) = frame.map_err(|error| failed(shown(&error)))? {
-                    let hello = serde_json::from_str(&text).map_err(|error| failed(format!("Unexpected greeting from the server: {error}")))?;
+                    let hello = serde_json::from_str(&text)
+                        .map_err(|error| failed(format!("Unexpected greeting from the server: {error}")))?;
                     return Ok((socket, hello));
                 }
             }
@@ -172,7 +182,8 @@ pub(super) async fn run(inner: Weak<Inner>, opened: Opened) {
         let Some(inner) = inner.upgrade() else { return };
         match inner.open().await {
             Ok(opened) => next = Some(opened),
-            Err(error) => inner.emit(TransportEvent::Connection { status: ConnectionStatus::Offline, error: Some(error.to_string()) }),
+            Err(error) => inner
+                .emit(TransportEvent::Connection { status: ConnectionStatus::Offline, error: Some(error.to_string()) }),
         }
     }
 }

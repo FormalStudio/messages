@@ -75,8 +75,23 @@ pub struct Petrel {
 pub fn features(available: bool, reason: Option<&str>) -> Vec<FeatureState> {
     use Feature::*;
     [
-        SendText, SendFile, NewChat, Schedule, React, ReactEmoji, Reply, Edit, Unsend, MarkRead, MarkUnread, Typing, Notify, GroupName, GroupMembers,
-        LeaveGroup, DeleteChat,
+        SendText,
+        SendFile,
+        NewChat,
+        Schedule,
+        React,
+        ReactEmoji,
+        Reply,
+        Edit,
+        Unsend,
+        MarkRead,
+        MarkUnread,
+        Typing,
+        Notify,
+        GroupName,
+        GroupMembers,
+        LeaveGroup,
+        DeleteChat,
     ]
     .map(|feature| FeatureState { feature, available, reason: reason.map(str::to_owned) })
     .to_vec()
@@ -105,7 +120,14 @@ pub fn text(index: u32, text: &str) -> Part {
 }
 
 pub fn message(guid: &str, chat: &str, words: &str, date: Millis) -> Message {
-    Message { guid: guid.into(), chat: chat.into(), from: Some(chat.into()), date, parts: vec![text(0, words)], ..Message::default() }
+    Message {
+        guid: guid.into(),
+        chat: chat.into(),
+        from: Some(chat.into()),
+        date,
+        parts: vec![text(0, words)],
+        ..Message::default()
+    }
 }
 
 impl World {
@@ -156,25 +178,60 @@ impl World {
         self.requests.iter().filter(|request| request.line() == line).count()
     }
 
-    fn accept(&mut self, id: &str, chat: &str, words: Option<String>, upload: Option<(String, String)>, now: Millis) -> Send {
+    fn accept(
+        &mut self,
+        id: &str,
+        chat: &str,
+        words: Option<String>,
+        upload: Option<(String, String)>,
+        now: Millis,
+    ) -> Send {
         if let Some(known) = self.sends.get(id) {
             return known.clone();
         }
-        let state = if self.slow { SendState::Handed } else { SendState::Sent { message: Box::new(self.sent(id, chat, words, upload, now)) } };
+        let state = if self.slow {
+            SendState::Handed
+        } else {
+            SendState::Sent { message: Box::new(self.sent(id, chat, words, upload, now)) }
+        };
         let send = Send { id: id.into(), chat: Some(chat.into()), state };
         self.sends.insert(id.into(), send.clone());
         send
     }
 
-    fn sent(&mut self, id: &str, chat: &str, words: Option<String>, upload: Option<(String, String)>, now: Millis) -> Message {
+    fn sent(
+        &mut self,
+        id: &str,
+        chat: &str,
+        words: Option<String>,
+        upload: Option<(String, String)>,
+        now: Millis,
+    ) -> Message {
         let part = match upload {
             Some((id, name)) => {
                 let bytes = self.uploads[&id].len() as u64;
-                Part::Attachment { index: 0, attachment: Attachment { guid: format!("file-{id}"), name, mime: "image/png".into(), bytes, ready: true, ..Attachment::default() } }
+                Part::Attachment {
+                    index: 0,
+                    attachment: Attachment {
+                        guid: format!("file-{id}"),
+                        name,
+                        mime: "image/png".into(),
+                        bytes,
+                        ready: true,
+                        ..Attachment::default()
+                    },
+                }
             }
             None => text(0, &words.unwrap_or_default()),
         };
-        self.store(Message { guid: format!("sent-{id}"), chat: chat.into(), from_me: true, date: now, parts: vec![part], ..Message::default() })
+        self.store(Message {
+            guid: format!("sent-{id}"),
+            chat: chat.into(),
+            from_me: true,
+            date: now,
+            parts: vec![part],
+            ..Message::default()
+        })
     }
 }
 
@@ -213,7 +270,9 @@ impl Petrel {
         let key = provider.key_provider.load_private_key(key).unwrap();
         let fingerprint = Sha256::digest(&certificate).into();
         let shown = Shown(Arc::new(CertifiedKey::new(vec![certificate], key)));
-        let config = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap();
         let config = config.with_no_client_auth().with_cert_resolver(Arc::new(shown));
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -285,7 +344,10 @@ fn refused(status: u16, code: ErrorCode, message: &str) -> Answer {
 }
 
 fn found<T: serde::Serialize>(what: Option<T>) -> Answer {
-    what.map_or_else(|| refused(404, ErrorCode::NotFound, "there is no such thing"), |what| Answer::Json(200, json!(what)))
+    what.map_or_else(
+        || refused(404, ErrorCode::NotFound, "there is no such thing"),
+        |what| Answer::Json(200, json!(what)),
+    )
 }
 
 async fn serve(mut stream: Tls, world: Arc<Mutex<World>>) {
@@ -301,7 +363,10 @@ async fn serve(mut stream: Tls, world: Arc<Mutex<World>>) {
         };
         let head = String::from_utf8_lossy(&buffer[..end]).into_owned();
         let header = |name: &str| {
-            head.lines().filter_map(|line| line.split_once(':')).find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.trim().to_owned())
+            head.lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.trim().to_owned())
         };
         let length: usize = header("content-length").and_then(|length| length.parse().ok()).unwrap_or(0);
         while buffer.len() < end + length {
@@ -316,7 +381,11 @@ async fn serve(mut stream: Tls, world: Arc<Mutex<World>>) {
         let request = Request {
             method,
             path: path.trim_start_matches("/v1/").split('/').map(decode).collect(),
-            query: query.split('&').filter_map(|pair| pair.split_once('=')).map(|(key, value)| (key.to_owned(), decode(&value.replace('+', " ")))).collect(),
+            query: query
+                .split('&')
+                .filter_map(|pair| pair.split_once('='))
+                .map(|(key, value)| (key.to_owned(), decode(&value.replace('+', " "))))
+                .collect(),
             token: header("authorization").unwrap_or_default(),
             known: header("if-none-match").unwrap_or_default(),
             body: buffer[end..end + length].to_vec(),
@@ -327,14 +396,19 @@ async fn serve(mut stream: Tls, world: Arc<Mutex<World>>) {
             return follow(stream, world, &request, &key).await;
         }
         let (status, kind, extra, body) = match answer(&mut world.lock(), &request) {
-            Answer::Json(status, body) => (status, "application/json", "ETag: \"1\"\r\n".to_owned(), body.to_string().into_bytes()),
+            Answer::Json(status, body) => {
+                (status, "application/json", "ETag: \"1\"\r\n".to_owned(), body.to_string().into_bytes())
+            }
             Answer::Bytes(bytes) => (200, "application/octet-stream", String::new(), bytes),
             Answer::Elsewhere(to) => (307, "text/plain", format!("Location: {to}\r\n"), Vec::new()),
             Answer::Unchanged => (304, "text/plain", String::new(), Vec::new()),
             Answer::HangUp => return,
         };
         let date = chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S GMT");
-        let head = format!("HTTP/1.1 {status} X\r\nDate: {date}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n{extra}\r\n", body.len());
+        let head = format!(
+            "HTTP/1.1 {status} X\r\nDate: {date}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n{extra}\r\n",
+            body.len()
+        );
         if stream.write_all(&[head.as_bytes(), &body].concat()).await.is_err() || stream.flush().await.is_err() {
             return;
         }
@@ -356,7 +430,9 @@ fn answer(world: &mut World, request: &Request) -> Answer {
         messages.truncate(limit);
         Answer::Json(200, json!(Page { messages, more }))
     };
-    let list = |name: &str| request.query.get(name).map(|list| list.split(',').map(str::to_owned).collect::<HashSet<String>>());
+    let list = |name: &str| {
+        request.query.get(name).map(|list| list.split(',').map(str::to_owned).collect::<HashSet<String>>())
+    };
     match (request.method.as_str(), path.as_slice()) {
         ("GET", ["info"]) => Answer::Json(200, json!(world.info)),
         ("GET", ["sync"]) => {
@@ -366,13 +442,20 @@ fn answer(world: &mut World, request: &Request) -> Answer {
         ("GET", ["chats", guid]) => found(world.chat(guid)),
         ("GET", ["chats", guid, "messages"]) => {
             let before = request.query.get("before").map(|before| before.parse::<Position>().unwrap());
-            let mut messages: Vec<Message> =
-                world.messages.iter().filter(|message| message.chat == *guid && before.is_none_or(|before| message.position() < before)).cloned().collect();
+            let mut messages: Vec<Message> = world
+                .messages
+                .iter()
+                .filter(|message| message.chat == *guid && before.is_none_or(|before| message.position() < before))
+                .cloned()
+                .collect();
             messages.sort_by_key(|message| std::cmp::Reverse(message.position()));
             page(messages)
         }
         ("GET", ["messages"]) => match (list("guids"), request.query.get("after_row")) {
-            (Some(guids), None) => Answer::Json(200, json!(world.messages.iter().filter(|message| guids.contains(&message.guid)).collect::<Vec<_>>())),
+            (Some(guids), None) => Answer::Json(
+                200,
+                json!(world.messages.iter().filter(|message| guids.contains(&message.guid)).collect::<Vec<_>>()),
+            ),
             (None, Some(row)) => {
                 let row: i64 = row.parse().unwrap();
                 page(world.messages.iter().filter(|message| message.row > row).cloned().collect())
@@ -380,7 +463,8 @@ fn answer(world: &mut World, request: &Request) -> Answer {
             _ => refused(400, ErrorCode::Invalid, "either guids or after_row"),
         },
         ("GET", ["search"]) => {
-            let (words, chats, from) = (request.query.get("q").cloned().unwrap_or_default().to_lowercase(), list("chat"), list("from"));
+            let (words, chats, from) =
+                (request.query.get("q").cloned().unwrap_or_default().to_lowercase(), list("chat"), list("from"));
             let number = |name: &str| request.query.get(name).and_then(|value| value.parse::<Millis>().ok());
             let before = request.query.get("before").map(|before| before.parse::<Position>().unwrap());
             let (since, until) = (number("since").unwrap_or(Millis::MIN), number("until").unwrap_or(Millis::MAX));
@@ -389,7 +473,9 @@ fn answer(world: &mut World, request: &Request) -> Answer {
                 .iter()
                 .filter(|message| message.text().to_lowercase().contains(&words))
                 .filter(|message| chats.as_ref().is_none_or(|chats| chats.contains(&message.chat)))
-                .filter(|message| from.as_ref().is_none_or(|from| from.contains(message.from.as_deref().unwrap_or("me"))))
+                .filter(|message| {
+                    from.as_ref().is_none_or(|from| from.contains(message.from.as_deref().unwrap_or("me")))
+                })
                 .filter(|message| message.date > since && message.date <= until && message.event.is_none())
                 .filter(|message| before.is_none_or(|before| message.position() < before))
                 .cloned()
@@ -400,13 +486,21 @@ fn answer(world: &mut World, request: &Request) -> Answer {
         ("GET", ["messages", guid]) => found(world.messages.iter().find(|message| message.guid == *guid)),
         ("GET", ["contacts"]) if request.known == "\"1\"" => Answer::Unchanged,
         ("GET", ["contacts"]) => Answer::Json(200, json!(world.contacts)),
-        ("GET", ["contacts", id, "photo"]) => world.files.get(*id).cloned().map_or_else(|| found(None::<()>), Answer::Bytes),
-        ("GET", ["attachments", guid]) => world.files.get(*guid).cloned().map_or_else(|| found(None::<()>), Answer::Bytes),
+        ("GET", ["contacts", id, "photo"]) => {
+            world.files.get(*id).cloned().map_or_else(|| found(None::<()>), Answer::Bytes)
+        }
+        ("GET", ["attachments", guid]) => {
+            world.files.get(*guid).cloned().map_or_else(|| found(None::<()>), Answer::Bytes)
+        }
         ("GET", ["scheduled"]) => Answer::Json(200, json!(world.scheduled)),
         ("GET", ["sends", id]) => found(world.sends.get(*id)),
         ("DELETE", ["sends", id]) => {
             let never = SendState::Failed { reached: Reached::No, reason: "It never reached the Mac".into() };
-            let send = world.sends.entry((*id).to_owned()).or_insert_with(|| Send { id: (*id).to_owned(), chat: None, state: never });
+            let send = world.sends.entry((*id).to_owned()).or_insert_with(|| Send {
+                id: (*id).to_owned(),
+                chat: None,
+                state: never,
+            });
             Answer::Json(200, json!(send))
         }
         ("PUT", ["uploads", id]) => {
@@ -416,7 +510,12 @@ fn answer(world: &mut World, request: &Request) -> Answer {
         ("POST", ["chats", guid, "messages"]) => {
             let new: NewMessage = serde_json::from_slice(&request.body).unwrap();
             let upload = new.upload.map(|upload| (upload, new.name.unwrap_or_default()));
-            let usable = |name: &str| (1..=200).contains(&name.len()) && !name.starts_with('.') && !name.contains(['/', '\\', ':']) && !name.contains(char::is_control);
+            let usable = |name: &str| {
+                (1..=200).contains(&name.len())
+                    && !name.starts_with('.')
+                    && !name.contains(['/', '\\', ':'])
+                    && !name.contains(char::is_control)
+            };
             if upload.as_ref().is_some_and(|(_, name)| !usable(name)) {
                 return refused(400, ErrorCode::Invalid, "the file has no name that can be used");
             }
@@ -426,7 +525,11 @@ fn answer(world: &mut World, request: &Request) -> Answer {
             let new: NewChat = serde_json::from_slice(&request.body).unwrap();
             let guid = new.addresses.join("+");
             if world.chat(&guid).is_none() {
-                world.chats.push(Chat { members: new.addresses.clone(), is_group: new.addresses.len() > 1, ..chat(&guid) });
+                world.chats.push(Chat {
+                    members: new.addresses.clone(),
+                    is_group: new.addresses.len() > 1,
+                    ..chat(&guid)
+                });
             }
             send(world, &new.id, &guid, Some(new.text), None, now)
         }
@@ -443,17 +546,27 @@ fn answer(world: &mut World, request: &Request) -> Answer {
             if let Some((status, code, why)) = world.refuse.take() {
                 return refused(status, code, why);
             }
-            let Some(message) = world.messages.iter_mut().find(|message| message.guid == *guid) else { return found(None::<()>) };
+            let Some(message) = world.messages.iter_mut().find(|message| message.guid == *guid) else {
+                return found(None::<()>);
+            };
             match *action {
                 "edit" => {
                     let edit: Edit = serde_json::from_slice(&request.body).unwrap();
                     message.edited_at = Some(now);
-                    message.parts.iter_mut().filter(|part| matches!(part, Part::Text { index, .. } if *index == edit.part)).for_each(|part| *part = text(edit.part, &edit.text));
+                    message
+                        .parts
+                        .iter_mut()
+                        .filter(|part| matches!(part, Part::Text { index, .. } if *index == edit.part))
+                        .for_each(|part| *part = text(edit.part, &edit.text));
                 }
                 "unsend" => {
                     let unsend: Unsend = serde_json::from_slice(&request.body).unwrap();
                     let here = |part: &Part| matches!(part, Part::Text { index, .. } | Part::Attachment { index, .. } if *index == unsend.part);
-                    message.parts.iter_mut().filter(|part| here(part)).for_each(|part| *part = Part::Unsent { index: unsend.part });
+                    message
+                        .parts
+                        .iter_mut()
+                        .filter(|part| here(part))
+                        .for_each(|part| *part = Part::Unsent { index: unsend.part });
                 }
                 _ => {}
             }
@@ -464,7 +577,14 @@ fn answer(world: &mut World, request: &Request) -> Answer {
     }
 }
 
-fn send(world: &mut World, id: &str, chat: &str, words: Option<String>, upload: Option<(String, String)>, now: Millis) -> Answer {
+fn send(
+    world: &mut World,
+    id: &str,
+    chat: &str,
+    words: Option<String>,
+    upload: Option<(String, String)>,
+    now: Millis,
+) -> Answer {
     if let Some((status, code, why)) = world.refuse.take() {
         return refused(status, code, why);
     }
@@ -486,7 +606,9 @@ async fn follow(mut stream: Tls, world: Arc<Mutex<World>>, request: &Request, ke
         return;
     }
     let accept = derive_accept_key(key.as_bytes());
-    let head = format!("HTTP/1.1 101 X\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
+    let head = format!(
+        "HTTP/1.1 101 X\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
     if stream.write_all(head.as_bytes()).await.is_err() || stream.flush().await.is_err() {
         return;
     }
@@ -495,9 +617,15 @@ async fn follow(mut stream: Tls, world: Arc<Mutex<World>>, request: &Request, ke
     let missed: Vec<String> = {
         let mut world = world.lock();
         let after: Seq = request.query.get("after").and_then(|after| after.parse().ok()).unwrap_or(-1);
-        let resumed = request.query.get("epoch") == Some(&world.info.epoch) && after >= world.oldest && after <= world.info.seq;
-        let hello = Hello { epoch: world.info.epoch.clone(), seq: world.info.seq, resumed, link: world.info.link.clone() };
-        let events = world.journal.iter().filter(|event| resumed && event.seq > Some(after)).map(|event| serde_json::to_string(event).unwrap());
+        let resumed =
+            request.query.get("epoch") == Some(&world.info.epoch) && after >= world.oldest && after <= world.info.seq;
+        let hello =
+            Hello { epoch: world.info.epoch.clone(), seq: world.info.seq, resumed, link: world.info.link.clone() };
+        let events = world
+            .journal
+            .iter()
+            .filter(|event| resumed && event.seq > Some(after))
+            .map(|event| serde_json::to_string(event).unwrap());
         let missed = std::iter::once(serde_json::to_string(&hello).unwrap()).chain(events).collect();
         world.streams.push(sender);
         missed

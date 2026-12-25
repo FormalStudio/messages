@@ -144,7 +144,8 @@ pub fn parse_schedule_time(input: &str, now: Millis) -> Result<Millis, String> {
         if !valid_clock(hour, minute) {
             return Err(BAD_TIME.to_owned());
         }
-        let naive_date = chrono::NaiveDate::from_ymd_opt(year, month, day).ok_or_else(|| "That date does not exist".to_owned())?;
+        let naive_date =
+            chrono::NaiveDate::from_ymd_opt(year, month, day).ok_or_else(|| "That date does not exist".to_owned())?;
         let naive_time = NaiveTime::from_hms_opt(hour, minute, 0).ok_or_else(|| BAD_TIME.to_owned())?;
         local_datetime(naive_date.and_time(naive_time))
     } else if let Some(caps) = regex_tomorrow().captures(trimmed) {
@@ -198,7 +199,8 @@ pub fn format_address(address: &str) -> String {
         let country_len = body.len().saturating_sub(9);
         let country = &body[..country_len];
         let rest = &body[country_len..];
-        let groups: Vec<String> = rest.chars().collect::<Vec<_>>().chunks(3).map(|chunk| chunk.iter().collect()).collect();
+        let groups: Vec<String> =
+            rest.chars().collect::<Vec<_>>().chunks(3).map(|chunk| chunk.iter().collect()).collect();
         let groups = if groups.is_empty() { vec![rest.to_owned()] } else { groups };
         return format!("+{country} {}", groups.join(" ")).trim().to_owned();
     }

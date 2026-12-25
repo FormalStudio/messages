@@ -112,9 +112,11 @@ pub(crate) mod tests {
 
     impl TestDir {
         pub(crate) fn new(label: &str) -> Self {
-            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../target/test-tmp")
-                .join(format!("{label}-{}-{}", std::process::id(), fastrand::u64(..)));
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp").join(format!(
+                "{label}-{}-{}",
+                std::process::id(),
+                fastrand::u64(..)
+            ));
             std::fs::create_dir_all(&dir).unwrap();
             TestDir(normalize(&dir))
         }

@@ -12,14 +12,16 @@ use serde_json::{Map, Value};
 
 use crate::contacts::ContactIndex;
 use crate::model::{
-    Attachment, Chat, Contact, GroupEvent, Handle, Message, MessagePart, Reaction, RichRun, ServerInfo, Service, TapbackKind, TextEffect,
-    UrlPreview, UNKNOWN_MIME,
+    Attachment, Chat, Contact, GroupEvent, Handle, Message, MessagePart, Reaction, RichRun, ServerInfo, Service,
+    TapbackKind, TextEffect, UNKNOWN_MIME, UrlPreview,
 };
 
 /// One bad field type must not fail a whole page, so null and any JSON number read as the default.
 fn int_or_zero<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
     Ok(match Option::<Value>::deserialize(deserializer)? {
-        Some(Value::Number(number)) => number.as_i64().or_else(|| number.as_f64().map(|value| value as i64)).unwrap_or(0),
+        Some(Value::Number(number)) => {
+            number.as_i64().or_else(|| number.as_f64().map(|value| value as i64)).unwrap_or(0)
+        }
         Some(Value::Bool(flag)) => i64::from(flag),
         _ => 0,
     })
@@ -409,7 +411,8 @@ fn prefix_service(chat_guid: &str) -> Option<Service> {
 }
 
 fn service_from_participants(participants: Option<&[RawHandle]>) -> Service {
-    let services: HashSet<Service> = participants.unwrap_or_default().iter().map(|handle| to_service(&handle.service)).collect();
+    let services: HashSet<Service> =
+        participants.unwrap_or_default().iter().map(|handle| to_service(&handle.service)).collect();
     [Service::IMessage, Service::Rcs, Service::Sms]
         .into_iter()
         .find(|service| services.contains(service))
@@ -462,7 +465,8 @@ fn js_number(text: &str) -> Option<f64> {
 }
 
 fn parse_associated_message(raw: &RawMessage) -> (Option<Reaction>, Option<String>) {
-    let (Some(kind), Some(target)) = (raw.associated_message_type.as_deref(), raw.associated_message_guid.as_deref()) else {
+    let (Some(kind), Some(target)) = (raw.associated_message_type.as_deref(), raw.associated_message_guid.as_deref())
+    else {
         return (None, None);
     };
     if kind.is_empty() || target.is_empty() {
@@ -551,7 +555,9 @@ pub fn decode_keyed_archive(archive: &Value) -> Value {
             }
             match value {
                 Value::String(text) if text == "$null" => Some(Value::Null),
-                Value::Array(items) => Some(Value::Array(items.iter().map(|item| self.walk(Some(item)).unwrap_or(Value::Null)).collect())),
+                Value::Array(items) => {
+                    Some(Value::Array(items.iter().map(|item| self.walk(Some(item)).unwrap_or(Value::Null)).collect()))
+                }
                 Value::Object(object) => {
                     if let Some(inner) = object.get("NS.string") {
                         return self.walk(Some(inner));
@@ -560,7 +566,11 @@ pub fn decode_keyed_archive(archive: &Value) -> Value {
                         return self.walk(Some(inner));
                     }
                     let list = |this: &mut Self, key: &str| -> Vec<Option<Value>> {
-                        object.get(key).and_then(Value::as_array).map(|items| items.iter().map(|item| this.walk(Some(item))).collect()).unwrap_or_default()
+                        object
+                            .get(key)
+                            .and_then(Value::as_array)
+                            .map(|items| items.iter().map(|item| this.walk(Some(item))).collect())
+                            .unwrap_or_default()
                     };
                     if object.contains_key("NS.keys") && object.contains_key("NS.objects") {
                         let keys = list(self, "NS.keys");
@@ -574,7 +584,9 @@ pub fn decode_keyed_archive(archive: &Value) -> Value {
                         return Some(Value::Object(out));
                     }
                     if object.contains_key("NS.objects") {
-                        return Some(Value::Array(list(self, "NS.objects").into_iter().map(Option::unwrap_or_default).collect()));
+                        return Some(Value::Array(
+                            list(self, "NS.objects").into_iter().map(Option::unwrap_or_default).collect(),
+                        ));
                     }
                     let mut out = Map::new();
                     for (key, value) in object {
@@ -624,8 +636,12 @@ pub fn to_url_preview(payload_data: &Value, attachments: &[RawAttachment]) -> Op
     }
     let decoded = decode_keyed_archive(archive);
     let metadata = non_null(&decoded, "richLinkMetadata")?;
-    let url = non_null(metadata, "originalURL").or_else(|| non_null(metadata, "URL"))?.as_str().filter(|url| !url.is_empty())?;
-    let substitute = |key: &str| non_null(metadata, key).and_then(|image| non_null(image, "richLinkImageAttachmentSubstituteIndex"));
+    let url = non_null(metadata, "originalURL")
+        .or_else(|| non_null(metadata, "URL"))?
+        .as_str()
+        .filter(|url| !url.is_empty())?;
+    let substitute =
+        |key: &str| non_null(metadata, key).and_then(|image| non_null(image, "richLinkImageAttachmentSubstituteIndex"));
     let image_attachment_guid = substitute("image")
         .or_else(|| substitute("icon"))
         .and_then(Value::as_f64)
@@ -686,17 +702,33 @@ fn style_of(attributes: &Map<String, Value>, text: String) -> RichRun {
         underline: is_on(attributes.get("__kIMTextUnderlineAttributeName")),
         strike: is_on(attributes.get("__kIMTextStrikethroughAttributeName")),
         link: to_link(attributes.get("__kIMLinkAttributeName")),
-        mention: attributes.get("__kIMMentionConfirmedMention").and_then(Value::as_str).filter(|mention| !mention.is_empty()).map(str::to_owned),
+        mention: attributes
+            .get("__kIMMentionConfirmedMention")
+            .and_then(Value::as_str)
+            .filter(|mention| !mention.is_empty())
+            .map(str::to_owned),
         effect: attributes.get("__kIMTextEffectAttributeName").and_then(Value::as_f64).and_then(text_effect),
     }
 }
 
 pub(crate) fn is_plain(run: &RichRun) -> bool {
-    !run.bold && !run.italic && !run.underline && !run.strike && run.link.is_none() && run.mention.is_none() && run.effect.is_none()
+    !run.bold
+        && !run.italic
+        && !run.underline
+        && !run.strike
+        && run.link.is_none()
+        && run.mention.is_none()
+        && run.effect.is_none()
 }
 
 fn same_style(a: &RichRun, b: &RichRun) -> bool {
-    a.bold == b.bold && a.italic == b.italic && a.underline == b.underline && a.strike == b.strike && a.link == b.link && a.mention == b.mention && a.effect == b.effect
+    a.bold == b.bold
+        && a.italic == b.italic
+        && a.underline == b.underline
+        && a.strike == b.strike
+        && a.link == b.link
+        && a.mention == b.mention
+        && a.effect == b.effect
 }
 
 pub(crate) fn merge_runs(runs: Vec<RichRun>) -> Vec<RichRun> {
@@ -762,7 +794,10 @@ pub fn to_parts(attributed_body: &Value, attachments: &[RawAttachment]) -> Optio
                 continue;
             }
             flush(&mut pending, &mut pending_part, &mut parts);
-            let part = attributes.get("__kIMMessagePartAttributeName").and_then(Value::as_u64).and_then(|part| u32::try_from(part).ok());
+            let part = attributes
+                .get("__kIMMessagePartAttributeName")
+                .and_then(Value::as_u64)
+                .and_then(|part| u32::try_from(part).ok());
             parts.push(MessagePart::Attachment { guid: transfer.to_owned(), part: part.unwrap_or(0) });
             continue;
         }
@@ -847,9 +882,9 @@ pub fn to_message(raw: &RawMessage, chat_guid: Option<&str>, options: &MapOption
             raw.text.as_deref(),
             raw.attributed_body.as_ref().and_then(first_body).and_then(|body| body.get("string")?.as_str()),
         ]
-            .into_iter()
-            .flatten()
-            .any(|value| value.contains('\u{fffc}') && clean_text(value).is_empty());
+        .into_iter()
+        .flatten()
+        .any(|value| value.contains('\u{fffc}') && clean_text(value).is_empty());
     let url_preview = (raw.balloon_bundle_id.as_deref() == Some("com.apple.messages.URLBalloonProvider"))
         .then(|| raw.payload_data.as_ref().and_then(|payload| to_url_preview(payload, attachments)))
         .flatten();
@@ -872,11 +907,20 @@ pub fn to_message(raw: &RawMessage, chat_guid: Option<&str>, options: &MapOption
         service,
         attachments: attachments
             .iter()
-            .map(|attachment| to_attachment(attachment, options.attachment_paths.and_then(|paths| paths.get(&attachment.guid)).cloned()))
+            .map(|attachment| {
+                to_attachment(
+                    attachment,
+                    options.attachment_paths.and_then(|paths| paths.get(&attachment.guid)).cloned(),
+                )
+            })
             .collect(),
         tapbacks: Vec::new(),
         parts: raw.attributed_body.as_ref().and_then(|body| to_parts(body, attachments)),
-        reply_to: raw.thread_originator_guid.as_deref().filter(|guid| !guid.is_empty()).map(|guid| strip_guid_prefix(guid).to_owned()),
+        reply_to: raw
+            .thread_originator_guid
+            .as_deref()
+            .filter(|guid| !guid.is_empty())
+            .map(|guid| strip_guid_prefix(guid).to_owned()),
         sticker_for,
         effect: raw.expressive_send_style_id.clone(),
         error: (raw.error != 0).then(|| format!("Not delivered (error {})", raw.error)),
@@ -893,7 +937,12 @@ pub fn to_message(raw: &RawMessage, chat_guid: Option<&str>, options: &MapOption
 pub fn to_chat(raw: &RawChat, options: &MapOptions<'_>) -> Chat {
     // On macOS 26 the chat row no longer says which service a conversation
     // uses; the latest message's handle does (for sent DMs, the recipient's).
-    let service = match raw.last_message.as_ref().and_then(|message| message.handle.as_ref()).filter(|handle| !handle.service.is_empty()) {
+    let service = match raw
+        .last_message
+        .as_ref()
+        .and_then(|message| message.handle.as_ref())
+        .filter(|handle| !handle.service.is_empty())
+    {
         Some(handle) => to_service(&handle.service),
         None => chat_service(&raw.guid, raw.participants.as_deref()),
     };
@@ -915,7 +964,13 @@ pub fn to_chat(raw: &RawChat, options: &MapOptions<'_>) -> Chat {
         is_group: raw.style == 43,
         display_name: raw.display_name.clone().filter(|name| !name.is_empty()),
         icon: options.chat_icon.clone(),
-        participants: raw.participants.as_deref().unwrap_or_default().iter().map(|handle| to_handle(handle, options.contacts)).collect(),
+        participants: raw
+            .participants
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|handle| to_handle(handle, options.contacts))
+            .collect(),
         pinned: false,
         muted: false,
         read_receipts: None,
@@ -1053,25 +1108,43 @@ mod tests {
 
     #[test]
     fn maps_a_tapback_add() {
-        let raw = raw_message(json!({ "guid": "reaction-guid-1", "text": "", "associatedMessageGuid": "p:0/message-guid-1", "associatedMessageType": "love" }));
+        let raw = raw_message(
+            json!({ "guid": "reaction-guid-1", "text": "", "associatedMessageGuid": "p:0/message-guid-1", "associatedMessageType": "love" }),
+        );
         assert_eq!(
             message(&raw, Some(DM_GUID)).reaction,
-            Some(Reaction { target_guid: "message-guid-1".into(), kind: TapbackKind::Love, emoji: None, removed: false, part: 0 })
+            Some(Reaction {
+                target_guid: "message-guid-1".into(),
+                kind: TapbackKind::Love,
+                emoji: None,
+                removed: false,
+                part: 0
+            })
         );
     }
 
     #[test]
     fn maps_a_tapback_removal_with_the_bp_guid_prefix() {
-        let raw = raw_message(json!({ "guid": "reaction-guid-2", "text": "", "associatedMessageGuid": "bp:message-guid-1", "associatedMessageType": "-love" }));
+        let raw = raw_message(
+            json!({ "guid": "reaction-guid-2", "text": "", "associatedMessageGuid": "bp:message-guid-1", "associatedMessageType": "-love" }),
+        );
         assert_eq!(
             message(&raw, Some(DM_GUID)).reaction,
-            Some(Reaction { target_guid: "message-guid-1".into(), kind: TapbackKind::Love, emoji: None, removed: true, part: 0 })
+            Some(Reaction {
+                target_guid: "message-guid-1".into(),
+                kind: TapbackKind::Love,
+                emoji: None,
+                removed: true,
+                part: 0
+            })
         );
     }
 
     #[test]
     fn maps_a_reply_via_thread_originator_guid_stripping_the_part_prefix() {
-        let raw = raw_message(json!({ "guid": "reply-guid-1", "text": "sounds good", "threadOriginatorGuid": "p:0/original-guid-1" }));
+        let raw = raw_message(
+            json!({ "guid": "reply-guid-1", "text": "sounds good", "threadOriginatorGuid": "p:0/original-guid-1" }),
+        );
         assert_eq!(message(&raw, Some(DM_GUID)).reply_to.as_deref(), Some("original-guid-1"));
     }
 
@@ -1092,8 +1165,11 @@ mod tests {
 
     #[test]
     fn a_group_event_is_about_the_other_handle_and_not_the_one_who_did_it() {
-        let people: HashMap<i64, RawHandle> =
-            [(7, serde_json::from_value(raw_handle(json!({ "originalROWID": 7, "address": "+15555550107" }))).unwrap())].into();
+        let people: HashMap<i64, RawHandle> = [(
+            7,
+            serde_json::from_value(raw_handle(json!({ "originalROWID": 7, "address": "+15555550107" }))).unwrap(),
+        )]
+        .into();
         let event = |item_type: i64, action: i64, other_handle: i64| {
             let raw = raw_message(json!({
                 "guid": "event-guid-1",
@@ -1104,7 +1180,8 @@ mod tests {
                 "itemType": item_type,
                 "groupActionType": action,
             }));
-            let mapped = to_message(&raw, Some(GROUP_GUID), &MapOptions { people: Some(&people), ..MapOptions::default() });
+            let mapped =
+                to_message(&raw, Some(GROUP_GUID), &MapOptions { people: Some(&people), ..MapOptions::default() });
             assert_eq!(mapped.sender.unwrap().address, "+15555550102");
             mapped.group_event.unwrap()
         };
@@ -1135,7 +1212,8 @@ mod tests {
             "attachments": [{ "originalROWID": 5, "guid": "att-guid-1", "uti": "public.jpeg", "mimeType": "image/jpeg", "totalBytes": 204_800, "transferName": "IMG_0001.jpeg", "width": 100, "height": 100 }],
         }));
         let paths = HashMap::from([("att-guid-1".to_owned(), PathBuf::from("/attachments/att-guid-1.jpeg"))]);
-        let message = to_message(&raw, Some(DM_GUID), &MapOptions { attachment_paths: Some(&paths), ..Default::default() });
+        let message =
+            to_message(&raw, Some(DM_GUID), &MapOptions { attachment_paths: Some(&paths), ..Default::default() });
         assert_eq!(message.attachments.len(), 1);
         let attachment = &message.attachments[0];
         assert_eq!(attachment.guid, "att-guid-1");
@@ -1156,7 +1234,10 @@ mod tests {
 
     #[test]
     fn reports_a_delivery_error_as_a_human_string() {
-        assert_eq!(message(&raw_message(json!({ "error": 22 })), Some(DM_GUID)).error.as_deref(), Some("Not delivered (error 22)"));
+        assert_eq!(
+            message(&raw_message(json!({ "error": 22 })), Some(DM_GUID)).error.as_deref(),
+            Some("Not delivered (error 22)")
+        );
     }
 
     // toChat
@@ -1164,7 +1245,9 @@ mod tests {
     #[test]
     fn maps_a_dm_chat() {
         let chat = to_chat(
-            &raw_chat(json!({ "originalROWID": 1, "guid": DM_GUID, "style": 45, "chatIdentifier": "+15555550100", "isArchived": false, "displayName": "", "participants": [raw_handle(json!({}))] })),
+            &raw_chat(
+                json!({ "originalROWID": 1, "guid": DM_GUID, "style": 45, "chatIdentifier": "+15555550100", "isArchived": false, "displayName": "", "participants": [raw_handle(json!({}))] }),
+            ),
             &MapOptions::default(),
         );
         assert!(!chat.is_group);
@@ -1188,7 +1271,9 @@ mod tests {
     }
 
     fn chat_with_last(message: Value) -> RawChat {
-        raw_chat(json!({ "originalROWID": 3, "guid": DM_GUID, "style": 45, "chatIdentifier": "+15555550100", "isArchived": false, "displayName": "", "lastMessage": message }))
+        raw_chat(
+            json!({ "originalROWID": 3, "guid": DM_GUID, "style": 45, "chatIdentifier": "+15555550100", "isArchived": false, "displayName": "", "lastMessage": message }),
+        )
     }
 
     fn raw_message_value(overrides: Value) -> Value {
@@ -1198,14 +1283,20 @@ mod tests {
 
     #[test]
     fn marks_a_chat_unread_when_the_last_message_is_incoming_and_unread() {
-        let chat = to_chat(&chat_with_last(raw_message_value(json!({ "dateRead": null, "isFromMe": false }))), &MapOptions::default());
+        let chat = to_chat(
+            &chat_with_last(raw_message_value(json!({ "dateRead": null, "isFromMe": false }))),
+            &MapOptions::default(),
+        );
         assert!(chat.unread);
         assert_eq!(Some(chat.last_activity), chat.last_message.map(|message| message.date));
     }
 
     #[test]
     fn marks_a_chat_read_when_the_last_message_is_our_own() {
-        let chat = to_chat(&chat_with_last(raw_message_value(json!({ "dateRead": null, "isFromMe": true }))), &MapOptions::default());
+        let chat = to_chat(
+            &chat_with_last(raw_message_value(json!({ "dateRead": null, "isFromMe": true }))),
+            &MapOptions::default(),
+        );
         assert!(!chat.unread);
     }
 
@@ -1213,8 +1304,12 @@ mod tests {
 
     #[test]
     fn an_api_version_that_is_no_number_is_left_out() {
-        for (sent, read) in [(json!([1, "beta", null, 2.5, -1, 2]), vec![1, 2]), (json!("2"), vec![]), (Value::Null, vec![])] {
-            let raw: RawServerInfo = serde_json::from_value(json!({ "server_version": "2.0.0", "private_api": true, "api_versions": sent })).unwrap();
+        for (sent, read) in
+            [(json!([1, "beta", null, 2.5, -1, 2]), vec![1, 2]), (json!("2"), vec![]), (Value::Null, vec![])]
+        {
+            let raw: RawServerInfo =
+                serde_json::from_value(json!({ "server_version": "2.0.0", "private_api": true, "api_versions": sent }))
+                    .unwrap();
             let info = to_server_info(&raw);
             assert_eq!((info.version.as_str(), info.private_api, info.api_versions), ("2.0.0", true, read));
         }
@@ -1272,7 +1367,8 @@ mod tests {
     #[test]
     fn maps_service_and_resolves_a_contact_name() {
         let contacts = ContactIndex::new(&[contact("1", "Sam Lee", &["sam@example.com"], None)]);
-        let handle = to_handle(&handle(json!({ "address": "SAM@Example.com", "service": "iMessage" })), Some(&contacts));
+        let handle =
+            to_handle(&handle(json!({ "address": "SAM@Example.com", "service": "iMessage" })), Some(&contacts));
         assert_eq!(handle.service, Service::IMessage);
         assert_eq!(handle.name.as_deref(), Some("Sam Lee"));
     }
@@ -1312,7 +1408,9 @@ mod tests {
 
     #[test]
     fn a_card_with_only_a_surname_goes_by_that() {
-        let name = |fields: Value| to_contact(&raw_contact(merge(json!({ "id": "1", "phoneNumbers": [], "emails": [] }), fields)), None).name;
+        let name = |fields: Value| {
+            to_contact(&raw_contact(merge(json!({ "id": "1", "phoneNumbers": [], "emails": [] }), fields)), None).name
+        };
         assert_eq!(name(json!({ "lastName": "Blake" })), "Blake");
         assert_eq!(name(json!({ "firstName": " ", "lastName": "Blake", "nickname": "JB" })), "Blake");
         assert_eq!(name(json!({ "firstName": "Jordan", "nickname": "JB" })), "Jordan");
@@ -1321,14 +1419,21 @@ mod tests {
 
     #[test]
     fn builds_a_data_url_from_a_base64_avatar() {
-        let raw = raw_contact(json!({ "id": "1", "displayName": "Riley", "phoneNumbers": [], "emails": [], "avatar": "aGVsbG8=" }));
+        let raw = raw_contact(
+            json!({ "id": "1", "displayName": "Riley", "phoneNumbers": [], "emails": [], "avatar": "aGVsbG8=" }),
+        );
         assert_eq!(to_contact(&raw, None).avatar.as_deref(), Some("data:image/jpeg;base64,aGVsbG8="));
     }
 
     #[test]
     fn prefers_a_given_avatar_path_over_the_base64_payload() {
-        let raw = raw_contact(json!({ "id": "1", "displayName": "Riley", "phoneNumbers": [], "emails": [], "avatar": "aGVsbG8=" }));
-        assert_eq!(to_contact(&raw, Some("/cache/avatars/contact-1.jpg".into())).avatar.as_deref(), Some("/cache/avatars/contact-1.jpg"));
+        let raw = raw_contact(
+            json!({ "id": "1", "displayName": "Riley", "phoneNumbers": [], "emails": [], "avatar": "aGVsbG8=" }),
+        );
+        assert_eq!(
+            to_contact(&raw, Some("/cache/avatars/contact-1.jpg".into())).avatar.as_deref(),
+            Some("/cache/avatars/contact-1.jpg")
+        );
     }
 
     // chat and message service resolution
@@ -1353,7 +1458,9 @@ mod tests {
 
     #[test]
     fn falls_back_to_imessage_for_an_any_chat_with_no_participants() {
-        let raw = raw_chat(json!({ "originalROWID": 22, "guid": "any;-;+1", "style": 45, "chatIdentifier": "+1", "isArchived": false, "displayName": "" }));
+        let raw = raw_chat(
+            json!({ "originalROWID": 22, "guid": "any;-;+1", "style": 45, "chatIdentifier": "+1", "isArchived": false, "displayName": "" }),
+        );
         assert_eq!(to_chat(&raw, &MapOptions::default()).service, Service::IMessage);
     }
 
@@ -1372,7 +1479,11 @@ mod tests {
     #[test]
     fn uses_the_chat_service_option_for_a_sent_message_with_no_handle() {
         let raw = raw_message(json!({ "handle": null, "isFromMe": true }));
-        let message = to_message(&raw, Some("any;-;+15555550199"), &MapOptions { chat_service: Some(Service::Rcs), ..Default::default() });
+        let message = to_message(
+            &raw,
+            Some("any;-;+15555550199"),
+            &MapOptions { chat_service: Some(Service::Rcs), ..Default::default() },
+        );
         assert_eq!(message.service, Service::Rcs);
     }
 
@@ -1429,13 +1540,16 @@ mod tests {
 
     #[test]
     fn decode_keyed_archive_survives_a_cycle() {
-        let archive = json!({ "$top": { "root": { "UID": 1 } }, "$objects": ["$null", { "self": { "UID": 1 }, "name": "x" }] });
+        let archive =
+            json!({ "$top": { "root": { "UID": 1 } }, "$objects": ["$null", { "self": { "UID": 1 }, "name": "x" }] });
         assert_eq!(decode_keyed_archive(&archive), json!({ "name": "x" }));
     }
 
     #[test]
     fn extracts_url_title_summary_and_the_substitute_image_guid() {
-        let attachments = raw_attachments(json!([{ "originalROWID": 1, "guid": "preview-image-guid", "uti": "dyn.age8u", "mimeType": "", "totalBytes": 0, "transferName": "", "hideAttachment": true }]));
+        let attachments = raw_attachments(
+            json!([{ "originalROWID": 1, "guid": "preview-image-guid", "uti": "dyn.age8u", "mimeType": "", "totalBytes": 0, "transferName": "", "hideAttachment": true }]),
+        );
         let preview = to_url_preview(&json!([rich_link_archive()]), &attachments).unwrap();
         assert_eq!(preview.url, "https://example.com/article");
         assert_eq!(preview.title.as_deref(), Some("A great article"));
@@ -1446,7 +1560,9 @@ mod tests {
 
     #[test]
     fn sets_url_preview_on_a_message_with_the_url_balloon_bundle_id() {
-        let raw = raw_message(json!({ "balloonBundleId": "com.apple.messages.URLBalloonProvider", "payloadData": [rich_link_archive()] }));
+        let raw = raw_message(
+            json!({ "balloonBundleId": "com.apple.messages.URLBalloonProvider", "payloadData": [rich_link_archive()] }),
+        );
         let message = message(&raw, Some(DM_GUID));
         assert_eq!(message.url_preview.unwrap().url, "https://example.com/article");
         assert_eq!(message.text, "hello there");
@@ -1460,7 +1576,10 @@ mod tests {
             "text": "Reacted to a message", "associatedMessageGuid": "p:0/message-guid-1", "associatedMessageType": "2006", "associatedMessageEmoji": "\u{1F9D1}\u{200D}\u{1F680}"
         }));
         let reaction = message(&raw, Some(DM_GUID)).reaction.unwrap();
-        assert_eq!((reaction.kind, reaction.emoji.as_deref()), (TapbackKind::Emoji, Some("\u{1F9D1}\u{200D}\u{1F680}")));
+        assert_eq!(
+            (reaction.kind, reaction.emoji.as_deref()),
+            (TapbackKind::Emoji, Some("\u{1F9D1}\u{200D}\u{1F680}"))
+        );
     }
 
     #[test]
@@ -1491,40 +1610,67 @@ mod tests {
 
     #[test]
     fn maps_a_known_numeric_add_type_to_its_named_kind() {
-        let raw = raw_message(json!({ "associatedMessageGuid": "p:0/message-guid-1", "associatedMessageType": "2003" }));
+        let raw =
+            raw_message(json!({ "associatedMessageGuid": "p:0/message-guid-1", "associatedMessageType": "2003" }));
         assert_eq!(
             message(&raw, Some(DM_GUID)).reaction,
-            Some(Reaction { target_guid: "message-guid-1".into(), kind: TapbackKind::Laugh, emoji: None, removed: false, part: 0 })
+            Some(Reaction {
+                target_guid: "message-guid-1".into(),
+                kind: TapbackKind::Laugh,
+                emoji: None,
+                removed: false,
+                part: 0
+            })
         );
     }
 
     #[test]
     fn extracts_the_emoji_from_the_message_text_on_an_unrecognized_add_type() {
-        let raw = raw_message(json!({ "text": "Reacted 🔥 to “hello there”", "associatedMessageGuid": "p:0/message-guid-1", "associatedMessageType": "2006" }));
+        let raw = raw_message(
+            json!({ "text": "Reacted 🔥 to “hello there”", "associatedMessageGuid": "p:0/message-guid-1", "associatedMessageType": "2006" }),
+        );
         assert_eq!(
             message(&raw, Some(DM_GUID)).reaction,
-            Some(Reaction { target_guid: "message-guid-1".into(), kind: TapbackKind::Emoji, emoji: Some("🔥".into()), removed: false, part: 0 })
+            Some(Reaction {
+                target_guid: "message-guid-1".into(),
+                kind: TapbackKind::Emoji,
+                emoji: Some("🔥".into()),
+                removed: false,
+                part: 0
+            })
         );
     }
 
     #[test]
     fn extracts_the_emoji_from_the_message_text_on_an_unrecognized_remove_type() {
-        let raw = raw_message(json!({ "text": "Removed a 🔥 reaction from “hello there”", "associatedMessageGuid": "p:0/message-guid-1", "associatedMessageType": "3006" }));
+        let raw = raw_message(
+            json!({ "text": "Removed a 🔥 reaction from “hello there”", "associatedMessageGuid": "p:0/message-guid-1", "associatedMessageType": "3006" }),
+        );
         assert_eq!(
             message(&raw, Some(DM_GUID)).reaction,
-            Some(Reaction { target_guid: "message-guid-1".into(), kind: TapbackKind::Emoji, emoji: Some("🔥".into()), removed: true, part: 0 })
+            Some(Reaction {
+                target_guid: "message-guid-1".into(),
+                kind: TapbackKind::Emoji,
+                emoji: Some("🔥".into()),
+                removed: true,
+                part: 0
+            })
         );
     }
 
     #[test]
     fn extracts_a_zwj_emoji_cluster_whole() {
-        let raw = raw_message(json!({ "text": "Reacted 👩🏽‍💻 to “x”", "associatedMessageGuid": "p:0/m", "associatedMessageType": "2006" }));
+        let raw = raw_message(
+            json!({ "text": "Reacted 👩🏽‍💻 to “x”", "associatedMessageGuid": "p:0/m", "associatedMessageType": "2006" }),
+        );
         assert_eq!(message(&raw, Some(DM_GUID)).reaction.unwrap().emoji.as_deref(), Some("👩🏽‍💻"));
     }
 
     #[test]
     fn falls_back_to_a_heart_when_no_emoji_is_found_in_the_text() {
-        let raw = raw_message(json!({ "text": "Reacted to “hello there”", "associatedMessageGuid": "p:0/message-guid-1", "associatedMessageType": "2006" }));
+        let raw = raw_message(
+            json!({ "text": "Reacted to “hello there”", "associatedMessageGuid": "p:0/message-guid-1", "associatedMessageType": "2006" }),
+        );
         assert_eq!(message(&raw, Some(DM_GUID)).reaction.unwrap().emoji.as_deref(), Some("❤️"));
     }
 
@@ -1572,7 +1718,10 @@ mod tests {
         let lone = br#"["\udc00x","\uD83D","\uD83D\u0041"]"#;
         let repaired = repair_lone_surrogates(lone);
         assert_eq!(std::str::from_utf8(&repaired).unwrap(), r#"["\uFFFDx","\uFFFD","\uFFFD\u0041"]"#);
-        assert_eq!(serde_json::from_slice::<Vec<String>>(&repaired).unwrap(), vec!["\u{FFFD}x", "\u{FFFD}", "\u{FFFD}A"]);
+        assert_eq!(
+            serde_json::from_slice::<Vec<String>>(&repaired).unwrap(),
+            vec!["\u{FFFD}x", "\u{FFFD}", "\u{FFFD}A"]
+        );
     }
 
     #[test]
@@ -1595,7 +1744,10 @@ mod tests {
         assert!(map(json!({"text": "\u{fffc}"})).attachment_pending);
         assert!(!map(json!({"text": null})).attachment_pending);
         assert!(!map(json!({"text": "caption\u{fffc}"})).attachment_pending);
-        assert!(!map(json!({"text": "\u{fffc}", "balloonBundleId": "com.apple.messages.URLBalloonProvider"})).attachment_pending);
+        assert!(
+            !map(json!({"text": "\u{fffc}", "balloonBundleId": "com.apple.messages.URLBalloonProvider"}))
+                .attachment_pending
+        );
     }
 
     #[test]
@@ -1702,7 +1854,11 @@ mod tests {
         );
         assert_eq!(
             parts,
-            Some(vec![text_part(vec![run("hey "), RichRun { mention: Some("+14155550103".into()), ..run("Sam") }, run(", ready?")])])
+            Some(vec![text_part(vec![
+                run("hey "),
+                RichRun { mention: Some("+14155550103".into()), ..run("Sam") },
+                run(", ready?")
+            ])])
         );
     }
 
@@ -1718,7 +1874,13 @@ mod tests {
             ),
             &[],
         );
-        assert_eq!(parts, Some(vec![text_part(vec![run("read the "), RichRun { link: Some("https://docs.bluebubbles.app".into()), ..run("docs") }])]));
+        assert_eq!(
+            parts,
+            Some(vec![text_part(vec![
+                run("read the "),
+                RichRun { link: Some("https://docs.bluebubbles.app".into()), ..run("docs") }
+            ])])
+        );
     }
 
     fn raw_attachment(guid: &str) -> RawAttachment {
@@ -1740,7 +1902,11 @@ mod tests {
         );
         assert_eq!(
             parts,
-            Some(vec![text_part(vec![run("before")]), MessagePart::Attachment { guid: "att-1".into(), part: 1 }, text_part(vec![run("after")])])
+            Some(vec![
+                text_part(vec![run("before")]),
+                MessagePart::Attachment { guid: "att-1".into(), part: 1 },
+                text_part(vec![run("after")])
+            ])
         );
     }
 
@@ -1762,7 +1928,10 @@ mod tests {
     #[test]
     fn splits_a_two_part_message_on_the_part_index() {
         let parts = to_parts(
-            &body("first\nsecond", json!([{ "range": [0, 6], "attributes": { PART: 0 } }, { "range": [6, 6], "attributes": { PART: 1 } }])),
+            &body(
+                "first\nsecond",
+                json!([{ "range": [0, 6], "attributes": { PART: 0 } }, { "range": [6, 6], "attributes": { PART: 1 } }]),
+            ),
             &[],
         );
         assert_eq!(parts, Some(vec![text_part(vec![run("first")]), text_part(vec![run("second")])]));
@@ -1771,7 +1940,10 @@ mod tests {
     #[test]
     fn ranges_count_utf16_code_units() {
         let parts = to_parts(
-            &body("🔥 hot", json!([{ "range": [0, 2], "attributes": { PART: 0, "__kIMTextBoldAttributeName": 1 } }, { "range": [2, 4], "attributes": { PART: 0 } }])),
+            &body(
+                "🔥 hot",
+                json!([{ "range": [0, 2], "attributes": { PART: 0, "__kIMTextBoldAttributeName": 1 } }, { "range": [2, 4], "attributes": { PART: 0 } }]),
+            ),
             &[],
         );
         assert_eq!(parts, Some(vec![text_part(vec![RichRun { bold: true, ..run("🔥") }, run(" hot")])]));

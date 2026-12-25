@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use base64::prelude::{Engine, BASE64_STANDARD};
+use base64::prelude::{BASE64_STANDARD, Engine};
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 
@@ -62,7 +62,10 @@ fn format_transcript(messages: &[SummarizeMessage]) -> String {
         .map(|message| {
             let who = if message.from_me { "Me".to_owned() } else { message.sender.clone() };
             let text = if message.text.is_empty() { "[attachment, no text]".to_owned() } else { message.text.clone() };
-            let when = DateTime::from_timestamp_millis(message.date).unwrap_or_default().with_timezone(&Local).format("%-m/%-d/%Y, %-I:%M:%S %p");
+            let when = DateTime::from_timestamp_millis(message.date)
+                .unwrap_or_default()
+                .with_timezone(&Local)
+                .format("%-m/%-d/%Y, %-I:%M:%S %p");
             format!("{who} ({when}): {text}")
         })
         .collect::<Vec<_>>()
@@ -109,7 +112,12 @@ impl CanaryLlmClient {
     }
 
     async fn chat(&self, system: &str, user: &str) -> Result<String, CanaryLlmError> {
-        let body = ChatRequest { model: &self.model, messages: [ChatMessage { role: "system", content: system }, ChatMessage { role: "user", content: user }], max_tokens: 500, temperature: 0.3 };
+        let body = ChatRequest {
+            model: &self.model,
+            messages: [ChatMessage { role: "system", content: system }, ChatMessage { role: "user", content: user }],
+            max_tokens: 500,
+            temperature: 0.3,
+        };
         let response = self
             .http
             .post(format!("{}/v1/chat/completions", self.base_url))
@@ -122,7 +130,8 @@ impl CanaryLlmClient {
         if !response.status().is_success() {
             return Err(CanaryLlmError(format!("canaryllm: chat completions returned {}", response.status().as_u16())));
         }
-        let parsed: ChatCompletion = response.json().await.map_err(|error| CanaryLlmError(format!("canaryllm: {error}")))?;
+        let parsed: ChatCompletion =
+            response.json().await.map_err(|error| CanaryLlmError(format!("canaryllm: {error}")))?;
         parsed
             .choices
             .and_then(|choices| choices.into_iter().next())
@@ -141,7 +150,9 @@ impl CanaryLlmClient {
     }
 
     pub async fn translate(&self, text: &str, target_language: &str) -> Result<String, CanaryLlmError> {
-        let system = format!("Translate the user's message into {target_language}. Reply with only the translation, nothing else.");
+        let system = format!(
+            "Translate the user's message into {target_language}. Reply with only the translation, nothing else."
+        );
         self.chat(&system, text).await
     }
 
@@ -187,8 +198,12 @@ impl CanaryLlmClient {
         if !submit.status().is_success() {
             return Err(CanaryLlmError(format!("canaryllm: transcribe submit returned {}", submit.status().as_u16())));
         }
-        let submit_body: SubmitResponse = submit.json().await.map_err(|error| CanaryLlmError(format!("canaryllm: {error}")))?;
-        let queue_id = submit_body.data.and_then(|data| data.queue_id).ok_or_else(|| CanaryLlmError("canaryllm: transcribe submit returned no queueId".to_owned()))?;
+        let submit_body: SubmitResponse =
+            submit.json().await.map_err(|error| CanaryLlmError(format!("canaryllm: {error}")))?;
+        let queue_id = submit_body
+            .data
+            .and_then(|data| data.queue_id)
+            .ok_or_else(|| CanaryLlmError("canaryllm: transcribe submit returned no queueId".to_owned()))?;
 
         #[derive(Deserialize)]
         struct PollResult {
@@ -226,7 +241,8 @@ impl CanaryLlmClient {
             if !poll.status().is_success() {
                 return Err(CanaryLlmError(format!("canaryllm: transcribe poll returned {}", poll.status().as_u16())));
             }
-            let body: PollResponse = poll.json().await.map_err(|error| CanaryLlmError(format!("canaryllm: {error}")))?;
+            let body: PollResponse =
+                poll.json().await.map_err(|error| CanaryLlmError(format!("canaryllm: {error}")))?;
             let data = body.data;
             if let Some(status) = data.as_ref().and_then(|d| d.status.as_deref())
                 && (status == "error" || status == "cancelled")
@@ -305,9 +321,13 @@ async fn system_locale() -> Option<String> {
     // A macOS app started from the Dock has no LANG; the system language list is in the global defaults.
     #[cfg(target_os = "macos")]
     {
-        let output = tokio::process::Command::new("defaults").args(["read", "-g", "AppleLanguages"]).output().await.ok()?;
+        let output =
+            tokio::process::Command::new("defaults").args(["read", "-g", "AppleLanguages"]).output().await.ok()?;
         let text = String::from_utf8_lossy(&output.stdout);
-        let first = text.split(['(', ')', ',', '\n']).map(|item| item.trim().trim_matches('"')).find(|item| !item.is_empty())?;
+        let first = text
+            .split(['(', ')', ',', '\n'])
+            .map(|item| item.trim().trim_matches('"'))
+            .find(|item| !item.is_empty())?;
         return locale_language(first);
     }
     #[allow(unreachable_code)]
@@ -340,7 +360,13 @@ mod tests {
 
     #[tokio::test]
     async fn sends_a_system_and_user_message_and_returns_the_completion_text() {
-        let server = serve(|_| Response::json(200, serde_json::json!({ "choices": [{ "message": { "content": "  They agreed on Friday.  " } }] }))).await;
+        let server = serve(|_| {
+            Response::json(
+                200,
+                serde_json::json!({ "choices": [{ "message": { "content": "  They agreed on Friday.  " } }] }),
+            )
+        })
+        .await;
         let client = CanaryLlmClient::new("test-key".into(), None, Some(server.url.clone()), reqwest::Client::new());
         let result = client.summarize(&one("Alice", "Still on for Friday?")).await.unwrap();
         assert_eq!(result, "They agreed on Friday.");
@@ -359,9 +385,18 @@ mod tests {
 
     #[tokio::test]
     async fn never_sends_more_than_the_last_200_messages_and_uses_the_configured_model() {
-        let server = serve(|_| Response::json(200, serde_json::json!({ "choices": [{ "message": { "content": "ok" } }] }))).await;
-        let client = CanaryLlmClient::new("k".into(), Some("gemini/gemini-2.5-flash".into()), Some(server.url.clone()), reqwest::Client::new());
-        let messages: Vec<SummarizeMessage> = (0..250).map(|i| SummarizeMessage { sender: "Alice".into(), text: format!("message {i}"), date: i, from_me: false }).collect();
+        let server =
+            serve(|_| Response::json(200, serde_json::json!({ "choices": [{ "message": { "content": "ok" } }] })))
+                .await;
+        let client = CanaryLlmClient::new(
+            "k".into(),
+            Some("gemini/gemini-2.5-flash".into()),
+            Some(server.url.clone()),
+            reqwest::Client::new(),
+        );
+        let messages: Vec<SummarizeMessage> = (0..250)
+            .map(|i| SummarizeMessage { sender: "Alice".into(), text: format!("message {i}"), date: i, from_me: false })
+            .collect();
         client.summarize(&messages).await.unwrap();
         let body = server.requests.lock()[0].json();
         assert_eq!(body["model"], "gemini/gemini-2.5-flash");
@@ -383,7 +418,9 @@ mod tests {
 
     #[tokio::test]
     async fn sends_the_target_language_in_the_system_prompt_and_the_text_as_the_user_message() {
-        let server = serve(|_| Response::json(200, serde_json::json!({ "choices": [{ "message": { "content": "Hola" } }] }))).await;
+        let server =
+            serve(|_| Response::json(200, serde_json::json!({ "choices": [{ "message": { "content": "Hola" } }] })))
+                .await;
         let client = CanaryLlmClient::new("k".into(), None, Some(server.url.clone()), reqwest::Client::new());
         assert_eq!(client.translate("Hello", "Spanish").await.unwrap(), "Hola");
         let body = server.requests.lock()[0].json();
@@ -397,8 +434,13 @@ mod tests {
         let seen = polls.clone();
         let server = serve(move |request| match request.path() {
             "/api/llm/transcribe" => Response::json(200, serde_json::json!({ "data": { "queueId": "q1" } })),
-            _ if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 => Response::json(202, serde_json::json!({})),
-            _ => Response::json(200, serde_json::json!({ "data": { "status": "completed", "result": { "text": "hello there" } } })),
+            _ if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 => {
+                Response::json(202, serde_json::json!({}))
+            }
+            _ => Response::json(
+                200,
+                serde_json::json!({ "data": { "status": "completed", "result": { "text": "hello there" } } }),
+            ),
         })
         .await;
         let dir = crate::testing::temp_dir("transcribe");
@@ -435,7 +477,12 @@ mod tests {
     #[test]
     fn transcript_labels_the_users_own_messages_me_and_marks_attachments() {
         let messages = vec![
-            SummarizeMessage { sender: "Alice".to_owned(), text: "Still on for Friday?".to_owned(), date: 1, from_me: false },
+            SummarizeMessage {
+                sender: "Alice".to_owned(),
+                text: "Still on for Friday?".to_owned(),
+                date: 1,
+                from_me: false,
+            },
             SummarizeMessage { sender: "Alice".to_owned(), text: String::new(), date: 2, from_me: false },
             SummarizeMessage { sender: "Me".to_owned(), text: "Yes, works for me.".to_owned(), date: 3, from_me: true },
         ];
@@ -449,7 +496,14 @@ mod tests {
 
     #[test]
     fn summarize_caps_the_transcript_at_the_last_200_messages() {
-        let messages: Vec<SummarizeMessage> = (0..250).map(|i| SummarizeMessage { sender: "Alice".to_owned(), text: format!("message {i}"), date: i, from_me: false }).collect();
+        let messages: Vec<SummarizeMessage> = (0..250)
+            .map(|i| SummarizeMessage {
+                sender: "Alice".to_owned(),
+                text: format!("message {i}"),
+                date: i,
+                from_me: false,
+            })
+            .collect();
         let capped = &messages[messages.len().saturating_sub(MAX_SUMMARY_MESSAGES)..];
         let transcript = format_transcript(capped);
         assert!(!transcript.contains("message 0"));

@@ -32,7 +32,10 @@ pub enum SocketEvent {
     ConnectError(String),
     Disconnected(String),
     /// A `42["name", ...args]` packet.
-    Event { name: String, args: Vec<Value> },
+    Event {
+        name: String,
+        args: Vec<Value>,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -93,7 +96,11 @@ pub(crate) fn socket_url(server_url: &str, password: &str) -> Result<url::Url, S
     let scheme = if url.scheme() == "https" || url.scheme() == "wss" { "wss" } else { "ws" };
     url.set_scheme(scheme).map_err(|_| SocketError::Io("invalid server URL".into()))?;
     url.set_path("/socket.io/");
-    url.query_pairs_mut().clear().append_pair("EIO", "4").append_pair("transport", "websocket").append_pair("password", password);
+    url.query_pairs_mut()
+        .clear()
+        .append_pair("EIO", "4")
+        .append_pair("transport", "websocket")
+        .append_pair("password", password);
     Ok(url)
 }
 
@@ -101,7 +108,10 @@ impl SocketIo {
     /// `ws(s)://<host>/socket.io/?EIO=4&transport=websocket&password=<password>` derived from the server URL.
     /// Returns once the first connect succeeded or failed; the receiver sees every later transition.
     /// A failed first connect does not keep retrying: the caller retries by connecting again.
-    pub async fn connect(server_url: &str, password: &str) -> Result<(Self, mpsc::UnboundedReceiver<SocketEvent>), SocketError> {
+    pub async fn connect(
+        server_url: &str,
+        password: &str,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<SocketEvent>), SocketError> {
         let url = socket_url(server_url, password)?;
         let shared = Arc::new(Shared {
             connected: AtomicBool::new(false),
@@ -181,7 +191,12 @@ async fn wait_closed(closed: &mut watch::Receiver<bool>) {
     let _ = closed.wait_for(|closed| *closed).await;
 }
 
-async fn run(shared: Arc<Shared>, url: String, events: mpsc::UnboundedSender<SocketEvent>, first: oneshot::Sender<Result<(), String>>) {
+async fn run(
+    shared: Arc<Shared>,
+    url: String,
+    events: mpsc::UnboundedSender<SocketEvent>,
+    first: oneshot::Sender<Result<(), String>>,
+) {
     let mut first = Some(first);
     let mut closed = shared.closed.subscribe();
     let mut attempt = 0;
@@ -415,7 +430,11 @@ mod tests {
     async fn accept(listener: &TcpListener) -> WebSocketStream<TcpStream> {
         let (tcp, _) = listener.accept().await.unwrap();
         let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
-        ws.send(Frame::text(r#"0{"sid":"s","upgrades":[],"pingInterval":25000,"pingTimeout":20000,"maxPayload":1000000}"#)).await.unwrap();
+        ws.send(Frame::text(
+            r#"0{"sid":"s","upgrades":[],"pingInterval":25000,"pingTimeout":20000,"maxPayload":1000000}"#,
+        ))
+        .await
+        .unwrap();
         assert_eq!(server_text(&mut ws).await, "40");
         ws.send(Frame::text(r#"40{"sid":"n"}"#)).await.unwrap();
         ws
@@ -448,7 +467,10 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        let ack = socket.emit_with_ack("stopped-typing", serde_json::json!({ "chatGuid": "c" }), Duration::from_secs(5)).await.unwrap();
+        let ack = socket
+            .emit_with_ack("stopped-typing", serde_json::json!({ "chatGuid": "c" }), Duration::from_secs(5))
+            .await
+            .unwrap();
         assert_eq!(ack, vec![serde_json::json!({ "ok": true })]);
         assert_eq!(events.recv().await.unwrap(), SocketEvent::Disconnected("io server disconnect".into()));
         assert_eq!(events.recv().await.unwrap(), SocketEvent::Connected);

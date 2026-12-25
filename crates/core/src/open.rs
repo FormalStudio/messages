@@ -13,7 +13,12 @@ pub fn open_external(target: &str) {
     let result = if cfg!(target_os = "macos") {
         Command::new("open").arg(target).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
     } else if cfg!(windows) {
-        crate::process::command("rundll32").arg("url.dll,FileProtocolHandler").arg(target).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+        crate::process::command("rundll32")
+            .arg("url.dll,FileProtocolHandler")
+            .arg(target)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
     } else {
         Command::new("xdg-open").arg(target).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
     };
@@ -64,17 +69,19 @@ fn player() -> &'static Mutex<Option<Child>> {
 
 /// Polls the child on its own OS thread (never the tokio runtime) so `is_audio_playing` clears itself once playback ends.
 fn watch_player() {
-    std::thread::spawn(|| loop {
-        std::thread::sleep(Duration::from_millis(200));
-        let mut guard = player().lock();
-        match guard.as_mut() {
-            Some(child) => {
-                if matches!(child.try_wait(), Ok(Some(_))) {
-                    *guard = None;
-                    return;
+    std::thread::spawn(|| {
+        loop {
+            std::thread::sleep(Duration::from_millis(200));
+            let mut guard = player().lock();
+            match guard.as_mut() {
+                Some(child) => {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        *guard = None;
+                        return;
+                    }
                 }
+                None => return,
             }
-            None => return,
         }
     });
 }
@@ -82,8 +89,15 @@ fn watch_player() {
 /// Stops the previous clip, then plays through afplay (macOS) or mpv, ffplay, paplay (Linux). False when none exists.
 pub fn play_audio(path: &Path) -> bool {
     stop_audio();
-    let candidates: &[&[&str]] =
-        if cfg!(target_os = "macos") { &[&["afplay"]] } else { &[&["mpv", "--no-video", "--really-quiet"], &["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet"], &["paplay"]] };
+    let candidates: &[&[&str]] = if cfg!(target_os = "macos") {
+        &[&["afplay"]]
+    } else {
+        &[
+            &["mpv", "--no-video", "--really-quiet"],
+            &["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet"],
+            &["paplay"],
+        ]
+    };
     for command in candidates {
         let bin = command[0];
         if which::which(bin).is_err() {
@@ -130,7 +144,10 @@ mod tests {
             segments,
             vec![
                 TextSegment::Text("see ".to_owned()),
-                TextSegment::Link { text: "https://example.com/a".to_owned(), href: "https://example.com/a".to_owned() },
+                TextSegment::Link {
+                    text: "https://example.com/a".to_owned(),
+                    href: "https://example.com/a".to_owned()
+                },
                 TextSegment::Text(" for details".to_owned()),
             ]
         );
@@ -143,7 +160,10 @@ mod tests {
             segments,
             vec![
                 TextSegment::Text("see ".to_owned()),
-                TextSegment::Link { text: "https://example.org/x".to_owned(), href: "https://example.org/x".to_owned() },
+                TextSegment::Link {
+                    text: "https://example.org/x".to_owned(),
+                    href: "https://example.org/x".to_owned()
+                },
                 TextSegment::Text(".".to_owned()),
             ]
         );
@@ -152,6 +172,9 @@ mod tests {
     #[test]
     fn prefixes_a_www_link_with_https() {
         let segments = split_links("www.example.com");
-        assert_eq!(segments, vec![TextSegment::Link { text: "www.example.com".to_owned(), href: "https://www.example.com".to_owned() }]);
+        assert_eq!(
+            segments,
+            vec![TextSegment::Link { text: "www.example.com".to_owned(), href: "https://www.example.com".to_owned() }]
+        );
     }
 }

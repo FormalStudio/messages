@@ -210,12 +210,19 @@ struct ChatList {
 }
 
 fn stamp(ms: Millis) -> String {
-    Local.timestamp_millis_opt(ms).single().map(|time| time.to_rfc3339_opts(SecondsFormat::Secs, true)).unwrap_or_default()
+    Local
+        .timestamp_millis_opt(ms)
+        .single()
+        .map(|time| time.to_rfc3339_opts(SecondsFormat::Secs, true))
+        .unwrap_or_default()
 }
 
 /// Their name in the address book, or else their address.
 fn sender_of(message: &Message) -> String {
-    message.sender.as_ref().map_or_else(|| "unknown".into(), |sender| sender.name.clone().filter(|name| !name.is_empty()).unwrap_or_else(|| sender.address.clone()))
+    message.sender.as_ref().map_or_else(
+        || "unknown".into(),
+        |sender| sender.name.clone().filter(|name| !name.is_empty()).unwrap_or_else(|| sender.address.clone()),
+    )
 }
 
 impl Candidate {
@@ -227,7 +234,13 @@ impl Candidate {
             Card::None => (ContactState::None, None),
             Card::Unresolved => (ContactState::Unresolved, None),
         };
-        Candidate { code, time: stamp(message.date), timing, contact, untrusted: CodeSource { sender, contact_name, domain, text: message.text } }
+        Candidate {
+            code,
+            time: stamp(message.date),
+            timing,
+            contact,
+            untrusted: CodeSource { sender, contact_name, domain, text: message.text },
+        }
     }
 }
 
@@ -239,7 +252,12 @@ fn entry(message: Message, chats: &Chats) -> MessageEntry {
             chat: chats.find(&message.chat_guid).map_or_else(|| message.chat_guid.clone(), chat_title),
             sender: (!message.from_me).then(|| sender_of(&message)),
             text: message.text,
-            attachments: message.attachments.into_iter().filter(|attachment| !attachment.hidden).map(|attachment| attachment.name).collect(),
+            attachments: message
+                .attachments
+                .into_iter()
+                .filter(|attachment| !attachment.hidden)
+                .map(|attachment| attachment.name)
+                .collect(),
             chat_id: message.chat_guid,
         },
     }
@@ -252,7 +270,8 @@ fn name_of(chat: &Chat) -> ChatName {
 /// The value as JSON text too, for clients that do not read structured content.
 fn answer(found: impl Serialize) -> CallToolResult {
     let answer = Answer { notice: NOTICE, found };
-    let mut result = CallToolResult::success(vec![ContentBlock::text(serde_json::to_string(&answer).unwrap_or_default())]);
+    let mut result =
+        CallToolResult::success(vec![ContentBlock::text(serde_json::to_string(&answer).unwrap_or_default())]);
     result.structured_content = serde_json::to_value(&answer).ok();
     result
 }
@@ -268,15 +287,22 @@ fn conversation(chats: &Chats, wanted: &str) -> Result<Vec<String>, Failure> {
     }
     let needle = wanted.trim().to_lowercase();
     let named = |exact: bool| -> Vec<&Chat> {
-        let fits = |name: &str| if exact { name.to_lowercase() == needle } else { name.to_lowercase().contains(&needle) };
-        chats.conversations().filter(|chat| fits(&chat_title(chat)) || (!chat.is_group && fits(&chat.identifier))).collect()
+        let fits =
+            |name: &str| if exact { name.to_lowercase() == needle } else { name.to_lowercase().contains(&needle) };
+        chats
+            .conversations()
+            .filter(|chat| fits(&chat_title(chat)) || (!chat.is_group && fits(&chat.identifier)))
+            .collect()
     };
     let found = Some(named(true)).filter(|found| !found.is_empty()).unwrap_or_else(|| named(false));
     match found.as_slice() {
         [] => Err("No chat has that id or name. list_chats has them all.".into()),
         [one] => Ok(chats.members(&one.guid)),
         several => Err(Failure {
-            error: format!("{} chats fit that name, so use an id. The first of them are under `untrusted`.", several.len()),
+            error: format!(
+                "{} chats fit that name, so use an id. The first of them are under `untrusted`.",
+                several.len()
+            ),
             fitting: Some(Fitting { chats: several.iter().take(10).map(|chat| name_of(chat)).collect() }),
         }),
     }
@@ -345,7 +371,8 @@ impl MessagesMcp {
         let after = chrono::Utc::now().timestamp_millis() - i64::from(minutes) * 60_000;
         let mut found = codes_in(reader.since(after).await?).await;
         look_up(reader, &mut found, Instant::now() + Duration::from_secs(DEFAULT_TIMEOUT)).await;
-        let candidates: Vec<Candidate> = found.into_iter().map(|found| Candidate::new(found, Timing::Uncertain)).collect();
+        let candidates: Vec<Candidate> =
+            found.into_iter().map(|found| Candidate::new(found, Timing::Uncertain)).collect();
         Ok(answer(Candidates { count: candidates.len(), candidates }))
     }
 
@@ -369,7 +396,12 @@ impl MessagesMcp {
         Ok(answer(Place { cursor }))
     }
 
-    async fn read_messages(&self, query: Option<&str>, chat: Option<&str>, limit: Option<usize>) -> Result<CallToolResult, Failure> {
+    async fn read_messages(
+        &self,
+        query: Option<&str>,
+        chat: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<CallToolResult, Failure> {
         let limit = limit_of(limit)?;
         let reader = self.reader().await?;
         let chats = reader.chats().await?;
@@ -419,7 +451,11 @@ impl MessagesMcp {
         output_schema = schema_for_output::<Answer<NewCandidates>>(),
         annotations(read_only_hint = true, open_world_hint = true)
     )]
-    async fn wait_for_code(&self, Parameters(params): Parameters<WaitForCode>, context: RequestContext<RoleServer>) -> CallToolResult {
+    async fn wait_for_code(
+        &self,
+        Parameters(params): Parameters<WaitForCode>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
         tokio::select! {
             result = self.await_code(params) => told(result),
             () = context.ct.cancelled() => told(Err("Cancelled.".into())),

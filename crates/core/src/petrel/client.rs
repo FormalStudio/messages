@@ -16,7 +16,9 @@ use tokio::task::AbortHandle;
 
 use super::map::{downloads, from_kind, to_chat, to_contact, to_message, to_scheduled, to_server_info};
 use super::{Server, describe};
-use crate::attachments::{AttachmentCache, AttachmentSource, TRANSFER_TIMEOUT, avatars_beside, path_string, stream_to, write_square};
+use crate::attachments::{
+    AttachmentCache, AttachmentSource, TRANSFER_TIMEOUT, avatars_beside, path_string, stream_to, write_square,
+};
 use crate::contacts::ContactIndex;
 use crate::dedupe::sha1_hex;
 use crate::model::{Chat, Contact, FocusStatus, Message, Millis, ScheduledMessage, ServerInfo, Service, TapbackKind};
@@ -127,14 +129,17 @@ fn unanswered(error: TransportError) -> TransportError {
 /// nothing about how far it came.
 fn refusal(status: StatusCode, body: &[u8]) -> TransportError {
     match serde_json::from_slice::<proto::Failure>(body) {
-        Ok(proto::Failure { error }) if error.code == ErrorCode::Unauthorized => {
-            TransportError::Server { status: status.as_u16(), message: "The Mac no longer accepts this pairing link.".into() }
-        }
+        Ok(proto::Failure { error }) if error.code == ErrorCode::Unauthorized => TransportError::Server {
+            status: status.as_u16(),
+            message: "The Mac no longer accepts this pairing link.".into(),
+        },
         Ok(proto::Failure { error }) if !matches!(error.code, ErrorCode::Internal | ErrorCode::Unknown) => {
             TransportError::Server { status: status.as_u16(), message: error.message }
         }
         Ok(proto::Failure { error }) => TransportError::Network(error.message),
-        Err(_) if status.is_redirection() => TransportError::Network(format!("The server pointed to another address (status {})", status.as_u16())),
+        Err(_) if status.is_redirection() => {
+            TransportError::Network(format!("The server pointed to another address (status {})", status.as_u16()))
+        }
         Err(_) => TransportError::Network(format!("Request failed (status {})", status.as_u16())),
     }
 }
@@ -159,9 +164,14 @@ impl Inner {
         self.server.request(&self.http, method, path, query).timeout(REQUEST_TIMEOUT)
     }
 
-    pub(super) async fn read<T: DeserializeOwned>(&self, path: &[&str], query: &[(&str, String)]) -> TransportResult<T> {
+    pub(super) async fn read<T: DeserializeOwned>(
+        &self,
+        path: &[&str],
+        query: &[(&str, String)],
+    ) -> TransportResult<T> {
         let bytes = answer(self.request(Method::GET, path, query)).await.map_err(unanswered)?;
-        serde_json::from_slice(&bytes).map_err(|error| TransportError::Server { status: 200, message: unreadable(error) })
+        serde_json::from_slice(&bytes)
+            .map_err(|error| TransportError::Server { status: 200, message: unreadable(error) })
     }
 
     /// A request that changes something. It goes out once, and an error says whether it may have arrived.
@@ -169,16 +179,25 @@ impl Inner {
         answer(self.request(method, path, &[]).timeout(ANSWER_TIMEOUT).json(body)).await
     }
 
-    async fn change_for<T: DeserializeOwned>(&self, method: Method, path: &[&str], body: &impl Serialize) -> TransportResult<T> {
+    async fn change_for<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &[&str],
+        body: &impl Serialize,
+    ) -> TransportResult<T> {
         // A success that cannot be read is a request that worked with its answer lost.
-        serde_json::from_slice(&self.change(method, path, body).await?).map_err(|error| TransportError::Network(unreadable(error)))
+        serde_json::from_slice(&self.change(method, path, body).await?)
+            .map_err(|error| TransportError::Network(unreadable(error)))
     }
 
     pub(super) fn contacts(&self) -> Arc<ContactIndex> {
         self.contacts.read().clone()
     }
 
-    pub(super) async fn map_messages<'a>(&self, raws: impl IntoIterator<Item = &'a proto::Message, IntoIter: Clone>) -> Vec<Message> {
+    pub(super) async fn map_messages<'a>(
+        &self,
+        raws: impl IntoIterator<Item = &'a proto::Message, IntoIter: Clone>,
+    ) -> Vec<Message> {
         let raws = raws.into_iter();
         let paths = self.attachments.resolve(raws.clone().flat_map(downloads).collect()).await;
         let contacts = self.contacts();
@@ -190,7 +209,10 @@ impl Inner {
     }
 
     pub(super) async fn map_chats(self: &Arc<Self>, raws: &[proto::Chat]) -> Vec<Chat> {
-        let paths = self.attachments.resolve(raws.iter().filter_map(|raw| raw.last_message.as_deref()).flat_map(downloads).collect()).await;
+        let paths = self
+            .attachments
+            .resolve(raws.iter().filter_map(|raw| raw.last_message.as_deref()).flat_map(downloads).collect())
+            .await;
         let contacts = self.contacts();
         let mut chats = Vec::with_capacity(raws.len());
         let mut missing = Vec::new();
@@ -223,7 +245,9 @@ impl Inner {
         let fetch = |(chat_guid, photo, name): (String, String, String)| {
             let inner = self.clone();
             async move {
-                if let Some(icon) = inner.fetch_picture(&["attachments", &photo], &[("as", "web".to_owned())], &name).await {
+                if let Some(icon) =
+                    inner.fetch_picture(&["attachments", &photo], &[("as", "web".to_owned())], &name).await
+                {
                     inner.emit(TransportEvent::ChatIcon { chat_guid, icon });
                 }
             }
@@ -261,7 +285,8 @@ impl Inner {
         if !status.is_success() {
             return Err(refusal(status, &bytes));
         }
-        let raw: Vec<proto::Contact> = serde_json::from_slice(&bytes).map_err(|error| TransportError::Server { status: 200, message: unreadable(error) })?;
+        let raw: Vec<proto::Contact> = serde_json::from_slice(&bytes)
+            .map_err(|error| TransportError::Server { status: 200, message: unreadable(error) })?;
         *book = version;
         if raw.is_empty() && !self.contacts().is_empty() {
             tracing::warn!("Petrel: the Mac has no contacts, keeping the last ones");
@@ -311,7 +336,9 @@ impl Inner {
         match send.state {
             SendState::Sent { message } => Ok(Message { temp_guid: Some(send.id), ..self.map_message(&message).await }),
             SendState::Queued | SendState::Handed => Err(TransportError::Queued("The Mac is still sending it".into())),
-            SendState::Failed { reached: proto::Reached::No, reason } => Err(TransportError::Server { status: 502, message: reason }),
+            SendState::Failed { reached: proto::Reached::No, reason } => {
+                Err(TransportError::Server { status: 502, message: reason })
+            }
             SendState::Failed { reached: proto::Reached::Unknown, reason } => Err(TransportError::Unconfirmed(reason)),
         }
     }
@@ -328,7 +355,9 @@ impl Inner {
             Err(TransportError::Server { status: 404, .. }) if now_ms() - written >= REMEMBERED => {
                 return Err(TransportError::Network("The server may have forgotten this message by now".into()));
             }
-            Err(TransportError::Server { status: 404, .. }) => self.change_for(Method::DELETE, &["sends", id], &()).await,
+            Err(TransportError::Server { status: 404, .. }) => {
+                self.change_for(Method::DELETE, &["sends", id], &()).await
+            }
             known => known,
         }
         .map_err(nobody_said)?;
@@ -344,11 +373,19 @@ impl Inner {
     }
 
     /// `part` or the first one that `wanted` takes.
-    async fn part_of(&self, message_guid: &str, part: Option<u32>, wanted: fn(&Part) -> Option<u32>) -> TransportResult<u32> {
+    async fn part_of(
+        &self,
+        message_guid: &str,
+        part: Option<u32>,
+        wanted: fn(&Part) -> Option<u32>,
+    ) -> TransportResult<u32> {
         if let Some(part) = part {
             return Ok(part);
         }
-        let message: proto::Message = self.read(&["messages", message_guid], &[]).await.map_err(|error| TransportError::Unsent(error.to_string()))?;
+        let message: proto::Message = self
+            .read(&["messages", message_guid], &[])
+            .await
+            .map_err(|error| TransportError::Unsent(error.to_string()))?;
         Ok(message.parts.iter().find_map(wanted).unwrap_or(0))
     }
 
@@ -361,7 +398,8 @@ impl Inner {
 impl AttachmentSource for Inner {
     async fn download(&self, guid: &str, original: bool, target: &Path, progress: &OnProgress) -> TransportResult<()> {
         let form = if original { "original" } else { "web" };
-        let request = self.request(Method::GET, &["attachments", guid], &[("as", form.to_owned())]).timeout(TRANSFER_TIMEOUT);
+        let request =
+            self.request(Method::GET, &["attachments", guid], &[("as", form.to_owned())]).timeout(TRANSFER_TIMEOUT);
         let response = request.send().await.map_err(lost).map_err(unanswered)?;
         let status = response.status();
         if !status.is_success() {
@@ -381,7 +419,8 @@ fn new_id() -> String {
 
 /// The server makes a path on the Mac of it, and refuses a name that cannot be one.
 fn file_name(name: &str) -> String {
-    let mut safe: String = name.chars().map(|c| if matches!(c, '/' | '\\' | ':') || c.is_control() { '-' } else { c }).collect();
+    let mut safe: String =
+        name.chars().map(|c| if matches!(c, '/' | '\\' | ':') || c.is_control() { '-' } else { c }).collect();
     if safe.starts_with('.') {
         safe.replace_range(..1, "_");
     }
@@ -401,7 +440,11 @@ pub struct PetrelTransport {
 
 impl PetrelTransport {
     pub fn new(options: PetrelOptions) -> reqwest::Result<Self> {
-        let pictures = Pictures { dir: avatars_beside(&options.attachments_dir), here: tokio::sync::OnceCell::new(), asked: Mutex::default() };
+        let pictures = Pictures {
+            dir: avatars_beside(&options.attachments_dir),
+            here: tokio::sync::OnceCell::new(),
+            asked: Mutex::default(),
+        };
         Ok(Self {
             inner: Arc::new(Inner {
                 http: options.server.http()?,
@@ -462,7 +505,10 @@ impl Transport for PetrelTransport {
                 Ok(info)
             }
             Err(error) => {
-                inner.emit(TransportEvent::Connection { status: ConnectionStatus::Offline, error: Some(error.to_string()) });
+                inner.emit(TransportEvent::Connection {
+                    status: ConnectionStatus::Offline,
+                    error: Some(error.to_string()),
+                });
                 Err(error)
             }
         }
@@ -539,7 +585,8 @@ impl Transport for PetrelTransport {
             Some(AttachmentFilter::File) => Some("file"),
             None => filters.links.then_some("link"),
         };
-        let from: Vec<&str> = filters.senders.iter().map(String::as_str).chain(filters.from_me.then_some("me")).collect();
+        let from: Vec<&str> =
+            filters.senders.iter().map(String::as_str).chain(filters.from_me.then_some("me")).collect();
         let mut asked = vec![("q", query.to_owned()), ("limit", limit.to_string())];
         asked.extend(has.map(|has| ("has", has.to_owned())));
         asked.extend((!from.is_empty()).then(|| ("from", from.join(","))));
@@ -577,7 +624,13 @@ impl Transport for PetrelTransport {
         self.inner.refresh_contacts().await
     }
 
-    async fn send_text(&self, _: Cleared, chat_guid: &str, text: &str, options: SendTextOptions) -> TransportResult<Message> {
+    async fn send_text(
+        &self,
+        _: Cleared,
+        chat_guid: &str,
+        text: &str,
+        options: SendTextOptions,
+    ) -> TransportResult<Message> {
         if options.effect.is_some() {
             return unavailable("send a message with an effect");
         }
@@ -595,14 +648,25 @@ impl Transport for PetrelTransport {
         Upload::read(&fitted).await.map_err(|error| TransportError::Unsent(error.to_string()))
     }
 
-    async fn send_attachment(&self, _: Cleared, chat_guid: &str, upload: Upload, options: SendAttachmentOptions) -> TransportResult<Message> {
+    async fn send_attachment(
+        &self,
+        _: Cleared,
+        chat_guid: &str,
+        upload: Upload,
+        options: SendAttachmentOptions,
+    ) -> TransportResult<Message> {
         let id = options.temp_guid.unwrap_or_else(new_id);
         let name = options.name.or_else(|| Some(upload.path.file_name()?.to_string_lossy().into_owned()));
         // The file alone sends nothing.
         answer(self.inner.request(Method::PUT, &["uploads", &id], &[]).timeout(UPLOAD_TIMEOUT).body(upload.bytes))
             .await
             .map_err(|error| TransportError::Unsent(error.to_string()))?;
-        let body = proto::NewMessage { id: id.clone(), upload: Some(id), name: name.as_deref().map(file_name), ..Default::default() };
+        let body = proto::NewMessage {
+            id: id.clone(),
+            upload: Some(id),
+            name: name.as_deref().map(file_name),
+            ..Default::default()
+        };
         self.inner.send(&["chats", chat_guid, "messages"], &body).await
     }
 
@@ -610,17 +674,30 @@ impl Transport for PetrelTransport {
         self.inner.send_outcome(temp_guid, epoch, written).await
     }
 
-    async fn attachment_path(&self, attachment_guid: &str, options: AttachmentPathOptions, progress: OnProgress) -> TransportResult<PathBuf> {
+    async fn attachment_path(
+        &self,
+        attachment_guid: &str,
+        options: AttachmentPathOptions,
+        progress: OnProgress,
+    ) -> TransportResult<PathBuf> {
         self.inner.attachments.fetch(self.inner.clone(), attachment_guid, options, progress).await
     }
 
-    async fn create_chat(&self, _: Cleared, addresses: &[String], first_message: &str, _service: Option<Service>) -> TransportResult<Chat> {
+    async fn create_chat(
+        &self,
+        _: Cleared,
+        addresses: &[String],
+        first_message: &str,
+        _service: Option<Service>,
+    ) -> TransportResult<Chat> {
         let (id, written) = (new_id(), now_ms());
         let epoch = self.inner.reached.lock().as_ref().map(|point| point.epoch.clone());
         let body = proto::NewChat { id: id.clone(), addresses: addresses.to_vec(), text: first_message.to_owned() };
         let mut sent = self.inner.send(&["chats"], &body).await;
         let end = tokio::time::Instant::now() + SEND_TEXT_TIMEOUT;
-        while matches!(sent, Err(TransportError::Queued(_) | TransportError::Network(_))) && tokio::time::Instant::now() < end {
+        while matches!(sent, Err(TransportError::Queued(_) | TransportError::Network(_)))
+            && tokio::time::Instant::now() < end
+        {
             tokio::time::sleep(ASK_AGAIN).await;
             sent = self.inner.send_outcome(&id, epoch.as_deref(), written).await;
         }
@@ -636,7 +713,13 @@ impl Transport for PetrelTransport {
         self.inner.change(Method::DELETE, &["chats", chat_guid], &()).await.map(drop)
     }
 
-    async fn schedule_text(&self, _: Cleared, chat_guid: &str, text: &str, send_at: Millis) -> TransportResult<ScheduledMessage> {
+    async fn schedule_text(
+        &self,
+        _: Cleared,
+        chat_guid: &str,
+        text: &str,
+        send_at: Millis,
+    ) -> TransportResult<ScheduledMessage> {
         let entry = proto::Scheduled { id: new_id(), chat: chat_guid.to_owned(), text: text.to_owned(), at: send_at };
         self.inner.change_for(Method::POST, &["scheduled"], &entry).await.map(to_scheduled)
     }
@@ -650,9 +733,17 @@ impl Transport for PetrelTransport {
         self.inner.change(Method::DELETE, &["scheduled", id], &()).await.map(drop)
     }
 
-    async fn react(&self, _: Cleared, _chat_guid: &str, message_guid: &str, kind: TapbackKind, options: ReactOptions) -> TransportResult<()> {
+    async fn react(
+        &self,
+        _: Cleared,
+        _chat_guid: &str,
+        message_guid: &str,
+        kind: TapbackKind,
+        options: ReactOptions,
+    ) -> TransportResult<()> {
         let emoji = options.emoji.filter(|_| kind == TapbackKind::Emoji);
-        let body = proto::React { kind: from_kind(kind), emoji, part: options.part_index.unwrap_or(0), on: !options.remove };
+        let body =
+            proto::React { kind: from_kind(kind), emoji, part: options.part_index.unwrap_or(0), on: !options.remove };
         self.inner.change(Method::POST, &["messages", message_guid, "reaction"], &body).await.map(drop)
     }
 
@@ -664,19 +755,40 @@ impl Transport for PetrelTransport {
         self.inner.change(Method::POST, &["chats", chat_guid, "read"], &proto::MarkRead { read: false }).await.map(drop)
     }
 
-    async fn edit_message(&self, _: Cleared, _chat_guid: &str, message_guid: &str, text: &str, options: EditOptions) -> TransportResult<Message> {
+    async fn edit_message(
+        &self,
+        _: Cleared,
+        _chat_guid: &str,
+        message_guid: &str,
+        text: &str,
+        options: EditOptions,
+    ) -> TransportResult<Message> {
         let text_part = |part: &Part| if let Part::Text { index, .. } = part { Some(*index) } else { None };
         let part = self.inner.part_of(message_guid, options.part_index, text_part).await?;
-        let edited: proto::Message = self.inner.change_for(Method::POST, &["messages", message_guid, "edit"], &proto::Edit { part, text: text.to_owned() }).await?;
+        let edited: proto::Message = self
+            .inner
+            .change_for(Method::POST, &["messages", message_guid, "edit"], &proto::Edit { part, text: text.to_owned() })
+            .await?;
         Ok(self.inner.map_message(&edited).await)
     }
 
     /// The server takes one part back at a time.
-    async fn unsend_message(&self, _: Cleared, _chat_guid: &str, message_guid: &str, part_index: Option<u32>) -> TransportResult<()> {
-        let there = |part: &Part| if let Part::Text { index, .. } | Part::Attachment { index, .. } = part { Some(*index) } else { None };
+    async fn unsend_message(
+        &self,
+        _: Cleared,
+        _chat_guid: &str,
+        message_guid: &str,
+        part_index: Option<u32>,
+    ) -> TransportResult<()> {
+        let there = |part: &Part| {
+            if let Part::Text { index, .. } | Part::Attachment { index, .. } = part { Some(*index) } else { None }
+        };
         let mut part = self.inner.part_of(message_guid, part_index, there).await?;
         loop {
-            let left: proto::Message = self.inner.change_for(Method::POST, &["messages", message_guid, "unsend"], &proto::Unsend { part }).await?;
+            let left: proto::Message = self
+                .inner
+                .change_for(Method::POST, &["messages", message_guid, "unsend"], &proto::Unsend { part })
+                .await?;
             match left.parts.iter().filter_map(there).find(|next| *next != part) {
                 Some(next) if part_index.is_none() => part = next,
                 _ => return Ok(()),
@@ -685,11 +797,17 @@ impl Transport for PetrelTransport {
     }
 
     async fn rename_group(&self, _: Cleared, chat_guid: &str, name: &str) -> TransportResult<()> {
-        self.inner.change(Method::PUT, &["chats", chat_guid, "name"], &proto::Rename { name: name.to_owned() }).await.map(drop)
+        self.inner
+            .change(Method::PUT, &["chats", chat_guid, "name"], &proto::Rename { name: name.to_owned() })
+            .await
+            .map(drop)
     }
 
     async fn add_participant(&self, _: Cleared, chat_guid: &str, address: &str) -> TransportResult<()> {
-        self.inner.change(Method::POST, &["chats", chat_guid, "members"], &proto::Member { address: address.to_owned() }).await.map(drop)
+        self.inner
+            .change(Method::POST, &["chats", chat_guid, "members"], &proto::Member { address: address.to_owned() })
+            .await
+            .map(drop)
     }
 
     async fn remove_participant(&self, _: Cleared, chat_guid: &str, address: &str) -> TransportResult<()> {

@@ -62,7 +62,10 @@ pattern!(
     OFFER,
     r"(?i)\d\s?%|\b(?:off|discount|coupon|sale|save|checkout|descuento|dto|cup[oó]n|ahorra|oferta|rebajas|gratis|korting|actie|bespaar|win|gana|points?|puntos|punten|prize|premio|prijs|(?:for|a) free)\b"
 );
-pattern!(FOR_LOGIN, r"(?i)verif|\b(?:one-time|otp|2fa|security|log-?in|sign-?in|passcode|authenti\w+)\b|segurid|acceso|autentic|confirmaci|un solo uso|beveilig|inlog|toegang|eenmalig");
+pattern!(
+    FOR_LOGIN,
+    r"(?i)verif|\b(?:one-time|otp|2fa|security|log-?in|sign-?in|passcode|authenti\w+)\b|segurid|acceso|autentic|confirmaci|un solo uso|beveilig|inlog|toegang|eenmalig"
+);
 
 // Doors and parcels have codes too, and so do orders. A code in a message about one is for that,
 // unless it says that it is for a login. "Access" and "security" do not say so: doors have those.
@@ -133,13 +136,21 @@ static NAMED_BEFORE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// "your order is", "saldo:": the number after it is that and not the code spoken of before.
-static OTHER_SUBJECT: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"(?ix)\b{OTHER_NOUN}(?:\s+(?:number|n[uú]mero|nummer|nr|no|id))?\W+(?:(?:is|es|are|son)\W+)?$")));
+static OTHER_SUBJECT: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(r"(?ix)\b{OTHER_NOUN}(?:\s+(?:number|n[uú]mero|nummer|nr|no|id))?\W+(?:(?:is|es|are|son)\W+)?$"))
+});
 /// "for your order is": the noun belongs to the code.
-static OF_THE_CODE: LazyLock<Regex> =
-    LazyLock::new(|| re(&format!(r"(?ix)\b(?:for|of|to|para|de|del|voor|van)\s+(?:[\w'-]+\s+){{0,3}}{OTHER_NOUN}(?:\s+(?:is|es)\b|\W)\W*$")));
+static OF_THE_CODE: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(
+        r"(?ix)\b(?:for|of|to|para|de|del|voor|van)\s+(?:[\w'-]+\s+){{0,3}}{OTHER_NOUN}(?:\s+(?:is|es)\b|\W)\W*$"
+    ))
+});
 
 // Between the word and the number, when nothing else is.
-pattern!(ONLY_JOINS, r#"(?i)^[\s:=#*"'“”«»<>()\[\]\p{Pd}]*(?:(?:is|es|are|son|luidt|number|n[uú]mero|nummer|sms|n[ºo°])[\s:=#*"'“”«»<>()\[\]\p{Pd}]+)*$"#);
+pattern!(
+    ONLY_JOINS,
+    r#"(?i)^[\s:=#*"'“”«»<>()\[\]\p{Pd}]*(?:(?:is|es|are|son|luidt|number|n[uú]mero|nummer|sms|n[ºo°])[\s:=#*"'“”«»<>()\[\]\p{Pd}]+)*$"#
+);
 pattern!(JOINED, r#"(?i)(?:[:=]|\b(?:is|es|luidt|zijn|are|son))[\s#*"'“”«»<>()\[\]]*$"#);
 // "expires at:", "sent to:", "changed:".
 pattern!(
@@ -155,7 +166,9 @@ pattern!(
     r#"(?i)^[*"'”»)\]]*\s*(?:(?:is|es|=|\p{Pd})\s+(?:the|your|a|an|tu|su|el|la|un|una|je|jouw|uw|de|het|een)\s+|(?:as|como|als)\s+(?:(?:the|your|a|an|tu|su|el|la|je|jouw|uw|de|het|een)\s+)?)(?:[\w'’.&+-]+\s+){0,4}$"#
 );
 static OTHER_WORDS: LazyLock<Regex> = LazyLock::new(|| {
-    re(&format!(r"(?ix)\b(?:{OTHER_NOUN}|for|with|of|to|in|on|and|or|but|not|para|con|del|por|y|o|voor|met|van|om|niet|last|old|previous|expired|anterior|[uú]ltim[ao]|vorige|oude|laatste)\b"))
+    re(&format!(
+        r"(?ix)\b(?:{OTHER_NOUN}|for|with|of|to|in|on|and|or|but|not|para|con|del|por|y|o|voor|met|van|om|niet|last|old|previous|expired|anterior|[uú]ltim[ao]|vorige|oude|laatste)\b"
+    ))
 });
 
 /// How surely the words around it make a number the code.
@@ -189,17 +202,22 @@ fn token(written: &str) -> Option<String> {
     let groups: Vec<&str> = written.split(['-', ' ', '\u{a0}']).collect();
     let all = groups.concat();
     let digits = all.bytes().filter(u8::is_ascii_digit).count();
-    let one_mark = written.chars().filter(|c| !c.is_ascii_alphanumeric()).collect::<std::collections::HashSet<_>>().len() <= 1;
+    let one_mark =
+        written.chars().filter(|c| !c.is_ascii_alphanumeric()).collect::<std::collections::HashSet<_>>().len() <= 1;
     if digits == 0 || !one_mark || !all.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return None;
     }
     if digits == all.len() {
-        let grouped = groups.len() == 1 || (groups.len() <= 4 && groups.iter().all(|group| (2..=4).contains(&group.len())));
+        let grouped =
+            groups.len() == 1 || (groups.len() <= 4 && groups.iter().all(|group| (2..=4).contains(&group.len())));
         return (grouped && (4..=8).contains(&all.len())).then_some(all);
     }
     match groups.as_slice() {
         [one] => (4..=10).contains(&one.len()).then_some(all),
-        [first, second] if [first, second].iter().all(|group| (3..=6).contains(&group.len())) && !all.bytes().any(|b| b.is_ascii_lowercase()) => {
+        [first, second]
+            if [first, second].iter().all(|group| (3..=6).contains(&group.len()))
+                && !all.bytes().any(|b| b.is_ascii_lowercase()) =>
+        {
             // A dash is part of what the site shows. A space only makes it easier to read, and
             // can as well stand between a code and a word, unless both look like half of one.
             if written.contains('-') {
@@ -240,7 +258,10 @@ fn candidates(text: &str) -> Vec<Candidate> {
         let (last, next) = (before.next(), after.next());
         // `code:1234` and `code=1234` are only written tight.
         let tight = matches!(last, Some(':' | '='));
-        word(last) || word(next) || (mark(last) && before.next().is_some_and(|c| if tight { c.is_numeric() } else { c.is_alphanumeric() })) || (mark(next) && word(after.next()))
+        word(last)
+            || word(next)
+            || (mark(last) && before.next().is_some_and(|c| if tight { c.is_numeric() } else { c.is_alphanumeric() }))
+            || (mark(next) && word(after.next()))
     };
     for letters in LETTERS.find_iter(text) {
         let written = letters.as_str();
@@ -278,13 +299,16 @@ fn tie(text: &str, one: &Candidate, words: &[Range<usize>]) -> Option<Tie> {
             if one.named {
                 return None;
             }
-            let other = CLAUSE_END.is_match(gap) || OTHER_VERB.is_match(gap) || (OTHER_SUBJECT.is_match(gap) && !OF_THE_CODE.is_match(gap));
+            let other = CLAUSE_END.is_match(gap)
+                || OTHER_VERB.is_match(gap)
+                || (OTHER_SUBJECT.is_match(gap) && !OF_THE_CODE.is_match(gap));
             return (JOINED.is_match(gap) && !other).then_some(Tie::Said);
         }
         let gap = text.get(one.at.end..word.start)?;
         (!one.named && NAMES_IT.is_match(gap) && !OTHER_WORDS.is_match(gap)).then_some(Tie::Said)
     };
-    let to_login = (ENTER.is_match(&text[..one.at.start]) && TO_LOG_IN.is_match(after) && !PLACE.is_match(text)).then_some(Tie::Said);
+    let to_login = (ENTER.is_match(&text[..one.at.start]) && TO_LOG_IN.is_match(after) && !PLACE.is_match(text))
+        .then_some(Tie::Said);
     words.iter().filter_map(to_word).chain(to_login).max()
 }
 
@@ -295,7 +319,8 @@ fn for_something_else(text: &str, one: &Candidate) -> bool {
     let end = CLAUSE_END.find(&text[one.at.end..]).map_or(text.len(), |end| one.at.end + end.start());
     let sentence = SENTENCE_END.find(&text[one.at.end..]).map_or(text.len(), |end| one.at.end + end.start());
     let clause = blank(&text[start..end], &IN_ORDER_TO);
-    (PLACE.is_match(text) || ORDER.is_match(&clause) || YEAR.is_match(&one.code)) && !FOR_LOGIN_ONLY.is_match(&text[start..sentence])
+    (PLACE.is_match(text) || ORDER.is_match(&clause) || YEAR.is_match(&one.code))
+        && !FOR_LOGIN_ONLY.is_match(&text[start..sentence])
 }
 
 /// Longer than any text message a service sends. More is someone's story, and slow to read.
@@ -326,8 +351,13 @@ pub fn find(text: &str) -> Option<String> {
         let before = text[..word.start].char_indices().rev().nth(24).map_or(0, |(at, _)| at);
         FOR_LOGIN.is_match(&text[before..word.end])
     };
-    let words: Vec<Range<usize>> = KEYWORD.find_iter(&text).map(|word| word.range()).filter(|word| !offer || for_login(word)).collect();
-    let tied: Vec<(Tie, Candidate)> = candidates(&text).into_iter().filter(|one| !for_something_else(&text, one)).filter_map(|one| Some((tie(&text, &one, &words)?, one))).collect();
+    let words: Vec<Range<usize>> =
+        KEYWORD.find_iter(&text).map(|word| word.range()).filter(|word| !offer || for_login(word)).collect();
+    let tied: Vec<(Tie, Candidate)> = candidates(&text)
+        .into_iter()
+        .filter(|one| !for_something_else(&text, one))
+        .filter_map(|one| Some((tie(&text, &one, &words)?, one)))
+        .collect();
     let surest = tied.iter().map(|(tie, _)| *tie).max()?;
     let mut best = tied.into_iter().filter(|(tie, _)| *tie == surest).map(|(_, one)| one.code);
     let code = best.next()?;

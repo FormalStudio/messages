@@ -320,8 +320,16 @@ mod tests {
 
     #[test]
     fn a_group_event_names_who_did_it_and_who_it_was_about() {
-        let person = |name: &str| Some(messages_core::Handle { address: name.into(), service: Service::IMessage, name: Some(name.into()), avatar: None });
-        let text = |event| event_text(&message("", 0, |m| (m.sender, m.group_event) = (person("Alex"), Some(event)))).unwrap();
+        let person = |name: &str| {
+            Some(messages_core::Handle {
+                address: name.into(),
+                service: Service::IMessage,
+                name: Some(name.into()),
+                avatar: None,
+            })
+        };
+        let text =
+            |event| event_text(&message("", 0, |m| (m.sender, m.group_event) = (person("Alex"), Some(event)))).unwrap();
         assert_eq!(text(GroupEvent::Join { who: person("Casey") }), "Alex added Casey.");
         assert_eq!(text(GroupEvent::Join { who: None }), "Alex added someone.");
         assert_eq!(text(GroupEvent::Remove { who: person("Casey") }), "Alex removed Casey.");
@@ -370,7 +378,10 @@ mod tests {
             rows.iter().map(|r| r.position).collect::<Vec<_>>(),
             vec![Position::First, Position::Middle, Position::Last, Position::Single, Position::Single]
         );
-        assert!(rows.iter().map(|r| r.position.ends_run()).eq([false, false, true, true, true]), "only a run's last bubble has a tail");
+        assert!(
+            rows.iter().map(|r| r.position.ends_run()).eq([false, false, true, true, true]),
+            "only a run's last bubble has a tail"
+        );
     }
 
     #[test]
@@ -421,8 +432,14 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(receipts[0], Some(Receipt { text: "Not sent: this looks like another Mac or Apple Account".into(), failed: true }));
-        assert_eq!(receipts[1], Some(Receipt { text: "Not confirmed. It may already have arrived.".into(), failed: false }));
+        assert_eq!(
+            receipts[0],
+            Some(Receipt { text: "Not sent: this looks like another Mac or Apple Account".into(), failed: true })
+        );
+        assert_eq!(
+            receipts[1],
+            Some(Receipt { text: "Not confirmed. It may already have arrived.".into(), failed: false })
+        );
         assert_eq!(receipts[2], Some(Receipt { text: "Waiting for connection\u{2026}".into(), failed: false }));
     }
 

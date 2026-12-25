@@ -152,7 +152,10 @@ impl MacAgentClient {
     }
 
     fn endpoint(&self, pathname: &str) -> String {
-        url::Url::parse(&self.config.url).and_then(|base| base.join(pathname)).map(|u| u.to_string()).unwrap_or_else(|_| format!("{}{pathname}", self.config.url))
+        url::Url::parse(&self.config.url)
+            .and_then(|base| base.join(pathname))
+            .map(|u| u.to_string())
+            .unwrap_or_else(|_| format!("{}{pathname}", self.config.url))
     }
 
     async fn get_json<T: serde::de::DeserializeOwned>(&self, pathname: &str, authed: bool) -> Result<T, AgentError> {
@@ -214,7 +217,11 @@ impl MacAgentClient {
             while let Some(end) = buffer.windows(2).position(|w| w == b"\n\n") {
                 let message: Vec<u8> = buffer.drain(..end + 2).collect();
                 let message = String::from_utf8_lossy(&message[..message.len() - 2]).into_owned();
-                let data: String = message.lines().filter(|line| line.starts_with("data:")).map(|line| line["data:".len()..].trim()).collect();
+                let data: String = message
+                    .lines()
+                    .filter(|line| line.starts_with("data:"))
+                    .map(|line| line["data:".len()..].trim())
+                    .collect();
                 if data.is_empty() {
                     continue;
                 }
@@ -234,12 +241,22 @@ impl MacAgentClient {
     /// `GET /findmy/snapshot`, saved as `dir/<rounded request>.png` and reused for a day.
     pub async fn find_my_snapshot(&self, request: &MapSnapshotRequest, dir: &Path) -> Result<PathBuf, AgentError> {
         let target = dir.join(request.file_name());
-        let fresh = tokio::fs::metadata(&target).await.ok().and_then(|meta| meta.modified().ok()).is_some_and(|modified| SystemTime::now().duration_since(modified).is_ok_and(|age| age < SNAPSHOT_MAX_AGE));
+        let fresh =
+            tokio::fs::metadata(&target).await.ok().and_then(|meta| meta.modified().ok()).is_some_and(|modified| {
+                SystemTime::now().duration_since(modified).is_ok_and(|age| age < SNAPSHOT_MAX_AGE)
+            });
         if fresh {
             return Ok(target);
         }
         let url = format!("{}?{}", self.endpoint("/findmy/snapshot"), request.query());
-        let response = self.http.get(&url).timeout(SNAPSHOT_TIMEOUT).bearer_auth(&self.config.token).send().await.map_err(|error| AgentError::Http(error.to_string()))?;
+        let response = self
+            .http
+            .get(&url)
+            .timeout(SNAPSHOT_TIMEOUT)
+            .bearer_auth(&self.config.token)
+            .send()
+            .await
+            .map_err(|error| AgentError::Http(error.to_string()))?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Err(AgentError::SnapshotUnsupported);
         }
@@ -259,14 +276,26 @@ impl MacAgentClient {
     }
 
     /// `PUT /prefs` with `{chats, gifs}`; answers the merged set plus the Mac's own pins.
-    pub async fn sync_prefs(&self, chats: &HashMap<String, ChatPrefs>, gifs: &HashMap<String, GifFavorite>) -> Result<SharedPrefs, AgentError> {
+    pub async fn sync_prefs(
+        &self,
+        chats: &HashMap<String, ChatPrefs>,
+        gifs: &HashMap<String, GifFavorite>,
+    ) -> Result<SharedPrefs, AgentError> {
         #[derive(Serialize)]
         struct Body<'a> {
             chats: &'a HashMap<String, ChatPrefs>,
             gifs: &'a HashMap<String, GifFavorite>,
         }
         let url = self.endpoint("/prefs");
-        let response = self.http.put(&url).timeout(TIMEOUT).bearer_auth(&self.config.token).json(&Body { chats, gifs }).send().await.map_err(|error| AgentError::Http(error.to_string()))?;
+        let response = self
+            .http
+            .put(&url)
+            .timeout(TIMEOUT)
+            .bearer_auth(&self.config.token)
+            .json(&Body { chats, gifs })
+            .send()
+            .await
+            .map_err(|error| AgentError::Http(error.to_string()))?;
         if !response.status().is_success() {
             return Err(AgentError::Http(format!("agent: {url} returned {}", response.status().as_u16())));
         }
@@ -308,7 +337,9 @@ mod tests {
                 503 => "Service Unavailable",
                 _ => "OK",
             };
-            let header = format!("HTTP/1.1 {status} {status_text}\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n");
+            let header = format!(
+                "HTTP/1.1 {status} {status_text}\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n"
+            );
             let _ = socket.write_all(header.as_bytes()).await;
             for chunk in chunks {
                 let framed = format!("{:x}\r\n{chunk}\r\n", chunk.len());
@@ -397,7 +428,10 @@ mod tests {
             if let Ok(n) = socket.read(&mut buf).await {
                 seen.lock().await.extend_from_slice(&buf[..n]);
             }
-            let header = format!("HTTP/1.1 {status} X\r\ncontent-type: image/png\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+            let header = format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: image/png\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
             let _ = socket.write_all(header.as_bytes()).await;
             let _ = socket.write_all(body).await;
         });
@@ -405,7 +439,15 @@ mod tests {
     }
 
     fn snapshot_request() -> MapSnapshotRequest {
-        MapSnapshotRequest { latitude: 37.795512, longitude: -122.39371, width: 248, height: 160, scale: 2, dark: true, span: 1500 }
+        MapSnapshotRequest {
+            latitude: 37.795512,
+            longitude: -122.39371,
+            width: 248,
+            height: 160,
+            scale: 2,
+            dark: true,
+            span: 1500,
+        }
     }
 
     #[tokio::test]
@@ -418,7 +460,10 @@ mod tests {
         assert_eq!(path, dir.join(snapshot_request().file_name()));
         assert_eq!(std::fs::read(&path).unwrap(), b"\x89PNG fake");
         let request = String::from_utf8_lossy(&seen.lock().await).to_lowercase();
-        assert!(request.starts_with("get /findmy/snapshot?lat=37.79551&lon=-122.39371&w=248&h=160&scale=2&dark=1&span=1500 "));
+        assert!(
+            request
+                .starts_with("get /findmy/snapshot?lat=37.79551&lon=-122.39371&w=248&h=160&scale=2&dark=1&span=1500 ")
+        );
         assert!(request.contains("authorization: bearer tok"));
         // The server answers one connection only, so a second fetch has to come from disk.
         assert_eq!(agent.find_my_snapshot(&snapshot_request(), dir.as_path()).await.unwrap(), path);
@@ -428,7 +473,10 @@ mod tests {
     async fn tells_an_agent_without_snapshots_apart_from_a_failed_render() {
         let dir = crate::testing::temp_dir("snapshot");
         let base = png_server(404, b"{}", Arc::new(AsyncMutex::new(Vec::new()))).await;
-        assert!(matches!(client(base).find_my_snapshot(&snapshot_request(), dir.as_path()).await, Err(AgentError::SnapshotUnsupported)));
+        assert!(matches!(
+            client(base).find_my_snapshot(&snapshot_request(), dir.as_path()).await,
+            Err(AgentError::SnapshotUnsupported)
+        ));
         let base = png_server(503, b"{}", Arc::new(AsyncMutex::new(Vec::new()))).await;
         let error = client(base).find_my_snapshot(&snapshot_request(), dir.as_path()).await.unwrap_err();
         assert!(error.to_string().contains("503"));
@@ -456,13 +504,25 @@ mod tests {
 
     #[test]
     fn a_mac_pin_newer_than_the_local_unpin_wins() {
-        let prefs = ChatPrefs { pinned: Some(false), pinned_at: Some(100), mac_pinned: Some(true), mac_pinned_at: Some(200), ..Default::default() };
+        let prefs = ChatPrefs {
+            pinned: Some(false),
+            pinned_at: Some(100),
+            mac_pinned: Some(true),
+            mac_pinned_at: Some(200),
+            ..Default::default()
+        };
         assert!(is_pinned(Some(&prefs)));
     }
 
     #[test]
     fn a_local_unpin_after_the_mac_pin_wins() {
-        let prefs = ChatPrefs { pinned: Some(false), pinned_at: Some(200), mac_pinned: Some(true), mac_pinned_at: Some(100), ..Default::default() };
+        let prefs = ChatPrefs {
+            pinned: Some(false),
+            pinned_at: Some(200),
+            mac_pinned: Some(true),
+            mac_pinned_at: Some(100),
+            ..Default::default()
+        };
         assert!(!is_pinned(Some(&prefs)));
     }
 }

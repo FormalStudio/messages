@@ -20,7 +20,10 @@ const HOUR: Millis = 3_600_000;
 
 fn transport(link: &str) -> Arc<PetrelTransport> {
     let server = Server::new(link, "").unwrap();
-    Arc::new(PetrelTransport::new(PetrelOptions { server, attachments_dir: temp_dir("petrel").join("attachments") }).unwrap())
+    Arc::new(
+        PetrelTransport::new(PetrelOptions { server, attachments_dir: temp_dir("petrel").join("attachments") })
+            .unwrap(),
+    )
 }
 
 /// One chat, `a`, with three messages an hour apart.
@@ -30,7 +33,10 @@ async fn petrel() -> Petrel {
         let mut world = petrel.world.lock();
         world.chats.push(fake::chat("a"));
         for (index, guid) in ["one", "two", "three"].into_iter().enumerate() {
-            world.store(proto::Message { read_at: Some(now_ms()), ..fake::message(guid, "a", guid, now_ms() - (5 - index as Millis) * HOUR) });
+            world.store(proto::Message {
+                read_at: Some(now_ms()),
+                ..fake::message(guid, "a", guid, now_ms() - (5 - index as Millis) * HOUR)
+            });
         }
     }
     petrel
@@ -47,10 +53,16 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 /// The events up to the one `last` takes.
-async fn told(events: &mut mpsc::UnboundedReceiver<TransportEvent>, last: impl Fn(&TransportEvent) -> bool) -> Vec<TransportEvent> {
+async fn told(
+    events: &mut mpsc::UnboundedReceiver<TransportEvent>,
+    last: impl Fn(&TransportEvent) -> bool,
+) -> Vec<TransportEvent> {
     let mut seen = Vec::new();
     loop {
-        let event = tokio::time::timeout(Duration::from_secs(10), events.recv()).await.unwrap_or_else(|_| panic!("never came, after {seen:?}")).unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(10), events.recv())
+            .await
+            .unwrap_or_else(|_| panic!("never came, after {seen:?}"))
+            .unwrap();
         seen.push(event);
         if last(seen.last().unwrap()) {
             return seen;
@@ -164,7 +176,10 @@ async fn a_dropped_stream_goes_on_where_it_was() {
     assert!(first.iter().any(|event| matches!(event, TransportEvent::Synced { chats } if chats.len() == 1)));
 
     petrel.world.lock().arrives(fake::message("live", "a", "live", now_ms()), None);
-    assert_eq!(messages(&told(&mut events, |event| matches!(event, TransportEvent::Reached(point) if point.seq == 1)).await), [("live".into(), false)]);
+    assert_eq!(
+        messages(&told(&mut events, |event| matches!(event, TransportEvent::Reached(point) if point.seq == 1)).await),
+        [("live".into(), false)]
+    );
     {
         let mut world = petrel.world.lock();
         world.hang_up();
@@ -172,11 +187,17 @@ async fn a_dropped_stream_goes_on_where_it_was() {
         world.arrives(fake::message("late", "a", "late", now_ms() - 2 * HOUR), Some(2 * HOUR));
     }
     let again = told(&mut events, caught_up).await;
-    assert!(again.contains(&TransportEvent::Connection { status: ConnectionStatus::Offline, error: Some("The server closed the connection".into()) }));
+    assert!(again.contains(&TransportEvent::Connection {
+        status: ConnectionStatus::Offline,
+        error: Some("The server closed the connection".into())
+    }));
     assert_eq!(messages(&again), [("missed".into(), true), ("late".into(), true)]);
     assert!(!again.iter().any(|event| matches!(event, TransportEvent::Synced { .. })));
     petrel.world.lock().arrives(fake::message("after", "a", "after", now_ms()), None);
-    assert_eq!(messages(&told(&mut events, |event| matches!(event, TransportEvent::Reached(_))).await), [("after".into(), false)]);
+    assert_eq!(
+        messages(&told(&mut events, |event| matches!(event, TransportEvent::Reached(_))).await),
+        [("after".into(), false)]
+    );
     assert_eq!(petrel.world.lock().count("GET sync"), 1);
 }
 
@@ -293,7 +314,10 @@ async fn a_new_journal_cannot_say_that_a_send_never_arrived() {
     petrel.world.lock().info.epoch = "second".into();
     assert!(matches!(transport.send_outcome("lost", Some("first"), now_ms()).await, Err(TransportError::Network(_))));
     assert!(matches!(transport.send_outcome("lost", None, now_ms()).await, Err(TransportError::Network(_))));
-    assert!(matches!(transport.send_outcome("other", Some("second"), now_ms()).await, Err(TransportError::Server { .. })));
+    assert!(matches!(
+        transport.send_outcome("other", Some("second"), now_ms()).await,
+        Err(TransportError::Server { .. })
+    ));
     petrel.world.lock().down = true;
     let away = self::transport(&petrel.link);
     assert!(matches!(away.send_outcome("lost", Some("second"), now_ms()).await, Err(TransportError::Network(_))));
@@ -305,13 +329,22 @@ async fn a_send_from_long_ago_may_have_been_forgotten() {
     let transport = transport(&petrel.link);
     let ago = |days: Millis| now_ms() - days * 24 * HOUR;
     for days in [25, 40] {
-        assert!(matches!(transport.send_outcome("old", Some("first"), ago(days)).await, Err(TransportError::Network(_))));
+        assert!(matches!(
+            transport.send_outcome("old", Some("first"), ago(days)).await,
+            Err(TransportError::Network(_))
+        ));
     }
     // Nothing says from now on that it was never sent.
     assert!(petrel.world.lock().sends.is_empty());
-    assert!(matches!(transport.send_outcome("younger", Some("first"), ago(24)).await, Err(TransportError::Server { .. })));
+    assert!(matches!(
+        transport.send_outcome("younger", Some("first"), ago(24)).await,
+        Err(TransportError::Server { .. })
+    ));
     // One it still knows is as good as ever.
-    assert!(matches!(transport.send_outcome("younger", Some("first"), ago(28)).await, Err(TransportError::Server { .. })));
+    assert!(matches!(
+        transport.send_outcome("younger", Some("first"), ago(28)).await,
+        Err(TransportError::Server { .. })
+    ));
 }
 
 #[tokio::test]
@@ -327,7 +360,13 @@ async fn a_slow_send_ends_over_the_stream() {
         {
             let mut world = petrel.world.lock();
             let state = match reached {
-                None => proto::SendState::Sent { message: Box::new(proto::Message { from: None, from_me: true, ..fake::message("done", "a", "hello", now_ms()) }) },
+                None => proto::SendState::Sent {
+                    message: Box::new(proto::Message {
+                        from: None,
+                        from_me: true,
+                        ..fake::message("done", "a", "hello", now_ms())
+                    }),
+                },
                 Some(reached) => proto::SendState::Failed { reached, reason: "Messages said no".into() },
             };
             let send = proto::Send { id: id.clone(), chat: Some("a".into()), state };
@@ -337,7 +376,10 @@ async fn a_slow_send_ends_over_the_stream() {
         until("the end", || app.store.pending_sends() == 0).await;
         let state = app.store.state();
         let row = state.messages["a"].last().unwrap();
-        assert_eq!((row.error.is_some(), row.unconfirmed), (reached.is_some(), reached == Some(proto::Reached::Unknown)));
+        assert_eq!(
+            (row.error.is_some(), row.unconfirmed),
+            (reached.is_some(), reached == Some(proto::Reached::Unknown))
+        );
         assert_eq!(sends(&petrel.world.lock()), 1);
     }
 }
@@ -352,7 +394,11 @@ async fn a_send_for_another_certificate_does_not_leave() {
     };
     let here = looks_the_same(&*transport, Some(&marks(&petrel.link, "me@example.com")), drop).await;
     assert!(here.is_ok());
-    for meant in [marks(&other.link, "me@example.com"), marks(&petrel.link, "you@example.com"), ServerMarks { account: "me@example.com".into(), mac: MacMark::Row { row: 1, guid: "one".into() } }] {
+    for meant in [
+        marks(&other.link, "me@example.com"),
+        marks(&petrel.link, "you@example.com"),
+        ServerMarks { account: "me@example.com".into(), mac: MacMark::Row { row: 1, guid: "one".into() } },
+    ] {
         let answer = looks_the_same(&*transport, Some(&meant), drop).await;
         assert_eq!(answer.unwrap_err(), TransportError::Unsent(MAC_OTHER.into()), "{meant:?}");
     }
@@ -416,7 +462,10 @@ async fn a_reaction_is_news_and_goes_when_it_is_taken_back() {
         let mut world = petrel.world.lock();
         world.messages[0].reactions = if added { vec![reaction.clone()] } else { Vec::new() };
         let message = Box::new(world.messages[0].clone());
-        world.tell(EventBody::MessageChanged { message, reaction: Some(proto::ReactionChange { reaction: reaction.clone(), added }) });
+        world.tell(EventBody::MessageChanged {
+            message,
+            reaction: Some(proto::ReactionChange { reaction: reaction.clone(), added }),
+        });
     };
     let tapbacks = |app: &App| app.store.state().messages["a"][0].tapbacks.len();
     on(true);
@@ -463,11 +512,17 @@ async fn what_the_mac_cannot_do_is_off_with_its_reason() {
         let state = app.store.state();
         assert_eq!(state.capabilities, Capabilities { send_text: true, ..Capabilities::default() });
         let off = &state.server.as_ref().unwrap().features.as_ref().unwrap().off;
-        assert_eq!((off.len(), off[0].name.as_str(), off[0].reason.as_str()), (16, "Sending files", "Accessibility is off"));
+        assert_eq!(
+            (off.len(), off[0].name.as_str(), off[0].reason.as_str()),
+            (16, "Sending files", "Accessibility is off")
+        );
     }
     until("the word on it", || app.store.state().connection_error.is_some()).await;
     assert_eq!(app.store.state().status, ConnectionStatus::Online);
-    petrel.world.lock().say(&proto::Event { seq: None, body: EventBody::Link { link: proto::Link { connected: Some(true), since: None, protected: true } } });
+    petrel.world.lock().say(&proto::Event {
+        seq: None,
+        body: EventBody::Link { link: proto::Link { connected: Some(true), since: None, protected: true } },
+    });
     until("the end of it", || app.store.state().connection_error.is_none()).await;
 
     let all = Capabilities { effects: false, facetime: false, focus_status: false, ..all_on() };
@@ -481,7 +536,12 @@ async fn what_the_owner_allows_is_on_at_once() {
     petrel.world.lock().info.features = features(false, Some("Accessibility is off"));
     let app = App::open(&petrel).await;
     assert!(!app.store.state().capabilities.send_text);
-    let change = |available, reason| petrel.world.lock().say(&proto::Event { seq: None, body: EventBody::Features { features: features(available, reason) } });
+    let change = |available, reason| {
+        petrel
+            .world
+            .lock()
+            .say(&proto::Event { seq: None, body: EventBody::Features { features: features(available, reason) } })
+    };
     change(true, None);
     until("the features", || app.store.state().capabilities.send_text).await;
     {
@@ -522,7 +582,8 @@ async fn the_mac_says_what_is_pinned_and_muted_until_it_is_said_here() {
     assert_eq!((shown("a"), shown("b")), (Some((true, true)), Some((false, false))));
     {
         let mut world = petrel.world.lock();
-        let chat = Box::new(proto::Chat { last_message: world.messages.last().cloned().map(Box::new), ..fake::chat("a") });
+        let chat =
+            Box::new(proto::Chat { last_message: world.messages.last().cloned().map(Box::new), ..fake::chat("a") });
         world.tell(EventBody::Chat { chat });
     }
     until("the change", || shown("a") == Some((false, false))).await;
@@ -553,7 +614,10 @@ async fn a_download_says_how_much_of_the_file_is_here() {
     petrel.world.lock().files.insert("clip".into(), vec![7; size]);
     let told = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let list = told.clone();
-    let path = transport(&petrel.link).attachment_path("clip", AttachmentPathOptions::default(), Arc::new(move |progress| list.lock().push(progress))).await.unwrap();
+    let path = transport(&petrel.link)
+        .attachment_path("clip", AttachmentPathOptions::default(), Arc::new(move |progress| list.lock().push(progress)))
+        .await
+        .unwrap();
     assert_eq!(std::fs::metadata(path).unwrap().len(), size as u64);
     let told = told.lock();
     let at = |received| Some(DownloadProgress { received, total: Some(size as u64) });
@@ -565,16 +629,26 @@ async fn contacts_come_once_and_their_photos_after() {
     let petrel = petrel().await;
     {
         let mut world = petrel.world.lock();
-        world.contacts = vec![proto::Contact { id: "1".into(), name: "Ana Ruiz".into(), addresses: vec!["a".into()], photo: Some("v1".into()) }];
+        world.contacts = vec![proto::Contact {
+            id: "1".into(),
+            name: "Ana Ruiz".into(),
+            addresses: vec!["a".into()],
+            photo: Some("v1".into()),
+        }];
         let mut png = Vec::new();
-        image::DynamicImage::new_rgb8(8, 8).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        image::DynamicImage::new_rgb8(8, 8)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
         world.files.insert("1".into(), png.clone());
         world.files.insert("group".into(), png);
         world.chats.push(proto::Chat { is_group: true, photo: Some("group".into()), ..fake::chat("g") });
     }
     let app = App::open(&petrel).await;
     let state = || app.store.state();
-    until("the photos", || state().chat("a").unwrap().participants[0].avatar.is_some() && state().chat("g").unwrap().icon.is_some()).await;
+    until("the photos", || {
+        state().chat("a").unwrap().participants[0].avatar.is_some() && state().chat("g").unwrap().icon.is_some()
+    })
+    .await;
     assert_eq!(chat_title(state().chat("a").unwrap()), "Ana Ruiz");
     let icon = state().chat("g").unwrap().icon.clone().unwrap();
     assert!(std::path::Path::new(&icon).exists());
@@ -596,7 +670,10 @@ async fn a_file_goes_up_under_the_id_of_its_send() {
     assert_eq!(world.uploads.values().collect::<Vec<_>>(), [b"not really a photo"]);
     let state = app.store.state();
     let sent = state.messages["a"].last().unwrap();
-    assert_eq!((sent.error.as_ref(), sent.attachments[0].name.as_str(), sent.attachments[0].local_path.as_ref()), (None, "photo.png", Some(&file)));
+    assert_eq!(
+        (sent.error.as_ref(), sent.attachments[0].name.as_str(), sent.attachments[0].local_path.as_ref()),
+        (None, "photo.png", Some(&file))
+    );
 }
 
 #[tokio::test]
@@ -605,23 +682,42 @@ async fn a_file_with_a_name_the_mac_cannot_use_gets_another() {
     let app = App::open(&petrel).await;
     let dir = temp_dir("petrel-names");
     let long = format!("{}.png", "é".repeat(120));
-    for (count, (name, sent)) in [("at 12:30.png", "at 12-30.png"), (".hidden", "_hidden"), (&long, &format!("{}.png", "é".repeat(98)))].into_iter().enumerate() {
+    for (count, (name, sent)) in
+        [("at 12:30.png", "at 12-30.png"), (".hidden", "_hidden"), (&long, &format!("{}.png", "é".repeat(98)))]
+            .into_iter()
+            .enumerate()
+    {
         std::fs::write(dir.join(name), b"x").unwrap();
         app.store.send_attachment("a", &dir.join(name), None);
         until("the send", || app.store.pending_sends() == 0 && petrel.world.lock().messages.len() == 4 + count).await;
         let world = petrel.world.lock();
-        assert!(matches!(&world.messages.last().unwrap().parts[0], Part::Attachment { attachment, .. } if attachment.name == *sent), "{name}");
+        assert!(
+            matches!(&world.messages.last().unwrap().parts[0], Part::Attachment { attachment, .. } if attachment.name == *sent),
+            "{name}"
+        );
     }
 }
 
 #[tokio::test]
 async fn an_edit_takes_the_text_and_unsending_takes_all_of_it() {
     let petrel = petrel().await;
-    let photo = proto::Attachment { guid: "file".into(), name: "a.png".into(), mime: "image/png".into(), ready: true, ..Default::default() };
+    let photo = proto::Attachment {
+        guid: "file".into(),
+        name: "a.png".into(),
+        mime: "image/png".into(),
+        ready: true,
+        ..Default::default()
+    };
     let parts = vec![Part::Attachment { index: 0, attachment: photo }, fake::text(1, "caption")];
-    petrel.world.lock().store(proto::Message { from_me: true, from: None, parts, ..fake::message("mine", "a", "", now_ms()) });
+    petrel.world.lock().store(proto::Message {
+        from_me: true,
+        from: None,
+        parts,
+        ..fake::message("mine", "a", "", now_ms())
+    });
     let transport = transport(&petrel.link);
-    let edited = transport.edit_message(Cleared::unchecked(), "a", "mine", "better", EditOptions::default()).await.unwrap();
+    let edited =
+        transport.edit_message(Cleared::unchecked(), "a", "mine", "better", EditOptions::default()).await.unwrap();
     assert_eq!((edited.text.as_str(), edited.attachments.len()), ("better", 1));
     transport.unsend_message(Cleared::unchecked(), "a", "mine", None).await.unwrap();
     assert!(petrel.world.lock().messages.last().unwrap().parts.iter().all(|part| matches!(part, Part::Unsent { .. })));
@@ -646,7 +742,8 @@ async fn a_new_chat_is_there_once_its_first_message_is() {
 async fn a_search_names_what_it_is_for() {
     let petrel = petrel().await;
     let transport = transport(&petrel.link);
-    let filters = SearchFilters { chat_guids: Some(vec!["a".into()]), senders: vec!["a".into()], ..SearchFilters::default() };
+    let filters =
+        SearchFilters { chat_guids: Some(vec!["a".into()]), senders: vec!["a".into()], ..SearchFilters::default() };
     let found = transport.search_messages("T", &filters).await.unwrap();
     assert_eq!(found.iter().map(|message| message.text.as_str()).collect::<Vec<_>>(), ["three", "two"]);
     let nowhere = SearchFilters { chat_guids: Some(Vec::new()), ..SearchFilters::default() };
@@ -667,7 +764,11 @@ fn rich_text_keeps_its_formatting() {
         Run { bold: true, italic: true, underline: true, strike: true, ..run(" now") },
         Run { effect: Some(5), link: Some("https://example.com".into()), ..run(" big ") },
     ];
-    let message = mapped(&proto::Message { parts: vec![Part::Text { index: 0, runs }], subject: Some(" On ".into()), ..fake::message("m", "a", "", 1) });
+    let message = mapped(&proto::Message {
+        parts: vec![Part::Text { index: 0, runs }],
+        subject: Some(" On ".into()),
+        ..fake::message("m", "a", "", 1)
+    });
     assert_eq!((message.text.as_str(), message.subject.as_deref()), ("Hi Ana now big", Some("On")));
     let Some([MessagePart::Text { runs }]) = message.parts.as_deref() else { panic!("{:?}", message.parts) };
     assert_eq!(runs[1].mention.as_deref(), Some("ana@example.com"));
@@ -678,28 +779,73 @@ fn rich_text_keeps_its_formatting() {
 
 #[test]
 fn attachments_stickers_and_replies_name_what_they_belong_to() {
-    let file = |guid: &str, ready| proto::Attachment { guid: guid.into(), name: "a.heic".into(), mime: "image/heic".into(), bytes: 9, width: Some(4), height: Some(3), sticker: false, ready };
-    let parts = vec![Part::Attachment { index: 0, attachment: file("here", true) }, fake::text(1, "look"), Part::Attachment { index: 2, attachment: file("coming", false) }];
+    let file = |guid: &str, ready| proto::Attachment {
+        guid: guid.into(),
+        name: "a.heic".into(),
+        mime: "image/heic".into(),
+        bytes: 9,
+        width: Some(4),
+        height: Some(3),
+        sticker: false,
+        ready,
+    };
+    let parts = vec![
+        Part::Attachment { index: 0, attachment: file("here", true) },
+        fake::text(1, "look"),
+        Part::Attachment { index: 2, attachment: file("coming", false) },
+    ];
     let on = Some(proto::PartRef { message: "other".into(), part: 1 });
-    let message = mapped(&proto::Message { parts, reply_to: on.clone(), effect: Some("effect".into()), audio: true, ..fake::message("m", "a", "", 1) });
-    assert_eq!(message.attachments.iter().map(|file| (file.guid.as_str(), file.bytes, file.width)).collect::<Vec<_>>(), [("here", 9, Some(4))]);
+    let message = mapped(&proto::Message {
+        parts,
+        reply_to: on.clone(),
+        effect: Some("effect".into()),
+        audio: true,
+        ..fake::message("m", "a", "", 1)
+    });
+    assert_eq!(
+        message.attachments.iter().map(|file| (file.guid.as_str(), file.bytes, file.width)).collect::<Vec<_>>(),
+        [("here", 9, Some(4))]
+    );
     assert!(message.attachment_pending && message.is_audio);
     assert_eq!((message.reply_to.as_deref(), message.effect.as_deref()), (Some("other"), Some("effect")));
-    let Some([MessagePart::Attachment { guid, part: 0 }, MessagePart::Text { .. }]) = message.parts.as_deref() else { panic!("{:?}", message.parts) };
+    let Some([MessagePart::Attachment { guid, part: 0 }, MessagePart::Text { .. }]) = message.parts.as_deref() else {
+        panic!("{:?}", message.parts)
+    };
     assert_eq!(guid, "here");
 
-    let sticker = Part::Attachment { index: 0, attachment: proto::Attachment { sticker: true, ..file("sticker", true) } };
+    let sticker =
+        Part::Attachment { index: 0, attachment: proto::Attachment { sticker: true, ..file("sticker", true) } };
     let message = mapped(&proto::Message { parts: vec![sticker], sticker_on: on, ..fake::message("m", "a", "", 1) });
     assert_eq!((message.sticker_for.as_deref(), message.attachments[0].is_sticker), (Some("other"), true));
 }
 
 #[test]
 fn receipts_edits_and_unsent_parts_say_what_is_left() {
-    let whole = proto::Message { from: None, from_me: true, delivered_at: Some(2), read_at: Some(3), edited_at: Some(4), delivered_quietly: true, notified: true, error: Some(22), ..fake::message("m", "a", "left", 1) };
+    let whole = proto::Message {
+        from: None,
+        from_me: true,
+        delivered_at: Some(2),
+        read_at: Some(3),
+        edited_at: Some(4),
+        delivered_quietly: true,
+        notified: true,
+        error: Some(22),
+        ..fake::message("m", "a", "left", 1)
+    };
     let message = mapped(&whole);
-    assert_eq!((message.sender, message.date_delivered, message.date_read, message.date_edited), (None, Some(2), Some(3), Some(4)));
-    assert_eq!((message.delivered_quietly, message.notified, message.error.as_deref()), (Some(true), Some(true), Some("Not delivered (error 22)")));
-    let part = mapped(&proto::Message { unsent_at: Some(5), parts: vec![Part::Unsent { index: 0 }, fake::text(1, "left")], ..whole.clone() });
+    assert_eq!(
+        (message.sender, message.date_delivered, message.date_read, message.date_edited),
+        (None, Some(2), Some(3), Some(4))
+    );
+    assert_eq!(
+        (message.delivered_quietly, message.notified, message.error.as_deref()),
+        (Some(true), Some(true), Some("Not delivered (error 22)"))
+    );
+    let part = mapped(&proto::Message {
+        unsent_at: Some(5),
+        parts: vec![Part::Unsent { index: 0 }, fake::text(1, "left")],
+        ..whole.clone()
+    });
     assert_eq!((part.text.as_str(), part.date_retracted), ("left", None));
     let gone = mapped(&proto::Message { unsent_at: Some(5), parts: vec![Part::Unsent { index: 0 }], ..whole });
     assert_eq!((gone.text.as_str(), gone.date_retracted), ("", Some(5)));
@@ -708,11 +854,34 @@ fn receipts_edits_and_unsent_parts_say_what_is_left() {
 #[test]
 fn reactions_are_on_their_part_and_a_sticker_is_none() {
     use proto::ReactionKind::*;
-    let reaction = |kind, part| proto::Reaction { guid: format!("{kind:?}"), kind, emoji: (kind == Emoji).then(|| "\u{1F525}".into()), part, from: Some("b".into()), from_me: false, date: 1 };
-    let reactions = vec![reaction(Love, 0), reaction(Emoji, 2), reaction(Sticker, 0), proto::Reaction { from: None, from_me: true, ..reaction(Question, 1) }];
+    let reaction = |kind, part| proto::Reaction {
+        guid: format!("{kind:?}"),
+        kind,
+        emoji: (kind == Emoji).then(|| "\u{1F525}".into()),
+        part,
+        from: Some("b".into()),
+        from_me: false,
+        date: 1,
+    };
+    let reactions = vec![
+        reaction(Love, 0),
+        reaction(Emoji, 2),
+        reaction(Sticker, 0),
+        proto::Reaction { from: None, from_me: true, ..reaction(Question, 1) },
+    ];
     let tapbacks = mapped(&proto::Message { reactions, ..fake::message("m", "a", "x", 1) }).tapbacks;
-    let shown: Vec<_> = tapbacks.iter().map(|item| (item.kind, item.emoji.as_deref(), item.part, item.from_me, item.sender.is_some())).collect();
-    assert_eq!(shown, [(TapbackKind::Love, None, 0, false, true), (TapbackKind::Emoji, Some("\u{1F525}"), 2, false, true), (TapbackKind::Question, None, 1, true, false)]);
+    let shown: Vec<_> = tapbacks
+        .iter()
+        .map(|item| (item.kind, item.emoji.as_deref(), item.part, item.from_me, item.sender.is_some()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (TapbackKind::Love, None, 0, false, true),
+            (TapbackKind::Emoji, Some("\u{1F525}"), 2, false, true),
+            (TapbackKind::Question, None, 1, true, false)
+        ]
+    );
 }
 
 #[test]
@@ -727,22 +896,42 @@ fn a_group_event_is_told_the_way_it_happened() {
         (Raw::PhotoRemoved, GroupEvent::Photo),
         (Raw::Other, GroupEvent::Other),
     ];
-    let event = |event| mapped(&proto::Message { event: Some(event), parts: Vec::new(), ..fake::message("m", "a", "", 1) }).group_event.unwrap();
+    let event = |event| {
+        mapped(&proto::Message { event: Some(event), parts: Vec::new(), ..fake::message("m", "a", "", 1) })
+            .group_event
+            .unwrap()
+    };
     for (raw, shown) in cases {
         assert_eq!(event(raw), shown);
     }
-    assert!(matches!(event(Raw::Added { who: who.clone() }), GroupEvent::Join { who: Some(who) } if who.address == "b"));
+    assert!(
+        matches!(event(Raw::Added { who: who.clone() }), GroupEvent::Join { who: Some(who) } if who.address == "b")
+    );
     assert!(matches!(event(Raw::Removed { who }), GroupEvent::Remove { who: Some(who) } if who.address == "b"));
 }
 
 #[test]
 fn link_previews_and_app_cards_have_what_to_show() {
-    let link = proto::LinkPreview { url: "https://example.com".into(), title: Some("Example".into()), summary: None, site: Some("example".into()), image: Some("file".into()) };
+    let link = proto::LinkPreview {
+        url: "https://example.com".into(),
+        title: Some("Example".into()),
+        summary: None,
+        site: Some("example".into()),
+        image: Some("file".into()),
+    };
     let message = mapped(&proto::Message { link: Some(link), ..fake::message("m", "a", "https://example.com", 1) });
     let preview = message.url_preview.unwrap();
-    assert_eq!((preview.title.as_deref(), preview.site_name.as_deref(), preview.image_attachment_guid.as_deref()), (Some("Example"), Some("example"), Some("file")));
+    assert_eq!(
+        (preview.title.as_deref(), preview.site_name.as_deref(), preview.image_attachment_guid.as_deref()),
+        (Some("Example"), Some("example"), Some("file"))
+    );
     assert_eq!(message.balloon_bundle_id.as_deref(), Some("com.apple.messages.URLBalloonProvider"));
-    let app = proto::AppCard { bundle: "com.example.poll".into(), name: Some("Polls".into()), text: Some("Lunch?".into()), url: None };
+    let app = proto::AppCard {
+        bundle: "com.example.poll".into(),
+        name: Some("Polls".into()),
+        text: Some("Lunch?".into()),
+        url: None,
+    };
     let message = mapped(&proto::Message { app: Some(app), parts: Vec::new(), ..fake::message("m", "a", "", 1) });
     assert_eq!((message.text.as_str(), message.balloon_bundle_id.as_deref()), ("Lunch?", Some("com.example.poll")));
 }

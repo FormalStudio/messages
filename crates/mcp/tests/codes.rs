@@ -8,7 +8,10 @@ const CODES: &[(&str, &str)] = &[
     ("Your Apple ID Code is: 004512. Don't share it with anyone.", "004512"),
     ("Tu código de la cuenta de Apple es: 123456. No lo compartas con nadie.", "123456"),
     ("Je Apple Account-code is: 123456. Deel deze code met niemand.", "123456"),
-    ("Your WhatsApp code: 123-456\n\nYou can also tap on this link to verify your phone: v.whatsapp.com/123456\n\nDon't share this code with others", "123456"),
+    (
+        "Your WhatsApp code: 123-456\n\nYou can also tap on this link to verify your phone: v.whatsapp.com/123456\n\nDon't share this code with others",
+        "123456",
+    ),
     ("Your Uber code is 4821. Never share this code. Reply STOP ALL to +34 600 11 22 33 to unsubscribe.", "4821"),
     ("<#> Your ExampleApp code is: 7391 FA+9qCX9VSu", "7391"),
     ("Enter this code to log in:\n\n83120", "83120"),
@@ -383,7 +386,8 @@ const NOT_CODES: &[&str] = &[
 
 #[test]
 fn a_code_is_found_only_where_the_message_says_it_is_one() {
-    let expected = CODES.iter().map(|(text, code)| (*text, Some(*code))).chain(NOT_CODES.iter().map(|text| (*text, None)));
+    let expected =
+        CODES.iter().map(|(text, code)| (*text, Some(*code))).chain(NOT_CODES.iter().map(|text| (*text, None)));
     let (mut cases, mut wrong) = (0, Vec::new());
     for (text, code) in expected {
         cases += 1;

@@ -957,7 +957,13 @@ impl Render for Root {
                 ))
                 .child(self.composer.clone())
                 .children(stacked.map(|identity| {
-                    h_flex().absolute().top(px(header::IDENTITY_TOP)).left_0().right_0().justify_center().child(identity)
+                    h_flex()
+                        .absolute()
+                        .top(px(header::IDENTITY_TOP))
+                        .left_0()
+                        .right_0()
+                        .justify_center()
+                        .child(identity)
                 }))
                 .into_any_element()
         } else if compact {

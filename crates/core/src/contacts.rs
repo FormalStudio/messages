@@ -13,7 +13,10 @@ const NATIONAL_DIGITS: usize = 8;
 enum Address {
     /// An email, or an alphanumeric sender id like "Wise".
     Name(String),
-    Phone { digits: String, international: bool },
+    Phone {
+        digits: String,
+        international: bool,
+    },
 }
 
 impl Address {
@@ -129,7 +132,9 @@ impl<T: PartialEq> AddressMap<T> {
         }
         let mut found: Option<(&str, &T)> = None;
         for (other, other_international) in self.tails.get(tail(&digits)?)? {
-            if (international && *other_international) || !(is_national_form(other, &digits) || is_national_form(&digits, other)) {
+            if (international && *other_international)
+                || !(is_national_form(other, &digits) || is_national_form(&digits, other))
+            {
                 continue;
             }
             let value = self.exact.get(other)?;
@@ -176,7 +181,11 @@ impl ContactIndex {
         // A card with no name says nothing about who a number belongs to.
         for contact in contacts.iter().filter(|contact| !contact.name.trim().is_empty()) {
             let card = index.entries.len();
-            index.entries.push(Entry { id: Some(contact.id.clone()), name: contact.name.clone(), avatar: contact.avatar.clone() });
+            index.entries.push(Entry {
+                id: Some(contact.id.clone()),
+                name: contact.name.clone(),
+                avatar: contact.avatar.clone(),
+            });
             for address in &contact.addresses {
                 let Some(key) = canonical(address) else { continue };
                 let cards = cards_of.entry(key).or_default();
@@ -246,7 +255,8 @@ impl ContactIndex {
 
     fn matches(&self, handle: &Handle) -> bool {
         let entry = self.lookup(&handle.address);
-        handle.name.as_deref() == entry.map(|entry| entry.name.as_str()) && handle.avatar.as_deref() == entry.and_then(|entry| entry.avatar.as_deref())
+        handle.name.as_deref() == entry.map(|entry| entry.name.as_str())
+            && handle.avatar.as_deref() == entry.and_then(|entry| entry.avatar.as_deref())
     }
 
     pub(crate) fn named(&self, mut handle: Handle) -> Handle {
@@ -268,10 +278,13 @@ impl ContactIndex {
             return None;
         }
         let mut next = message.clone();
-        for handle in next.sender.iter_mut().chain(next.tapbacks.iter_mut().filter_map(|tapback| tapback.sender.as_mut())) {
+        for handle in
+            next.sender.iter_mut().chain(next.tapbacks.iter_mut().filter_map(|tapback| tapback.sender.as_mut()))
+        {
             self.label(handle);
         }
-        if let Some(GroupEvent::Join { who: Some(who) } | GroupEvent::Remove { who: Some(who) }) = &mut next.group_event {
+        if let Some(GroupEvent::Join { who: Some(who) } | GroupEvent::Remove { who: Some(who) }) = &mut next.group_event
+        {
             self.label(who);
         }
         Some(next)
@@ -305,12 +318,20 @@ mod tests {
     use super::*;
 
     fn contact(id: &str, name: &str, addresses: &[&str], avatar: Option<&str>) -> Contact {
-        Contact { id: id.into(), name: name.into(), addresses: addresses.iter().map(|&address| address.into()).collect(), avatar: avatar.map(str::to_owned) }
+        Contact {
+            id: id.into(),
+            name: name.into(),
+            addresses: addresses.iter().map(|&address| address.into()).collect(),
+            avatar: avatar.map(str::to_owned),
+        }
     }
 
     #[test]
     fn matches_a_number_however_either_side_wrote_it() {
-        let contacts = ContactIndex::new(&[contact("1", "Casey", &["+1 (555) 555-0100"], None), contact("2", "Marta", &["612 34 56 78"], None)]);
+        let contacts = ContactIndex::new(&[
+            contact("1", "Casey", &["+1 (555) 555-0100"], None),
+            contact("2", "Marta", &["612 34 56 78"], None),
+        ]);
         for written in ["5555550100", "15555550100", "+15555550100", "001 555 555 0100"] {
             assert_eq!(contacts.resolve(written), Some("Casey"), "{written}");
         }
@@ -322,7 +343,10 @@ mod tests {
 
     #[test]
     fn drops_the_trunk_zero_written_in_front_of_or_inside_a_number() {
-        let contacts = ContactIndex::new(&[contact("1", "Ine", &["0470 00 00 01"], None), contact("2", "Joe", &["+44 (0)20 7946 0000"], None)]);
+        let contacts = ContactIndex::new(&[
+            contact("1", "Ine", &["0470 00 00 01"], None),
+            contact("2", "Joe", &["+44 (0)20 7946 0000"], None),
+        ]);
         assert_eq!(contacts.resolve("+32470000001"), Some("Ine"));
         assert_eq!(contacts.resolve("+442079460000"), Some("Joe"));
     }
@@ -342,14 +366,21 @@ mod tests {
         assert_eq!(contacts.resolve("612345678"), None);
         assert_eq!(contacts.resolve("+34612345678"), Some("Marta"));
         assert_eq!(contacts.resolve("+33612345678"), Some("Luc"));
-        assert_eq!(ContactIndex::new(&[spain.clone(), france, contact("3", "Ana", &["612345678"], None)]).resolve("612345678"), Some("Ana"));
+        assert_eq!(
+            ContactIndex::new(&[spain.clone(), france, contact("3", "Ana", &["612345678"], None)]).resolve("612345678"),
+            Some("Ana")
+        );
         // Twice the same person is not a doubt.
-        assert_eq!(ContactIndex::new(&[contact("1", "Marta", &["+34612345678", "+33612345678"], None)]).resolve("612345678"), Some("Marta"));
+        assert_eq!(
+            ContactIndex::new(&[contact("1", "Marta", &["+34612345678", "+33612345678"], None)]).resolve("612345678"),
+            Some("Marta")
+        );
     }
 
     #[test]
     fn matches_eight_digit_countries_and_leaves_short_codes_exact() {
-        let contacts = ContactIndex::new(&[contact("1", "Mads", &["20 12 34 56"], None), contact("2", "Carrier", &["222"], None)]);
+        let contacts =
+            ContactIndex::new(&[contact("1", "Mads", &["20 12 34 56"], None), contact("2", "Carrier", &["222"], None)]);
         assert_eq!(contacts.resolve("+4520123456"), Some("Mads"));
         assert_eq!(contacts.resolve("222"), Some("Carrier"));
         assert_eq!(contacts.resolve("00222"), None);
@@ -360,7 +391,10 @@ mod tests {
 
     #[test]
     fn compares_emails_and_sender_ids_without_case_and_never_by_their_digits() {
-        let contacts = ContactIndex::new(&[contact("1", "Drew", &["Drew@Example.com"], None), contact("2", "Shop", &["Info2"], None)]);
+        let contacts = ContactIndex::new(&[
+            contact("1", "Drew", &["Drew@Example.com"], None),
+            contact("2", "Shop", &["Info2"], None),
+        ]);
         assert_eq!(contacts.resolve("drew@example.com"), Some("Drew"));
         assert_eq!(contacts.resolve("INFO2"), Some("Shop"));
         assert_eq!(contacts.resolve("Promo2"), None);
@@ -368,7 +402,10 @@ mod tests {
 
     #[test]
     fn a_card_without_a_name_never_hides_one_that_has_it() {
-        let contacts = ContactIndex::new(&[contact("1", "Casey", &["+15555550100"], None), contact("2", "", &["+15555550100"], None)]);
+        let contacts = ContactIndex::new(&[
+            contact("1", "Casey", &["+15555550100"], None),
+            contact("2", "", &["+15555550100"], None),
+        ]);
         assert_eq!(contacts.resolve("+15555550100"), Some("Casey"));
         assert_eq!(contacts.owner("+15555550100"), Some("1"));
     }
@@ -383,7 +420,10 @@ mod tests {
                 assert_eq!(contacts.resolve(address), Some("Ana Ruiz"), "{address}");
                 assert_eq!((contacts.owner(address), contacts.avatar(address)), (None, Some("/ana.jpg")));
             }
-            assert_eq!((contacts.resolve("+34600000001"), contacts.owner("+34600000001")), (Some("Ana Ruiz"), Some("1")));
+            assert_eq!(
+                (contacts.resolve("+34600000001"), contacts.owner("+34600000001")),
+                (Some("Ana Ruiz"), Some("1"))
+            );
         }
         // The photo is never that of somebody else than the name.
         let bare = contact("1", "Ana Ruiz", &["+34922123456"], None);

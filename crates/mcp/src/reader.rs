@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use messages_core::bluebubbles::client::build_search_where;
-use messages_core::bluebubbles::map::{MapOptions, RawChat, RawContact, RawMessage, parse_json, to_chat, to_contact, to_message};
+use messages_core::bluebubbles::map::{
+    MapOptions, RawChat, RawContact, RawMessage, parse_json, to_chat, to_contact, to_message,
+};
 use messages_core::config::ServerConfig;
 use messages_core::contacts::{AddressMap, ContactIndex};
 use messages_core::conversations::{Grouping, conversation_guid, conversation_members, group_chats};
@@ -138,14 +140,18 @@ pub(crate) fn usable(address: &str) -> bool {
 /// only entries with an address.
 fn is_card(raw: &Value) -> bool {
     ["phoneNumbers", "emails"].iter().all(|list| {
-        raw[*list].as_array().is_some_and(|entries| entries.iter().all(|entry| entry["address"].as_str().is_some_and(usable)))
+        raw[*list]
+            .as_array()
+            .is_some_and(|entries| entries.iter().all(|entry| entry["address"].as_str().is_some_and(usable)))
     })
 }
 
 /// Whether a sender that is on none of `contacts` is nobody the owner knows. A list that is empty
 /// is what a Mac gives that may not read its address book.
 fn is_whole(reply: &Reply<Vec<Value>>, contacts: &[Contact]) -> bool {
-    reply.data.iter().all(is_card) && reply.total.is_none_or(|total| total <= reply.data.len() as u64) && names_somebody(contacts)
+    reply.data.iter().all(is_card)
+        && reply.total.is_none_or(|total| total <= reply.data.len() as u64)
+        && names_somebody(contacts)
 }
 
 pub(crate) fn names_somebody(contacts: &[Contact]) -> bool {
@@ -174,7 +180,9 @@ impl std::str::FromStr for Cursor {
         let parts = text.trim().strip_prefix('c').and_then(|rest| rest.split_once('.'));
         let number = |part: &str| part.parse::<i64>().ok().filter(|number| *number >= 0);
         parts
-            .and_then(|(row, time)| Some(Cursor { row: number(row)?, time: Some(number(time)?).filter(|time| *time > 0) }))
+            .and_then(|(row, time)| {
+                Some(Cursor { row: number(row)?, time: Some(number(time)?).filter(|time| *time > 0) })
+            })
             .ok_or_else(|| "`cursor` has to be one that `now` or wait_for_code gave.".into())
     }
 }
@@ -245,20 +253,30 @@ fn plain(raw: &RawMessage) -> Message {
 /// Those can repeat the text of an older message under a date of their own.
 fn original(raw: &RawMessage) -> bool {
     let empty = |field: &Option<String>| field.as_deref().is_none_or(|field| matches!(field, "" | "0"));
-    raw.item_type == 0 && empty(&raw.associated_message_guid) && empty(&raw.associated_message_type) && raw.date_edited.is_none() && raw.date_retracted.is_none()
+    raw.item_type == 0
+        && empty(&raw.associated_message_guid)
+        && empty(&raw.associated_message_type)
+        && raw.date_edited.is_none()
+        && raw.date_retracted.is_none()
 }
 
 /// The last of `rows`, or `row` when that is later. The core takes a row without a number for row
 /// 0, and a cursor made of that would stand still or go past messages nobody saw.
 fn last(rows: &[RawMessage], row: i64) -> Result<i64, String> {
     if rows.iter().any(|row| row.original_rowid <= 0) {
-        return Err("The Messages server gave a message without its row number, so there is no telling which messages are new.".into());
+        return Err(
+            "The Messages server gave a message without its row number, so there is no telling which messages are new."
+                .into(),
+        );
     }
     Ok(rows.iter().map(|row| row.original_rowid).max().unwrap_or(row).max(row))
 }
 
 fn received(rows: &[RawMessage]) -> Vec<Received> {
-    rows.iter().filter(|row| original(row)).map(|row| Received { message: plain(row), written: row.text.clone().unwrap_or_default() }).collect()
+    rows.iter()
+        .filter(|row| original(row))
+        .map(|row| Received { message: plain(row), written: row.text.clone().unwrap_or_default() })
+        .collect()
 }
 
 fn name(messages: Vec<Message>, names: &ContactIndex) -> Vec<Message> {
@@ -274,7 +292,11 @@ impl BlueBubbles {
             .or_else(|| reqwest::Url::parse(&format!("http://{typed}")).ok().filter(reqwest::Url::has_host))
             .ok_or("The server address is not a URL.")?;
         // A redirect would hand the password to whoever it points at.
-        let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(REQUEST_TIMEOUT).build().map_err(|error| error.to_string())?;
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .map_err(|error| error.to_string())?;
         Ok(Self { http, base, password: server.password })
     }
 
@@ -287,7 +309,10 @@ impl BlueBubbles {
         let plain = |error: reqwest::Error| {
             let error = error.without_url();
             let cause = std::iter::successors(std::error::Error::source(&error), |error| error.source()).last();
-            format!("The Messages server cannot be reached: {}", cause.map_or_else(|| error.to_string(), ToString::to_string))
+            format!(
+                "The Messages server cannot be reached: {}",
+                cause.map_or_else(|| error.to_string(), ToString::to_string)
+            )
         };
         let (method, path) = route.parts();
         let mut url = self.base.clone();
@@ -297,7 +322,10 @@ impl BlueBubbles {
             request = request.json(&filters);
         }
         let response = request.send().await.map_err(plain)?;
-        let date = response.headers().get(reqwest::header::DATE).and_then(|date| chrono::DateTime::parse_from_rfc2822(date.to_str().ok()?).ok());
+        let date = response
+            .headers()
+            .get(reqwest::header::DATE)
+            .and_then(|date| chrono::DateTime::parse_from_rfc2822(date.to_str().ok()?).ok());
         let status = response.status();
         let body = response.bytes().await.map_err(plain)?;
         if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -307,30 +335,45 @@ impl BlueBubbles {
         if status != reqwest::StatusCode::OK {
             return Err(format!("The Messages server answered with status {}.", status.as_u16()));
         }
-        let envelope: Envelope<T> = parse_json(&body).map_err(|_| "The Messages server sent something unreadable.".to_owned())?;
+        let envelope: Envelope<T> =
+            parse_json(&body).map_err(|_| "The Messages server sent something unreadable.".to_owned())?;
         if envelope.encrypted == Some(true) {
             return Err("Turn off \"Encrypt communications\" in the BlueBubbles server settings.".into());
         }
         let total = ["total", "count"].iter().filter_map(|name| envelope.metadata[*name].as_u64()).max();
-        envelope.data.map(|data| Reply { data, time: date.map(|date| date.timestamp_millis()), total }).ok_or_else(|| "The Messages server sent no data.".into())
+        envelope
+            .data
+            .map(|data| Reply { data, time: date.map(|date| date.timestamp_millis()), total })
+            .ok_or_else(|| "The Messages server sent no data.".into())
     }
 
     /// The address book, and whether that is all of it.
     async fn contacts(&self) -> Result<(Vec<Contact>, bool), String> {
         let reply = self.ask_at::<Vec<Value>>(Route::Contacts, None).await?;
-        let contacts: Vec<Contact> = reply.data.iter().filter_map(|raw| RawContact::deserialize(raw).ok()).map(|raw| to_contact(&raw, None)).collect();
+        let contacts: Vec<Contact> = reply
+            .data
+            .iter()
+            .filter_map(|raw| RawContact::deserialize(raw).ok())
+            .map(|raw| to_contact(&raw, None))
+            .collect();
         let whole = is_whole(&reply, &contacts);
         Ok((contacts, whole))
     }
 
     async fn chats(&self) -> Result<Vec<Chat>, String> {
-        let filters = json!({ "with": ["participants", "lastmessage"], "sort": "lastmessage", "limit": CHAT_LIMIT, "offset": 0 });
+        let filters =
+            json!({ "with": ["participants", "lastmessage"], "sort": "lastmessage", "limit": CHAT_LIMIT, "offset": 0 });
         let raw: Vec<RawChat> = self.ask(Route::Chats, Some(filters)).await?;
         Ok(raw.iter().map(|raw| to_chat(raw, &MapOptions::default())).collect())
     }
 
     /// One request, by date with the newest first, and what time the server had.
-    async fn page(&self, mut filters: Value, limit: u32, offset: usize) -> Result<(Vec<RawMessage>, Option<Millis>), String> {
+    async fn page(
+        &self,
+        mut filters: Value,
+        limit: u32,
+        offset: usize,
+    ) -> Result<(Vec<RawMessage>, Option<Millis>), String> {
         filters["sort"] = json!("DESC");
         filters["limit"] = json!(limit);
         filters["offset"] = json!(offset);
@@ -357,7 +400,12 @@ impl BlueBubbles {
     /// no chats: a row that is not in one yet would be left out, and turn up later before a cursor
     /// that is already past it.
     async fn after(&self, row: i64) -> Result<(Vec<RawMessage>, Option<Millis>), String> {
-        self.page(json!({ "where": [{ "statement": "message.ROWID > :row", "args": { "row": row } }] }), MESSAGE_LIMIT, 0).await
+        self.page(
+            json!({ "where": [{ "statement": "message.ROWID > :row", "args": { "row": row } }] }),
+            MESSAGE_LIMIT,
+            0,
+        )
+        .await
     }
 
     /// An answer that is not full is all there is at one moment. The server only sorts by date,
@@ -406,10 +454,17 @@ impl BlueBubbles {
     }
 
     /// A tapback is a row of its own on the server.
-    async fn messages(&self, text: Option<&str>, chats: Option<Vec<String>>, limit: usize) -> Result<Vec<Message>, String> {
+    async fn messages(
+        &self,
+        text: Option<&str>,
+        chats: Option<Vec<String>>,
+        limit: usize,
+    ) -> Result<Vec<Message>, String> {
         let chosen = SearchFilters { chat_guids: chats, ..SearchFilters::default() };
-        let mut clauses: Vec<Value> =
-            build_search_where(&chosen).into_iter().map(|clause| json!({ "statement": clause.statement, "args": clause.args.unwrap_or_else(|| json!({})) })).collect();
+        let mut clauses: Vec<Value> = build_search_where(&chosen)
+            .into_iter()
+            .map(|clause| json!({ "statement": clause.statement, "args": clause.args.unwrap_or_else(|| json!({})) }))
+            .collect();
         if let Some(text) = text {
             clauses.push(json!({ "statement": "message.text LIKE :text COLLATE NOCASE", "args": { "text": format!("%{text}%") } }));
         }
@@ -422,8 +477,13 @@ impl BlueBubbles {
             let (rows, _) = self.page(filters.clone(), PAGE, (page * PAGE) as usize).await?;
             let last = rows.len() < PAGE as usize;
             // `%` and `_` in the text are wildcards to the server.
-            let said = |message: &Message| text.is_none_or(|text| message.text.to_lowercase().contains(&text.to_lowercase()));
-            found.extend(rows.iter().map(plain).filter(|message| message.reaction.is_none() && message.group_event.is_none() && said(message)));
+            let said =
+                |message: &Message| text.is_none_or(|text| message.text.to_lowercase().contains(&text.to_lowercase()));
+            found.extend(
+                rows.iter()
+                    .map(plain)
+                    .filter(|message| message.reaction.is_none() && message.group_event.is_none() && said(message)),
+            );
             if last || found.len() >= limit {
                 break;
             }
@@ -445,7 +505,11 @@ macro_rules! ask {
 
 impl Reader {
     pub fn new(server: ServerConfig) -> Result<Self, String> {
-        let server = if is_petrel(&server.url) { Server::Petrel(Petrel::new(&server)?) } else { Server::BlueBubbles(BlueBubbles::new(server)?) };
+        let server = if is_petrel(&server.url) {
+            Server::Petrel(Petrel::new(&server)?)
+        } else {
+            Server::BlueBubbles(BlueBubbles::new(server)?)
+        };
         Ok(Self { server, book: tokio::sync::Mutex::default() })
     }
 
@@ -499,7 +563,12 @@ impl Reader {
     }
 
     /// The newest `limit` messages that say something.
-    pub async fn messages(&self, text: Option<&str>, chats: Option<Vec<String>>, limit: usize) -> Result<Vec<Message>, String> {
+    pub async fn messages(
+        &self,
+        text: Option<&str>,
+        chats: Option<Vec<String>>,
+        limit: usize,
+    ) -> Result<Vec<Message>, String> {
         ask!(self, messages(text, chats, limit))
     }
 

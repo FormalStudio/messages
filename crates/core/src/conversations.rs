@@ -32,7 +32,9 @@ pub fn group_chats(chats: &[Arc<Chat>], contacts: &ContactIndex) -> Grouping {
         })
         .collect();
     let mut unknown: AddressMap<&str> = AddressMap::default();
-    for (_, address, number) in people.iter().filter(|(_, address, _)| contacts.owner(address).is_none() && is_international(address)) {
+    for (_, address, number) in
+        people.iter().filter(|(_, address, _)| contacts.owner(address).is_none() && is_international(address))
+    {
         unknown.insert(address, number);
     }
     let mut by_key: HashMap<String, Vec<&Chat>> = HashMap::new();
@@ -85,12 +87,7 @@ pub fn conversation_key(grouping: &Grouping, guid: &str) -> String {
 
 /// The rows the sidebar shows: every chat not folded into another, in `state.chats` order.
 pub fn conversation_chats(state: &AppState) -> Vec<Arc<Chat>> {
-    state
-        .chats
-        .iter()
-        .filter(|chat| conversation_guid(&state.grouping, &chat.guid) == chat.guid)
-        .cloned()
-        .collect()
+    state.chats.iter().filter(|chat| conversation_guid(&state.grouping, &chat.guid) == chat.guid).cloned().collect()
 }
 
 /// Every loaded message across the members, oldest first.
@@ -99,7 +96,8 @@ pub fn conversation_messages(state: &AppState, guid: &str) -> Vec<Arc<Message>> 
     if members.len() == 1 {
         return state.messages.get(&members[0]).cloned().unwrap_or_default();
     }
-    let mut all: Vec<Arc<Message>> = members.iter().filter_map(|member| state.messages.get(member)).flatten().cloned().collect();
+    let mut all: Vec<Arc<Message>> =
+        members.iter().filter_map(|member| state.messages.get(member)).flatten().cloned().collect();
     all.sort_by_key(|message| message.date);
     all
 }
@@ -165,7 +163,12 @@ mod tests {
         Arc::new(Chat {
             guid: guid.into(),
             identifier: address.into(),
-            participants: vec![Handle { address: address.into(), service: Service::IMessage, name: None, avatar: None }],
+            participants: vec![Handle {
+                address: address.into(),
+                service: Service::IMessage,
+                name: None,
+                avatar: None,
+            }],
             last_activity,
             ..Chat::default()
         })
@@ -173,8 +176,17 @@ mod tests {
 
     #[test]
     fn folds_chats_that_share_a_contact_and_keeps_the_newest_primary() {
-        let chats = vec![chat("phone", "+32470000001", 5000), chat("mail", "papa@example.com", 1000), chat("other", "+15550000", 10)];
-        let contacts = vec![Contact { id: "papa".into(), name: "Papa".into(), addresses: vec!["+32 470 00 00 01".into(), "papa@example.com".into()], avatar: None }];
+        let chats = vec![
+            chat("phone", "+32470000001", 5000),
+            chat("mail", "papa@example.com", 1000),
+            chat("other", "+15550000", 10),
+        ];
+        let contacts = vec![Contact {
+            id: "papa".into(),
+            name: "Papa".into(),
+            addresses: vec!["+32 470 00 00 01".into(), "papa@example.com".into()],
+            avatar: None,
+        }];
         let grouping = group_chats(&chats, &ContactIndex::new(&contacts));
         assert_eq!(grouping.merged.get("phone"), Some(&vec!["phone".to_owned(), "mail".to_owned()]));
         assert_eq!(conversation_guid(&grouping, "mail"), "phone");
@@ -185,7 +197,8 @@ mod tests {
 
     #[test]
     fn an_address_on_two_cards_of_one_name_joins_neither_whatever_their_order() {
-        let chats = vec![chat("home", "+34922000001", 30), chat("father", "+34600000001", 20), chat("son", "+34600000002", 10)];
+        let chats =
+            vec![chat("home", "+34922000001", 30), chat("father", "+34600000001", 20), chat("son", "+34600000002", 10)];
         let card = |id: &str, own: &str| Contact {
             id: id.into(),
             name: "Juan Perez".into(),
@@ -224,7 +237,8 @@ mod tests {
 
     #[test]
     fn a_number_without_its_country_joins_the_only_one_it_can_be() {
-        let (bare, spain, france) = (chat("bare", "612345678", 30), chat("es", "+34612345678", 20), chat("fr", "+33612345678", 10));
+        let (bare, spain, france) =
+            (chat("bare", "612345678", 30), chat("es", "+34612345678", 20), chat("fr", "+33612345678", 10));
         let strangers = |chats: &[Arc<Chat>]| group_chats(chats, &ContactIndex::default());
         for chats in [[bare.clone(), spain.clone()], [spain.clone(), bare.clone()]] {
             assert_eq!(conversation_guid(&strangers(&chats), "es"), "bare");
@@ -233,7 +247,12 @@ mod tests {
         assert!(strangers(&[france.clone(), bare, spain.clone()]).merged.is_empty());
 
         // The card says Marta, not which of the two is hers.
-        let card = Contact { id: "1".into(), name: "Marta".into(), addresses: vec!["612 34 56 78".into(), "marta@example.com".into()], avatar: None };
+        let card = Contact {
+            id: "1".into(),
+            name: "Marta".into(),
+            addresses: vec!["612 34 56 78".into(), "marta@example.com".into()],
+            avatar: None,
+        };
         let contacts = ContactIndex::new(&[card]);
         let mail = chat("mail", "marta@example.com", 5);
         assert_eq!(conversation_guid(&group_chats(&[spain.clone(), mail.clone()], &contacts), "mail"), "es");

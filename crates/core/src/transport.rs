@@ -6,7 +6,10 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
-use crate::model::{Chat, Contact, FocusStatus, Handle, MacMark, Message, Millis, ScheduledMessage, ServerFeatures, ServerInfo, ServerMarks, Service, TapbackKind};
+use crate::model::{
+    Chat, Contact, FocusStatus, Handle, MacMark, Message, Millis, ScheduledMessage, ServerFeatures, ServerInfo,
+    ServerMarks, Service, TapbackKind,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ConnectionStatus {
@@ -61,7 +64,10 @@ pub struct StreamPoint {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TransportEvent {
-    Connection { status: ConnectionStatus, error: Option<String> },
+    Connection {
+        status: ConnectionStatus,
+        error: Option<String>,
+    },
     Server(ServerInfo),
     /// What the server can do from now on.
     Features(ServerFeatures),
@@ -69,31 +75,60 @@ pub enum TransportEvent {
     Message(Message),
     /// A new message on a stream that misses none, when it reached the Mac, and whether it came
     /// while this was not connected. Reactions arrive here too, for the news of them alone.
-    Stored { message: Message, stored_at: Millis, replayed: bool },
+    Stored {
+        message: Message,
+        stored_at: Millis,
+        replayed: bool,
+    },
     /// A message from before that was edited, read, delivered or refused since.
     MessageChanged(Message),
-    MessageRemoved { guid: String },
+    MessageRemoved {
+        guid: String,
+    },
     Chat(Chat),
-    ChatRemoved { chat_guid: String },
+    ChatRemoved {
+        chat_guid: String,
+    },
     /// The address book, each time the transport has read a new one.
     Contacts(Vec<Contact>),
     /// The picture of a group, which arrives after the chat does.
-    ChatIcon { chat_guid: String, icon: String },
+    ChatIcon {
+        chat_guid: String,
+        icon: String,
+    },
     /// Every chat there is, in place of what is known. What happened before it was not told.
-    Synced { chats: Vec<Chat> },
+    Synced {
+        chats: Vec<Chat>,
+    },
     /// Every event up to here was told: the stream can go on from it after a relaunch.
     Reached(StreamPoint),
     /// All that happened while this was not connected was told.
     CaughtUp,
     /// What became of a send, as the call that sent it would have answered.
-    Sent { temp_guid: String, outcome: TransportResult<Message> },
+    Sent {
+        temp_guid: String,
+        outcome: TransportResult<Message>,
+    },
     ScheduledChanged,
     /// Whether the Mac's own connection to Apple is up. Without it no message reaches the Mac.
-    AppleLink { up: bool },
-    Typing { chat_guid: String, typing: bool },
-    Read { chat_guid: String, read: bool },
+    AppleLink {
+        up: bool,
+    },
+    Typing {
+        chat_guid: String,
+        typing: bool,
+    },
+    Read {
+        chat_guid: String,
+        read: bool,
+    },
     /// `can_answer` is false on the legacy `incoming-facetime` path, which only names the caller.
-    FaceTime { call_uuid: String, status: FaceTimeStatus, from: Option<Handle>, can_answer: bool },
+    FaceTime {
+        call_uuid: String,
+        status: FaceTimeStatus,
+        from: Option<Handle>,
+        can_answer: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -267,7 +302,11 @@ impl Cleared {
 /// looks like and compares that with the one something was `meant` for. A pinned certificate
 /// settles which Mac it is. Where there is none nothing on the connection tells, and it goes by the table. It can miss one that looks the same (`ServerMarks`), or that
 /// takes over between this answer and the request. `heard` gets what the server says about itself.
-pub async fn looks_the_same(transport: &dyn Transport, meant: Option<&ServerMarks>, heard: impl FnOnce(ServerInfo)) -> TransportResult<Cleared> {
+pub async fn looks_the_same(
+    transport: &dyn Transport,
+    meant: Option<&ServerMarks>,
+    heard: impl FnOnce(ServerInfo),
+) -> TransportResult<Cleared> {
     let refused = |why: &str| Err(TransportError::Unsent(why.to_owned()));
     let Some(meant) = meant else { return refused(MAC_UNKNOWN) };
     let same_mac = async {
@@ -277,7 +316,8 @@ pub async fn looks_the_same(transport: &dyn Transport, meant: Option<&ServerMark
             (MacMark::Row { .. }, None) => Ok(false),
         }
     };
-    let (info, same_mac) = tokio::try_join!(transport.server_info(), same_mac).map_err(|error| TransportError::Unsent(error.to_string()))?;
+    let (info, same_mac) = tokio::try_join!(transport.server_info(), same_mac)
+        .map_err(|error| TransportError::Unsent(error.to_string()))?;
     let account = info.account().cloned();
     heard(info);
     match account {
@@ -301,7 +341,13 @@ pub trait MessageTable: Send + Sync {
     /// The messages in the rows after `after`, up to and including `through`, in row order.
     async fn load_rows(&self, after: i64, through: i64) -> TransportResult<Vec<StoredMessage>>;
     /// Messages read, delivered, edited or unsent after `since`, up to and including `until`.
-    async fn changed_messages(&self, since: Millis, until: Option<Millis>, limit: u32, offset: u32) -> TransportResult<Page<Message>>;
+    async fn changed_messages(
+        &self,
+        since: Millis,
+        until: Option<Millis>,
+        limit: u32,
+        offset: u32,
+    ) -> TransportResult<Page<Message>>;
 }
 
 #[async_trait]
@@ -341,11 +387,23 @@ pub trait Transport: Send + Sync + 'static {
     /// Asks whether the address book changed since it was last read, and emits `Contacts` when it did.
     async fn refresh_contacts(&self) -> TransportResult<()>;
 
-    async fn send_text(&self, cleared: Cleared, chat_guid: &str, text: &str, options: SendTextOptions) -> TransportResult<Message>;
+    async fn send_text(
+        &self,
+        cleared: Cleared,
+        chat_guid: &str,
+        text: &str,
+        options: SendTextOptions,
+    ) -> TransportResult<Message>;
     /// Opens the file, and makes a smaller one first where the server would refuse it. Sends
     /// nothing, and can take as long as the disk does.
     async fn prepare_attachment(&self, path: &Path) -> TransportResult<Upload>;
-    async fn send_attachment(&self, cleared: Cleared, chat_guid: &str, upload: Upload, options: SendAttachmentOptions) -> TransportResult<Message>;
+    async fn send_attachment(
+        &self,
+        cleared: Cleared,
+        chat_guid: &str,
+        upload: Upload,
+        options: SendAttachmentOptions,
+    ) -> TransportResult<Message>;
     /// What became of a send whose answer was lost, told the way that answer would have been:
     /// `Queued` is one that is not over, and `Network` that nobody could say. `epoch` is the journal
     /// it was written for, and `written` when. A server that does not keep track of its sends never knows.
@@ -354,23 +412,60 @@ pub trait Transport: Send + Sync + 'static {
     }
     /// Downloads into the attachment cache when needed and returns the shared local path.
     /// A second call for a file that is on its way joins the first, and only the first one's `progress` is told.
-    async fn attachment_path(&self, attachment_guid: &str, options: AttachmentPathOptions, progress: OnProgress) -> TransportResult<PathBuf>;
+    async fn attachment_path(
+        &self,
+        attachment_guid: &str,
+        options: AttachmentPathOptions,
+        progress: OnProgress,
+    ) -> TransportResult<PathBuf>;
 
-    async fn create_chat(&self, cleared: Cleared, addresses: &[String], first_message: &str, service: Option<Service>) -> TransportResult<Chat>;
+    async fn create_chat(
+        &self,
+        cleared: Cleared,
+        addresses: &[String],
+        first_message: &str,
+        service: Option<Service>,
+    ) -> TransportResult<Chat>;
     async fn mark_read(&self, cleared: Cleared, chat_guid: &str) -> TransportResult<()>;
     async fn delete_chat(&self, cleared: Cleared, chat_guid: &str) -> TransportResult<()>;
 
     /// The server holds the message and sends it once `send_at` passes; the client does no waiting.
-    async fn schedule_text(&self, cleared: Cleared, chat_guid: &str, text: &str, send_at: Millis) -> TransportResult<ScheduledMessage>;
+    async fn schedule_text(
+        &self,
+        cleared: Cleared,
+        chat_guid: &str,
+        text: &str,
+        send_at: Millis,
+    ) -> TransportResult<ScheduledMessage>;
     async fn list_scheduled(&self) -> TransportResult<Vec<ScheduledMessage>>;
     async fn cancel_scheduled(&self, cleared: Cleared, id: &str) -> TransportResult<()>;
 
     // Everything below needs the private API (SIP disabled, helper connected).
-    async fn react(&self, cleared: Cleared, chat_guid: &str, message_guid: &str, kind: TapbackKind, options: ReactOptions) -> TransportResult<()>;
+    async fn react(
+        &self,
+        cleared: Cleared,
+        chat_guid: &str,
+        message_guid: &str,
+        kind: TapbackKind,
+        options: ReactOptions,
+    ) -> TransportResult<()>;
     async fn set_typing(&self, chat_guid: &str, typing: bool) -> TransportResult<()>;
     async fn mark_unread(&self, cleared: Cleared, chat_guid: &str) -> TransportResult<()>;
-    async fn edit_message(&self, cleared: Cleared, chat_guid: &str, message_guid: &str, text: &str, options: EditOptions) -> TransportResult<Message>;
-    async fn unsend_message(&self, cleared: Cleared, chat_guid: &str, message_guid: &str, part_index: Option<u32>) -> TransportResult<()>;
+    async fn edit_message(
+        &self,
+        cleared: Cleared,
+        chat_guid: &str,
+        message_guid: &str,
+        text: &str,
+        options: EditOptions,
+    ) -> TransportResult<Message>;
+    async fn unsend_message(
+        &self,
+        cleared: Cleared,
+        chat_guid: &str,
+        message_guid: &str,
+        part_index: Option<u32>,
+    ) -> TransportResult<()>;
     async fn rename_group(&self, cleared: Cleared, chat_guid: &str, name: &str) -> TransportResult<()>;
     async fn add_participant(&self, cleared: Cleared, chat_guid: &str, address: &str) -> TransportResult<()>;
     async fn remove_participant(&self, cleared: Cleared, chat_guid: &str, address: &str) -> TransportResult<()>;

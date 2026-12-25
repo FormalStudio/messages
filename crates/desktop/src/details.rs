@@ -214,7 +214,14 @@ impl Details {
 
     /// The snapshot with the person's picture pinned at its centre, where the agent framed the
     /// location, and the accuracy circle around it when that fits the map.
-    fn map(&self, handle: &Handle, location: &FriendLocation, map: Option<PathBuf>, name: &str, theme: &Theme) -> impl IntoElement {
+    fn map(
+        &self,
+        handle: &Handle,
+        location: &FriendLocation,
+        map: Option<PathBuf>,
+        name: &str,
+        theme: &Theme,
+    ) -> impl IntoElement {
         let (width, height) = (MAP_SIZE.0 as f32, MAP_SIZE.1 as f32);
         let radius = location
             .accuracy
@@ -535,33 +542,27 @@ impl Render for Details {
                     .px_3()
                     .gap_1()
                     .when(adwaita, |rows| rows.gap_2())
-                    .child(
-                        toggle_row(
-                            switch("details-pin")
-                                .label("Pinned")
-                                .checked(chat.pinned)
-                                .on_toggle(move |_, window, cx| crate::ui::dispatch(window, cx, pin.clone())),
-                            "Pinned",
-                        ),
-                    )
-                    .child(
-                        toggle_row(
-                            switch("details-mute")
-                                .label("Hide Alerts")
-                                .checked(chat.muted)
-                                .on_toggle(move |_, window, cx| crate::ui::dispatch(window, cx, mute.clone())),
-                            "Hide Alerts",
-                        ),
-                    )
-                    .child(
-                        toggle_row(
-                            switch("details-receipts")
-                                .label("Send Read Receipts")
-                                .checked(!receipts_off)
-                                .on_toggle(move |_, window, cx| crate::ui::dispatch(window, cx, receipts.clone())),
-                            "Send Read Receipts",
-                        ),
-                    )
+                    .child(toggle_row(
+                        switch("details-pin")
+                            .label("Pinned")
+                            .checked(chat.pinned)
+                            .on_toggle(move |_, window, cx| crate::ui::dispatch(window, cx, pin.clone())),
+                        "Pinned",
+                    ))
+                    .child(toggle_row(
+                        switch("details-mute")
+                            .label("Hide Alerts")
+                            .checked(chat.muted)
+                            .on_toggle(move |_, window, cx| crate::ui::dispatch(window, cx, mute.clone())),
+                        "Hide Alerts",
+                    ))
+                    .child(toggle_row(
+                        switch("details-receipts")
+                            .label("Send Read Receipts")
+                            .checked(!receipts_off)
+                            .on_toggle(move |_, window, cx| crate::ui::dispatch(window, cx, receipts.clone())),
+                        "Send Read Receipts",
+                    ))
                     .child(
                         button("details-unread", if chat.unread { "Mark as Read" } else { "Mark as Unread" }).on_click(
                             move |_, window, cx| crate::ui::dispatch_boxed(window, cx, unread_action.boxed_clone()),

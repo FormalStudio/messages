@@ -57,7 +57,14 @@ pub async fn probe(path: &Path) -> Option<VideoInfo> {
         return None;
     }
     let output = crate::process::async_command("ffprobe")
-        .args(["-v", "error", "-show_entries", "stream=codec_type,width,height,avg_frame_rate,r_frame_rate:stream_side_data=rotation:format=duration", "-of", "json"])
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,width,height,avg_frame_rate,r_frame_rate:stream_side_data=rotation:format=duration",
+            "-of",
+            "json",
+        ])
         .arg(path)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -79,8 +86,10 @@ fn parse_rate(text: &str) -> Option<f64> {
 fn parse_probe(json: &str) -> Option<VideoInfo> {
     let value: serde_json::Value = serde_json::from_str(json).ok()?;
     let streams = value.get("streams")?.as_array()?;
-    let video = streams.iter().find(|stream| stream.get("codec_type").and_then(|kind| kind.as_str()) == Some("video"))?;
-    let has_audio = streams.iter().any(|stream| stream.get("codec_type").and_then(|kind| kind.as_str()) == Some("audio"));
+    let video =
+        streams.iter().find(|stream| stream.get("codec_type").and_then(|kind| kind.as_str()) == Some("video"))?;
+    let has_audio =
+        streams.iter().any(|stream| stream.get("codec_type").and_then(|kind| kind.as_str()) == Some("audio"));
     let mut width = video.get("width")?.as_u64()? as u32;
     let mut height = video.get("height")?.as_u64()? as u32;
     let rotation = video
@@ -91,8 +100,16 @@ fn parse_probe(json: &str) -> Option<VideoInfo> {
     if (rotation.abs().rem_euclid(180.) - 90.).abs() < 1. {
         std::mem::swap(&mut width, &mut height);
     }
-    let fps = ["avg_frame_rate", "r_frame_rate"].iter().find_map(|key| video.get(key).and_then(|rate| rate.as_str()).and_then(parse_rate)).unwrap_or(30.);
-    let duration = value.get("format").and_then(|format| format.get("duration")).and_then(|duration| duration.as_str()).and_then(|text| text.parse().ok()).unwrap_or(0.);
+    let fps = ["avg_frame_rate", "r_frame_rate"]
+        .iter()
+        .find_map(|key| video.get(key).and_then(|rate| rate.as_str()).and_then(parse_rate))
+        .unwrap_or(30.);
+    let duration = value
+        .get("format")
+        .and_then(|format| format.get("duration"))
+        .and_then(|duration| duration.as_str())
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(0.);
     (width > 0 && height > 0).then_some(VideoInfo { width, height, fps: fps.clamp(1., 240.), duration, has_audio })
 }
 
@@ -110,7 +127,10 @@ enum Audio {
     Pending,
     Sink(Arc<AudioSink>),
     /// No track or no device: wall time paces the picture.
-    Wall { running_since: Option<Instant>, elapsed: Duration },
+    Wall {
+        running_since: Option<Instant>,
+        elapsed: Duration,
+    },
 }
 
 struct Clock {
@@ -126,7 +146,9 @@ impl Clock {
         match &*audio {
             Audio::Pending => None,
             Audio::Sink(sink) => Some(self.start + sink.position()),
-            Audio::Wall { running_since, elapsed } => Some(self.start + (*elapsed + running_since.map(|since| since.elapsed()).unwrap_or_default()).as_secs_f64()),
+            Audio::Wall { running_since, elapsed } => Some(
+                self.start + (*elapsed + running_since.map(|since| since.elapsed()).unwrap_or_default()).as_secs_f64(),
+            ),
         }
     }
 
@@ -196,9 +218,23 @@ impl Playback {
     /// frame, and sends frames on `frames` as their time comes. The channel
     /// closes when the file ends or the picture decoder fails.
     #[allow(clippy::too_many_arguments)]
-    pub fn start(runtime: &tokio::runtime::Handle, path: &Path, info: &VideoInfo, width: u32, height: u32, start: f64, muted: bool, frames: mpsc::Sender<VideoFrame>) -> Playback {
+    pub fn start(
+        runtime: &tokio::runtime::Handle,
+        path: &Path,
+        info: &VideoInfo,
+        width: u32,
+        height: u32,
+        start: f64,
+        muted: bool,
+        frames: mpsc::Sender<VideoFrame>,
+    ) -> Playback {
         let start = start.clamp(0., info.duration.max(0.));
-        let clock = Arc::new(Clock { start, audio: Mutex::new(Audio::Pending), paused: AtomicBool::new(false), muted: AtomicBool::new(muted) });
+        let clock = Arc::new(Clock {
+            start,
+            audio: Mutex::new(Audio::Pending),
+            paused: AtomicBool::new(false),
+            muted: AtomicBool::new(muted),
+        });
         let (paused, paused_rx) = watch::channel(false);
         let ended = Arc::new(AtomicBool::new(false));
         let position = Arc::new(AtomicU64::new(start.to_bits()));
@@ -208,7 +244,18 @@ impl Playback {
         } else {
             clock.set_wall();
         }
-        tasks.push(runtime.spawn(run_video(path.to_path_buf(), start, info.fps, width, height, clock.clone(), paused_rx, frames, position.clone(), ended.clone())));
+        tasks.push(runtime.spawn(run_video(
+            path.to_path_buf(),
+            start,
+            info.fps,
+            width,
+            height,
+            clock.clone(),
+            paused_rx,
+            frames,
+            position.clone(),
+            ended.clone(),
+        )));
         Playback { clock, paused, ended, position, tasks }
     }
 
@@ -249,11 +296,37 @@ impl Drop for Playback {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_video(path: PathBuf, start: f64, fps: f64, width: u32, height: u32, clock: Arc<Clock>, mut paused: watch::Receiver<bool>, frames: mpsc::Sender<VideoFrame>, position: Arc<AtomicU64>, ended: Arc<AtomicBool>) {
+async fn run_video(
+    path: PathBuf,
+    start: f64,
+    fps: f64,
+    width: u32,
+    height: u32,
+    clock: Arc<Clock>,
+    mut paused: watch::Receiver<bool>,
+    frames: mpsc::Sender<VideoFrame>,
+    position: Arc<AtomicU64>,
+    ended: Arc<AtomicBool>,
+) {
     let spawned = crate::process::async_command("ffmpeg")
         .args(["-v", "error", "-nostdin", "-ss", &format!("{start:.3}"), "-i"])
         .arg(&path)
-        .args(["-map", "0:v:0", "-an", "-fps_mode", "cfr", "-r", &format!("{fps:.4}"), "-vf", &format!("scale={width}:{height}"), "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1"])
+        .args([
+            "-map",
+            "0:v:0",
+            "-an",
+            "-fps_mode",
+            "cfr",
+            "-r",
+            &format!("{fps:.4}"),
+            "-vf",
+            &format!("scale={width}:{height}"),
+            "-pix_fmt",
+            "bgra",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -315,7 +388,18 @@ async fn run_audio(path: PathBuf, start: f64, clock: Arc<Clock>) {
     let spawned = crate::process::async_command("ffmpeg")
         .args(["-v", "error", "-nostdin", "-ss", &format!("{start:.3}"), "-i"])
         .arg(&path)
-        .args(["-map", "0:a:0", "-vn", "-f", "f32le", "-ac", &format.channels.to_string(), "-ar", &format.rate.to_string(), "pipe:1"])
+        .args([
+            "-map",
+            "0:a:0",
+            "-vn",
+            "-f",
+            "f32le",
+            "-ac",
+            &format.channels.to_string(),
+            "-ar",
+            &format.rate.to_string(),
+            "pipe:1",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -386,7 +470,27 @@ mod tests {
         let path = dir.join("pattern.mp4");
         if !path.exists() {
             let status = std::process::Command::new("ffmpeg")
-                .args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=30:duration=1", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:v", "mpeg4", "-c:a", "aac", "-shortest", "-f", "mp4"])
+                .args([
+                    "-v",
+                    "error",
+                    "-nostdin",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=160x120:rate=30:duration=1",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:duration=1",
+                    "-c:v",
+                    "mpeg4",
+                    "-c:a",
+                    "aac",
+                    "-shortest",
+                    "-f",
+                    "mp4",
+                ])
                 .arg(&path)
                 .status()
                 .ok()?;

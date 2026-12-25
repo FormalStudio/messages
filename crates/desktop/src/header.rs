@@ -169,7 +169,8 @@ pub fn identity(shown: bool, stacked: bool, cx: &mut App) -> Option<AnyElement> 
         .bezel(Bezel::Borderless)
         .tooltip(subtitle(&chat, &handles, sharing))
         .on_click(|_, window, cx| crate::ui::dispatch(window, cx, ToggleInfo));
-    let moon = silenced.then(|| icon(Icon::Moon, 11.).text_color(theme.text.secondary).label("Focus on").id("silenced"));
+    let moon =
+        silenced.then(|| icon(Icon::Moon, 11.).text_color(theme.text.secondary).label("Focus on").id("silenced"));
     if stacked {
         return Some(
             v_flex()

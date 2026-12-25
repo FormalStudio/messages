@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::model::{chat_title, handle_name, Chat};
+use crate::model::{Chat, chat_title, handle_name};
 
 const WORD_START_BONUS: f64 = 8.0;
 const CONSECUTIVE_BONUS: f64 = 6.0;

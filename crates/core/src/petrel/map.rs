@@ -10,8 +10,8 @@ use crate::attachments::{DownloadPlan, download_plan};
 use crate::bluebubbles::map::{clean_text, is_plain, merge_runs, text_effect};
 use crate::contacts::ContactIndex;
 use crate::model::{
-    Attachment, Capabilities, Chat, Contact, FeatureOff, GroupEvent, Handle, Message, MessagePart, Reaction, RichRun, ScheduledMessage, ServerFeatures,
-    ServerInfo, Service, Tapback, TapbackKind, UNKNOWN_MIME, UrlPreview,
+    Attachment, Capabilities, Chat, Contact, FeatureOff, GroupEvent, Handle, Message, MessagePart, Reaction, RichRun,
+    ScheduledMessage, ServerFeatures, ServerInfo, Service, Tapback, TapbackKind, UNKNOWN_MIME, UrlPreview,
 };
 
 const LINK_BALLOON: &str = "com.apple.messages.URLBalloonProvider";
@@ -61,7 +61,10 @@ pub fn from_kind(kind: TapbackKind) -> ReactionKind {
 
 /// How each file of `message` is asked for.
 pub(super) fn downloads(message: &proto::Message) -> impl Iterator<Item = (String, DownloadPlan)> {
-    message.attachments().filter(|file| file.ready).map(|file| (file.guid.clone(), download_plan(Some(&file.name), Some(&file.mime), file.sticker)))
+    message
+        .attachments()
+        .filter(|file| file.ready)
+        .map(|file| (file.guid.clone(), download_plan(Some(&file.name), Some(&file.mime), file.sticker)))
 }
 
 fn to_attachment(file: &proto::Attachment, local_path: Option<PathBuf>) -> Attachment {
@@ -98,8 +101,12 @@ fn to_parts(parts: &[Part]) -> Option<Vec<MessagePart>> {
     let shown: Vec<MessagePart> = parts
         .iter()
         .filter_map(|part| match part {
-            Part::Text { runs, .. } => Some(merge_runs(runs.iter().map(to_run).collect())).filter(|runs| !runs.is_empty()).map(|runs| MessagePart::Text { runs }),
-            Part::Attachment { index, attachment } => attachment.ready.then(|| MessagePart::Attachment { guid: attachment.guid.clone(), part: *index }),
+            Part::Text { runs, .. } => Some(merge_runs(runs.iter().map(to_run).collect()))
+                .filter(|runs| !runs.is_empty())
+                .map(|runs| MessagePart::Text { runs }),
+            Part::Attachment { index, attachment } => {
+                attachment.ready.then(|| MessagePart::Attachment { guid: attachment.guid.clone(), part: *index })
+            }
             Part::Unsent { .. } => None,
         })
         .collect();
@@ -157,7 +164,11 @@ pub fn to_message(raw: &proto::Message, contacts: &ContactIndex, paths: &HashMap
         delivered_quietly: raw.delivered_quietly.then_some(true),
         notified: raw.notified.then_some(true),
         service: to_service(raw.service),
-        attachments: raw.attachments().filter(|file| file.ready).map(|file| to_attachment(file, paths.get(&file.guid).cloned())).collect(),
+        attachments: raw
+            .attachments()
+            .filter(|file| file.ready)
+            .map(|file| to_attachment(file, paths.get(&file.guid).cloned()))
+            .collect(),
         attachment_pending: raw.attachments().any(|file| !file.ready),
         tapbacks: tapbacks.collect(),
         parts: to_parts(&raw.parts),
@@ -169,7 +180,11 @@ pub fn to_message(raw: &proto::Message, contacts: &ContactIndex, paths: &HashMap
         is_audio: raw.audio,
         group_event: raw.event.as_ref().map(|event| to_group_event(event, raw.service, contacts)),
         reaction: None,
-        balloon_bundle_id: raw.link.as_ref().map(|_| LINK_BALLOON.to_owned()).or_else(|| raw.app.as_ref().map(|app| app.bundle.clone())),
+        balloon_bundle_id: raw
+            .link
+            .as_ref()
+            .map(|_| LINK_BALLOON.to_owned())
+            .or_else(|| raw.app.as_ref().map(|app| app.bundle.clone())),
         url_preview: raw.link.as_ref().map(|link| UrlPreview {
             url: link.url.clone(),
             title: link.title.clone(),
@@ -190,12 +205,23 @@ pub fn to_reaction(raw: &proto::Reaction, on: &proto::Message, contacts: &Contac
         sender: raw.from.as_ref().map(|address| to_handle(address, on.service, contacts)),
         date: raw.date,
         service: to_service(on.service),
-        reaction: Some(Reaction { target_guid: on.guid.clone(), kind: to_kind(raw.kind)?, emoji: raw.emoji.clone(), removed: false, part: raw.part }),
+        reaction: Some(Reaction {
+            target_guid: on.guid.clone(),
+            kind: to_kind(raw.kind)?,
+            emoji: raw.emoji.clone(),
+            removed: false,
+            part: raw.part,
+        }),
         ..Message::default()
     })
 }
 
-pub fn to_chat(raw: &proto::Chat, icon: Option<String>, contacts: &ContactIndex, paths: &HashMap<String, PathBuf>) -> Chat {
+pub fn to_chat(
+    raw: &proto::Chat,
+    icon: Option<String>,
+    contacts: &ContactIndex,
+    paths: &HashMap<String, PathBuf>,
+) -> Chat {
     let last_message = raw.last_message.as_ref().map(|message| to_message(message, contacts, paths));
     Chat {
         guid: raw.guid.clone(),
@@ -286,7 +312,12 @@ pub fn to_features(raw: &[proto::FeatureState]) -> ServerFeatures {
             focus_status: false,
         },
         off: off
-            .filter_map(|state| Some(FeatureOff { name: feature_name(state.feature)?.to_owned(), reason: state.reason.clone().unwrap_or_default() }))
+            .filter_map(|state| {
+                Some(FeatureOff {
+                    name: feature_name(state.feature)?.to_owned(),
+                    reason: state.reason.clone().unwrap_or_default(),
+                })
+            })
             .collect(),
     }
 }

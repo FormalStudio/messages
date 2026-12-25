@@ -97,7 +97,8 @@ const QUICK_REACTIONS: usize = 6;
 pub fn quick_reactions(counts: &HashMap<String, u32>, any_emoji: bool, mine: Option<&str>) -> Vec<String> {
     let named: Vec<&str> = TapbackKind::NAMED.into_iter().map(|kind| tapback_glyph(kind, None)).collect();
     let sendable = |glyph: &str| any_emoji || named.contains(&glyph);
-    let mut others: Vec<&str> = counts.keys().map(String::as_str).filter(|glyph| any_emoji && !named.contains(glyph)).collect();
+    let mut others: Vec<&str> =
+        counts.keys().map(String::as_str).filter(|glyph| any_emoji && !named.contains(glyph)).collect();
     others.sort_unstable();
     let mut row: Vec<&str> = named.iter().copied().chain(others).collect();
     row.sort_by_key(|glyph| std::cmp::Reverse(counts.get(*glyph).copied().unwrap_or(0)));
@@ -208,7 +209,9 @@ pub struct RichRun {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum MessagePart {
-    Text { runs: Vec<RichRun> },
+    Text {
+        runs: Vec<RichRun>,
+    },
     Attachment {
         guid: String,
         /// Its index on the server, which counts parts that are not shown here too.
@@ -239,7 +242,9 @@ pub enum FocusStatus {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum GroupEvent {
-    Rename { title: String },
+    Rename {
+        title: String,
+    },
     /// The sender added `who`.
     Join {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -464,7 +469,11 @@ impl ServerFeatures {
         }
         let line = |(reason, names): (&str, Vec<&str>)| {
             let names = names.join(", ");
-            if reason.is_empty() { format!("Off on the Mac: {names}.") } else { format!("{reason}. Off for now: {names}.") }
+            if reason.is_empty() {
+                format!("Off on the Mac: {names}.")
+            } else {
+                format!("{reason}. Off for now: {names}.")
+            }
         };
         lines.into_iter().map(line).collect()
     }
@@ -660,7 +669,13 @@ mod tests {
     use super::*;
 
     fn info(macos: &str, private_api: bool, helper_connected: bool) -> ServerInfo {
-        ServerInfo { version: "1.9.9".into(), macos_version: Some(macos.into()), private_api, helper_connected, ..ServerInfo::default() }
+        ServerInfo {
+            version: "1.9.9".into(),
+            macos_version: Some(macos.into()),
+            private_api,
+            helper_connected,
+            ..ServerInfo::default()
+        }
     }
 
     #[test]
@@ -675,14 +690,19 @@ mod tests {
 
     #[test]
     fn the_quick_row_goes_by_use_and_falls_back_to_the_named_tapbacks() {
-        let named: Vec<String> = TapbackKind::NAMED.into_iter().map(|kind| tapback_glyph(kind, None).to_owned()).collect();
+        let named: Vec<String> =
+            TapbackKind::NAMED.into_iter().map(|kind| tapback_glyph(kind, None).to_owned()).collect();
         assert_eq!(quick_reactions(&HashMap::new(), true, None), named);
 
-        let counts = HashMap::from([("\u{1F602}".to_owned(), 3), ("\u{1F525}".to_owned(), 5), ("\u{1F44D}".to_owned(), 1)]);
+        let counts =
+            HashMap::from([("\u{1F602}".to_owned(), 3), ("\u{1F525}".to_owned(), 5), ("\u{1F44D}".to_owned(), 1)]);
         let row = quick_reactions(&counts, true, None);
         assert_eq!(row, ["\u{1F525}", "\u{1F602}", "\u{1F44D}", "\u{2764}\u{FE0F}", "\u{1F44E}", "\u{203C}\u{FE0F}"]);
         let classic = quick_reactions(&counts, false, Some("\u{1F525}"));
-        assert_eq!(classic, ["\u{1F602}", "\u{1F44D}", "\u{2764}\u{FE0F}", "\u{1F44E}", "\u{203C}\u{FE0F}", "\u{2753}"]);
+        assert_eq!(
+            classic,
+            ["\u{1F602}", "\u{1F44D}", "\u{2764}\u{FE0F}", "\u{1F44E}", "\u{203C}\u{FE0F}", "\u{2753}"]
+        );
 
         let mine = quick_reactions(&counts, true, Some("\u{1F389}"));
         assert_eq!((mine.len(), mine.last().map(String::as_str)), (6, Some("\u{1F389}")));
@@ -713,8 +733,22 @@ mod tests {
     fn a_reaction_goes_on_the_attachments_part_or_where_mine_is_already() {
         let photo = |guid: &str, part| MessagePart::Attachment { guid: guid.into(), part };
         let mut message = Message { parts: Some(vec![photo("one", 1), photo("two", 3)]), ..Message::default() };
-        assert_eq!((reaction_part(&message, Some("two")), reaction_part(&message, Some("gone")), reaction_part(&message, None)), (3, 0, 0));
-        message.tapbacks = vec![Tapback { guid: "t".into(), kind: TapbackKind::Love, emoji: None, from_me: true, sender: None, part: 1 }];
+        assert_eq!(
+            (
+                reaction_part(&message, Some("two")),
+                reaction_part(&message, Some("gone")),
+                reaction_part(&message, None)
+            ),
+            (3, 0, 0)
+        );
+        message.tapbacks = vec![Tapback {
+            guid: "t".into(),
+            kind: TapbackKind::Love,
+            emoji: None,
+            from_me: true,
+            sender: None,
+            part: 1,
+        }];
         assert_eq!((reaction_part(&message, Some("two")), reaction_part(&message, None)), (3, 1));
     }
 
@@ -724,18 +758,38 @@ mod tests {
         assert!(!off.reactions && !off.typing && !off.read_receipts && !off.edit && !off.focus_status);
         assert!(off.scheduled_messages);
         let on = capabilities_for(Some(&info("15.1", true, true)));
-        assert!(on.reactions && on.typing && on.read_receipts && on.edit && on.unsend && on.facetime && on.focus_status && on.mark_unread);
+        assert!(
+            on.reactions
+                && on.typing
+                && on.read_receipts
+                && on.edit
+                && on.unsend
+                && on.facetime
+                && on.focus_status
+                && on.mark_unread
+        );
     }
 
     #[test]
     fn an_unnamed_group_is_titled_by_first_names() {
-        let person = |name: Option<&str>, address: &str| Handle { address: address.into(), service: Service::default(), name: name.map(Into::into), avatar: None };
+        let person = |name: Option<&str>, address: &str| Handle {
+            address: address.into(),
+            service: Service::default(),
+            name: name.map(Into::into),
+            avatar: None,
+        };
         let group = |people: Vec<Handle>| Chat { is_group: true, participants: people, ..Chat::default() };
         let (ana, ben) = (person(Some("Ana Ruiz"), "a@x"), person(Some("Ben Okafor"), "b@x"));
         let (cleo, dan) = (person(Some("Cleo"), "c@x"), person(None, "+14155550100"));
         assert_eq!(chat_title(&group(vec![ana.clone(), ben.clone()])), "Ana & Ben");
-        assert_eq!(chat_title(&group(vec![ana.clone(), ben.clone(), cleo.clone(), dan.clone()])), "Ana, Ben, Cleo & +14155550100");
-        assert_eq!(chat_title(&group(vec![ana.clone(), ben.clone(), cleo, dan, ana.clone()])), "Ana, Ben, Cleo & 2 more");
+        assert_eq!(
+            chat_title(&group(vec![ana.clone(), ben.clone(), cleo.clone(), dan.clone()])),
+            "Ana, Ben, Cleo & +14155550100"
+        );
+        assert_eq!(
+            chat_title(&group(vec![ana.clone(), ben.clone(), cleo, dan, ana.clone()])),
+            "Ana, Ben, Cleo & 2 more"
+        );
         let named = Chat { display_name: Some("Family".into()), ..group(vec![ana.clone(), ben]) };
         assert_eq!(chat_title(&named), "Family");
         assert_eq!(chat_title(&Chat { participants: vec![ana], ..Chat::default() }), "Ana Ruiz");
