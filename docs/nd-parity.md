@@ -72,7 +72,7 @@ The GPUI build stays the default until they close.
 - [x] Quick reactions on top of the message menu, ordered by use, and the picker of every emoji: nd's menu button row (a submenu on macOS) and `emoji_picker_at_menu` (`reactions.rs`; tier 2 `frame`, `react_and_reply`)
 - [x] Send (t3: sending shows the bubble and clears the field)
 - [x] Rows newer than open fade in (t3 `parity::real_a_new_row_fades_in`, frames); late tapbacks fade in (nd tier 2 `msg_gaps`)
-- [x] Timestamp column on hover (t3 `shots::real_hover_and_lightbox_video_are_captured`, shot)
+- [x] Timestamp column on hover (t3 `shots::real_hover_and_previewed_video_are_captured`, shot)
 - [x] Swipe right to reply: the message follows two fingers and letting go past 64 px replies, nd's `RowActions::swipe_to_act` on every platform. A shorter or cancelled swipe only springs back (tier 2 `frame`, `react_and_reply`; on macOS t3 `shots::real_swipe_to_reply_is_captured`, a two-finger swipe posted at the HID tap)
 - [x] A click on a bubble leaves its row unhighlighted: the transcript has no selection (t3 shot `shot-swipe-clicked.png`)
 
@@ -82,7 +82,7 @@ The GPUI build stays the default until they close.
 - [x] Images sized from the attachment before they load, decoded at display size, GIFs animate (shot; t3 tail test)
 - [x] Photo grid with "+N" (code; demo grid seen as two tiles in a shot)
 - [x] Video poster with play mark and duration, a click or double click opens Quick Look (shot)
-- [x] On macOS a click on a picture leaves it and a double click opens Quick Look, as in Messages (t3 `parity::real_a_double_clicked_picture_opens_quick_look`); Linux and Windows open the viewer on a click
+- [x] On macOS a click on a picture leaves it and a double click opens Quick Look, as in Messages (t3 `parity::real_a_double_clicked_picture_opens_quick_look`); Linux and Windows open nd's preview window on a click
 - [x] A double click on a bubble's text opens the tapback picker and selects no word; the text stays selectable by drag and triple click (nd tier 2 `msg_gaps`; t3 `parity::real_a_double_clicked_bubble_opens_the_tapbacks`, captured)
 - [x] Voice note pill with play/stop (core player, as before) (code)
 - [x] Stickers, file pills, link cards (code; link card in a shot of Ben's chat not taken)
@@ -116,10 +116,9 @@ The GPUI build stays the default until they close.
 - [x] Details scroll on their own (inspector pane)
 - [x] Header hover fade: nd fades the private `NSScrollPocket`; the public API (`NSScrollEdgeEffectStyle`, macOS 26.1) only picks soft or hard and cannot hide or fade the effect, so it stays
 
-## Lightbox
-- [x] Every picture and video of the thread, previous and next (buttons, Left/Right, j/k), Copy, Open, Close (code; not driven)
-- [x] In-app video playback: Quick Look on macOS, as Messages (t3 captures the panel playing the demo clip); the lightbox plays it with nd `video()` where there is no Quick Look
-- [x] Fade in and out (nd panels fade, tier 2)
+## Preview window
+- [x] nd's `preview` in its window form on Linux and Windows: every picture and video of the thread, previous and next (buttons, Left/Right), zoom and pan, Save, Copy, Open, download progress and Try again (`viewer.rs` tests, tier 1)
+- [x] In-app video playback: Quick Look on macOS, as Messages (t3 captures the panel playing the demo clip); nd's preview window plays it where there is no Quick Look
 
 ## System
 - [x] Desktop notifications for messages while in the background (nd-system; not seen on screen)

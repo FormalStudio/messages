@@ -8,11 +8,11 @@ pub mod composer;
 pub mod connect;
 pub mod details;
 pub mod header;
-pub mod lightbox;
 pub mod message;
 pub mod migrate;
 pub mod new_chat;
 pub mod notify;
+pub mod previews;
 pub mod reactions;
 pub mod root;
 pub mod rows;
@@ -23,6 +23,7 @@ pub mod switcher;
 pub mod thread;
 pub mod trace;
 pub mod ui;
+pub mod viewer;
 
 use nd::prelude::*;
 

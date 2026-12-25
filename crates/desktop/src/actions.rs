@@ -81,17 +81,7 @@ message_actions!(
     JumpTo
 );
 
-actions!(
-    messages,
-    [
-        LightboxPrev,
-        LightboxNext,
-        LightboxCopy,
-        LightboxPlay,
-        LightboxMute,
-        RemoveLastRecipient,
-    ]
-);
+actions!(messages, [RemoveLastRecipient]);
 
 #[derive(Clone, PartialEq, Debug, Action)]
 #[action(namespace = messages, no_json)]
@@ -209,16 +199,7 @@ pub fn init(cx: &mut App) {
     for (n, keys) in (1..).zip(["secondary-1", "secondary-2", "secondary-3", "secondary-4", "secondary-5", "secondary-6"]) {
         bindings.push(KeyBinding::new(keys, QuickTapback(n), Some(CONTEXT)));
     }
-    bindings.extend([
-        KeyBinding::new("left", LightboxPrev, Some("Lightbox")),
-        KeyBinding::new("k", LightboxPrev, Some("Lightbox")),
-        KeyBinding::new("right", LightboxNext, Some("Lightbox")),
-        KeyBinding::new("j", LightboxNext, Some("Lightbox")),
-        KeyBinding::new("secondary-c", LightboxCopy, Some("Lightbox")),
-        KeyBinding::new("space", LightboxPlay, Some("Lightbox")),
-        KeyBinding::new("m", LightboxMute, Some("Lightbox")),
-        KeyBinding::new("backspace", RemoveLastRecipient, Some("NewChatTo")),
-    ]);
+    bindings.push(KeyBinding::new("backspace", RemoveLastRecipient, Some("NewChatTo")));
     cx.bind_keys(bindings);
     set_menus(
         cx,

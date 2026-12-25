@@ -190,7 +190,7 @@ start at once.
 | --- | --- | --- |
 | D0 shell (in progress) | `main.rs`, `app.rs`, `bridge.rs`, `theme.rs`, `live_theme.rs`, `motion.rs`, `icons.rs`, `primitives.rs`, `menus.rs`, `confirm.rs`, `connect.rs`, `toast.rs`, `assets/`, `.desktop` file | Runtime and store construction, `Topic` + `bridge.watch`, keyboard actions and their bindings, overlay stack and Escape order, the menu model (`MenuItem` data that screens build), Avatar and buttons. Lands first; others stub against it. |
 | D1 sidebar | `sidebar.rs`, `sidebar_row.rs`, `switcher.rs`, `new_chat.rs`, `search_results.rs` | Row per conversation is an entity watching `Chat(primary)`, `Typing`, `Focus`. |
-| D2 thread | `thread.rs`, `thread_rows.rs` (grouping, separators, receipts), `bubble.rs`, `attachments.rs`, `gif.rs`, `lightbox.rs`, `reply_thread.rs` | Bubble per message is an entity watching `Message(guid)`. `gif.rs` owns the per-file clock. |
+| D2 thread | `thread.rs`, `thread_rows.rs` (grouping, separators, receipts), `bubble.rs`, `attachments.rs`, `gif.rs`, `previews.rs`, `viewer.rs`, `reply_thread.rs` | Bubble per message is an entity watching `Message(guid)`. `gif.rs` owns the per-file clock. |
 | D3 header and composer | `header.rs`, `details.rs`, `location.rs`, `composer.rs`, `gif_picker.rs`, `scheduled.rs`, `facetime.rs` | Composer watches `Draft`, `ComposerMode`, `Scheduled`; header and details watch `Chat`, `Focus`, `Locations`, `Exporting`. |
 
 `crates/desktop/src/main.rs` declares the modules; D0 adds each chunk's `mod`

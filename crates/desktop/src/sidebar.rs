@@ -13,7 +13,7 @@ use messages_core::search::{SearchContext, parse_search_query, resolve_search_qu
 use messages_core::transport::{ConnectionStatus, TransportKind};
 use messages_core::{Chat, FocusStatus, GroupEvent, Message, chat_title, given_name, handle_name};
 use nd::prelude::*;
-use nd::theme::Ground;
+use nd::theme::{Ground, Theme};
 
 use crate::actions::*;
 use crate::bridge::{self, Bridge, Topic};
@@ -265,6 +265,11 @@ impl Sidebar {
         }
     }
 
+    /// The colours of the ground the list sits on.
+    fn theme(&self, cx: &App) -> Theme {
+        cx.theme().on(if self.page { Ground::Window } else { Ground::Sidebar })
+    }
+
     /// A row with the hover fill nd's inset lists draw in a sidebar. Outside one nd clips an inset
     /// row's content short of its fill, and the pinned tiles with it, so there the rows draw it.
     fn page_row(&self, row: Div, height: Option<f32>, selected: bool, cx: &App) -> AnyElement {
@@ -326,8 +331,8 @@ impl Sidebar {
             Item::Chat(guid) => {
                 let selected = self.selected.as_deref() == Some(guid.as_str());
                 match ui::look(cx) {
-                    ui::Look::Mac => chat_row(&guid, selected, cx),
-                    ui::Look::Fluent | ui::Look::Adwaita => match list_row(&guid, selected, cx) {
+                    ui::Look::Mac => chat_row(&guid, selected, &self.theme(cx), cx),
+                    ui::Look::Fluent | ui::Look::Adwaita => match list_row(&guid, selected, &self.theme(cx), cx) {
                         Some(row) => self.page_row(row, Some(LIST_ROW), selected, cx),
                         None => div().into_any_element(),
                     },
@@ -362,7 +367,7 @@ impl Sidebar {
             state.chat(&guid).cloned()
         };
         let Some(chat) = chat else { return div().into_any_element() };
-        let theme = cx.theme().on(Ground::Sidebar);
+        let theme = self.theme(cx);
         let (chat_guid, target) = (chat.guid.clone(), message.guid.clone());
         let row = v_flex()
             .id(format!("result-{message_guid}"))
@@ -393,7 +398,7 @@ impl Sidebar {
     }
 
     fn pinned_strip(&self, pinned: &[Arc<Chat>], cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme().clone();
+        let theme = self.theme(cx);
         let store = bridge::store(cx);
         let look = ui::look(cx);
         let width = self.list.handle().0.borrow().width().unwrap_or(f64::from(SIDEBAR_DEFAULT)) as f32;
@@ -508,7 +513,7 @@ impl Sidebar {
     /// The connection line. GNOME apps keep settings in the primary menu and speak up about the
     /// connection only when it needs attention, so there it shows only then.
     fn footer(&self, look: ui::Look, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let theme = cx.theme().on(Ground::Sidebar);
+        let theme = self.theme(cx);
         let (status, error, host, pending) = match bridge::store(cx) {
             Some(store) => {
                 let state = store.state();
@@ -587,7 +592,7 @@ fn has_filter(parsed: &messages_core::search::ParsedSearchQuery) -> bool {
 
 /// One conversation in Messages' list on macOS: unread dot, avatar, title with the muted bell and Focus moon,
 /// date, and two lines of preview (or "Typing…" in the accent).
-fn chat_row(guid: &str, selected: bool, cx: &mut App) -> AnyElement {
+fn chat_row(guid: &str, selected: bool, theme: &Theme, cx: &mut App) -> AnyElement {
     let Some(store) = bridge::store(cx) else { return div().into_any_element() };
     let (chat, unread, typing, silenced) = {
         let state = store.state();
@@ -599,7 +604,6 @@ fn chat_row(guid: &str, selected: bool, cx: &mut App) -> AnyElement {
             conversation_focus(&state, guid) == FocusStatus::Silenced,
         )
     };
-    let theme = cx.theme().on(Ground::Sidebar);
     let preview = if typing {
         "Typing\u{2026}".to_owned()
     } else {
@@ -658,7 +662,7 @@ fn chat_row(guid: &str, selected: bool, cx: &mut App) -> AnyElement {
 
 /// One conversation as WinUI's list view and libadwaita's navigation sidebar show it: the picture,
 /// the name (bold while unread) with the date, one line of preview and the unread dot after it.
-fn list_row(guid: &str, selected: bool, cx: &mut App) -> Option<Div> {
+fn list_row(guid: &str, selected: bool, theme: &Theme, cx: &mut App) -> Option<Div> {
     let store = bridge::store(cx)?;
     let (chat, unread, typing, silenced) = {
         let state = store.state();
@@ -670,7 +674,6 @@ fn list_row(guid: &str, selected: bool, cx: &mut App) -> Option<Div> {
             conversation_focus(&state, guid) == FocusStatus::Silenced,
         )
     };
-    let theme = cx.theme().on(Ground::Sidebar);
     let preview = if typing {
         "Typing\u{2026}".to_owned()
     } else {
@@ -876,7 +879,7 @@ impl Render for Sidebar {
             }
         });
 
-        let theme = cx.theme().on(Ground::Sidebar);
+        let theme = self.theme(cx);
         let show_tips = look != ui::Look::Adwaita
             && has_query
             && !has_filter(&parsed)

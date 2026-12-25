@@ -544,12 +544,13 @@ impl Root {
         }))
         .on_action(cx.listener(|this, SaveAttachment(r): &SaveAttachment, window, cx| {
             if this.has_attachment(r) {
+                let window = window.id();
                 this.thread.update(cx, |thread, cx| thread.save_attachment(r, window, cx));
             }
         }))
         .on_action(cx.listener(|this, CopyAttachment(r): &CopyAttachment, _, cx| {
             if this.has_attachment(r) {
-                this.thread.update(cx, |thread, cx| thread.copy_attachment(r, cx));
+                this.thread.update(cx, |thread, cx| thread.copy_attachment(r, cx, |_| {}));
             }
         }))
         .on_action(cx.listener(|this, CopyAttachmentName(r): &CopyAttachmentName, _, _| {
@@ -571,31 +572,6 @@ impl Root {
             if this.has_attachment(r) {
                 this.thread.update(cx, |thread, cx| thread.transcribe(r, cx));
             }
-        }))
-        .on_action(cx.listener(|this, _: &LightboxPrev, _, cx| {
-            this.thread.update(cx, |thread, cx| thread.step_lightbox(-1, cx));
-        }))
-        .on_action(cx.listener(|this, _: &LightboxNext, _, cx| {
-            this.thread.update(cx, |thread, cx| thread.step_lightbox(1, cx));
-        }))
-        .on_action(cx.listener(|this, _: &LightboxCopy, _, cx| {
-            this.thread.update(cx, |thread, cx| thread.copy_lightbox(cx));
-        }))
-        .on_action(cx.listener(|this, _: &LightboxPlay, _, cx| {
-            this.thread.update(cx, |thread, cx| {
-                if let Some(lightbox) = thread.lightbox_mut() {
-                    lightbox.toggle_play();
-                }
-                cx.notify();
-            });
-        }))
-        .on_action(cx.listener(|this, _: &LightboxMute, _, cx| {
-            this.thread.update(cx, |thread, cx| {
-                if let Some(lightbox) = thread.lightbox_mut() {
-                    lightbox.toggle_mute();
-                }
-                cx.notify();
-            });
         }))
         .on_action(cx.listener(|this, ShowAttachment(r): &ShowAttachment, window, cx| {
             if this.has_attachment(r) {

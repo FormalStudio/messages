@@ -17,6 +17,7 @@ use messages_core::conversations::{
 };
 use messages_core::private::{scrub, tag};
 use messages_core::{Chat, ConnectionStatus, FocusStatus, Handle, Message, MessagesStore, Service, handle_name};
+use nd::core::WindowId;
 use nd::prelude::*;
 
 use crate::actions::*;
@@ -92,7 +93,7 @@ pub struct Thread {
     pending_jump: Option<String>,
     /// The root of the reply thread shown instead of the conversation.
     thread_for: Option<String>,
-    lightbox: Option<crate::lightbox::Lightbox>,
+    viewer: Option<Entity<crate::viewer::Viewer>>,
     assistant: Option<Assistant>,
     assistant_loaded: bool,
     requested_older: bool,
@@ -131,7 +132,7 @@ impl Thread {
             highlight: None,
             pending_jump: None,
             thread_for: None,
-            lightbox: None,
+            viewer: None,
             assistant: None,
             assistant_loaded: false,
             requested_older: false,
@@ -140,6 +141,15 @@ impl Thread {
             entering: HashMap::new(),
             hovered: None,
         }
+    }
+
+    pub fn media(&self) -> &Media {
+        &self.media
+    }
+
+    #[cfg(test)]
+    pub fn set_media(&mut self, media: Media) {
+        self.media = media;
     }
 
     /// The list, for tests and the switcher: its keys and scroll state.
@@ -235,7 +245,6 @@ impl Thread {
             self.highlight = None;
             self.pending_jump = None;
             self.translations.clear();
-            self.lightbox = None;
             self.requested_older = false;
             self.opened_at = ui::now_ms();
             self.known.clear();
@@ -509,7 +518,7 @@ impl Thread {
     }
 
     /// Copies the attachment where the user picks, downloading it first when it is not here.
-    pub fn save_attachment(&mut self, reference: &AttachmentRef, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn save_attachment(&mut self, reference: &AttachmentRef, window: WindowId, cx: &mut Context<Self>) {
         let Some(name) = bridge::store(cx).and_then(|store| {
             store
                 .state()
@@ -521,7 +530,7 @@ impl Thread {
         let reference = reference.clone();
         let weak = cx.weak_entity();
         let dialog = SaveDialog::new().title("Save Attachment").file_name(name);
-        window.save_dialog(cx, dialog, move |to, cx| {
+        nd::chrome::save_dialog(cx, window, dialog, move |to, cx| {
             let Some(to) = to else { return };
             weak.update(cx, |this, cx| {
                 let guid = reference.attachment.clone();
@@ -573,10 +582,17 @@ impl Thread {
         });
     }
 
-    pub fn copy_attachment(&mut self, reference: &AttachmentRef, cx: &mut Context<Self>) {
+    pub fn copy_attachment(
+        &mut self,
+        reference: &AttachmentRef,
+        cx: &mut Context<Self>,
+        copied: impl FnOnce(&mut App) + 'static,
+    ) {
         self.with_local(reference, cx, |_, path, mime, _| {
             let mime = if mime.is_empty() { mime_guess(&path) } else { mime };
-            crate::rt::detach(async move { messages_core::clipboard::copy_file(&path, &mime).await });
+            crate::rt::spawn(async move { messages_core::clipboard::copy_file(&path, &mime).await }, move |(), cx| {
+                copied(cx)
+            });
         });
     }
 
@@ -612,8 +628,8 @@ impl Thread {
 
     /// Previews an attachment as Messages does: Quick Look over every attachment of the loaded
     /// conversation that is on disk, zooming out of the one clicked. Where the platform has no
-    /// preview panel, or the file is not here yet, the in-window lightbox shows it.
-    pub fn show_attachment(&mut self, reference: &AttachmentRef, window: nd::core::WindowId, cx: &mut Context<Self>) {
+    /// preview panel, or the file is not here yet, nd's preview window shows it.
+    pub fn show_attachment(&mut self, reference: &AttachmentRef, window: WindowId, cx: &mut Context<Self>) {
         let Some(store) = bridge::store(cx) else { return };
         let items: Vec<(String, nd::system::PreviewItem)> = {
             let state = store.state();
@@ -635,55 +651,44 @@ impl Thread {
                 return;
             }
         }
-        let media = store.state().find_message(&reference.at.chat, &reference.at.message).is_some_and(|m| {
-            m.attachments
-                .iter()
-                .any(|a| a.guid == reference.attachment && matches!(message::kind_of(m, a), Kind::Image | Kind::Video | Kind::Sticker))
-        });
-        if !media {
+        let shown = store
+            .state()
+            .find_message(&reference.at.chat, &reference.at.message)
+            .is_some_and(|m| m.attachments.iter().any(|a| a.guid == reference.attachment && crate::previews::shows(a)));
+        if !shown {
             self.open_attachment(reference, cx);
             return;
         }
-        self.lightbox = crate::lightbox::Lightbox::open(&store, reference);
-        self.fetch_lightbox(cx);
-        cx.notify();
+        let viewer = self.viewer.get_or_insert_with(|| cx.new(crate::viewer::Viewer::new)).clone();
+        let (thread, guid) = (cx.weak_entity(), reference.attachment.clone());
+        cx.defer(move |cx| {
+            if let Some(thread) = thread.upgrade() {
+                viewer.update(cx, |viewer, cx| viewer.show(&thread, &guid, window, cx));
+            }
+        });
     }
 
-    pub fn step_lightbox(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if let Some(lightbox) = self.lightbox.as_mut() {
-            lightbox.step(delta);
-            self.fetch_lightbox(cx);
-            cx.notify();
+    /// Waits for a download, the store's own included, so that its failure is told here.
+    pub fn join_download(&mut self, reference: &AttachmentRef, cx: &mut Context<Self>) {
+        if !self.media.fetching.contains(&reference.attachment) {
+            self.download(reference, cx);
         }
     }
 
-    /// Downloads what the lightbox shows when the thread left it for a click.
-    fn fetch_lightbox(&mut self, cx: &mut Context<Self>) {
-        let Some(lightbox) = self.lightbox.as_ref() else { return };
-        if lightbox.needs_download() && let Some(reference) = lightbox.current()
-            && !self.media.fetching.contains(&reference.attachment)
-        {
-            self.download(&reference, cx);
+    /// Notifies with the progress of this attachment's download, and of no other.
+    pub fn follow_download(&mut self, guid: Option<&str>, cx: &mut Context<Self>) {
+        let wanted = guid.map(|guid| Topic::Download(guid.to_owned()));
+        let id = cx.entity_id();
+        self.watched.retain(|topic| {
+            let keep = !matches!(topic, Topic::Download(_)) || Some(topic) == wanted.as_ref();
+            if !keep {
+                Bridge::unwatch(cx, topic, id);
+            }
+            keep
+        });
+        if let Some(topic) = wanted {
+            self.watch(topic, cx);
         }
-    }
-
-    pub fn copy_lightbox(&mut self, cx: &mut Context<Self>) {
-        if let Some(reference) = self.lightbox.as_mut().and_then(|l| {
-            l.mark_copied();
-            l.current()
-        }) {
-            self.copy_attachment(&reference, cx);
-        }
-        cx.notify();
-    }
-
-    pub fn lightbox_mut(&mut self) -> Option<&mut crate::lightbox::Lightbox> {
-        self.lightbox.as_mut()
-    }
-
-    pub fn close_lightbox(&mut self, cx: &mut Context<Self>) {
-        self.lightbox = None;
-        cx.notify();
     }
 
     /// Steps the typing dots while the bubble shows, and stops when it goes.
@@ -1039,7 +1044,6 @@ impl Render for Thread {
                 .size_full()
                 .into_any_element()
         };
-        let lightbox = self.lightbox.as_ref().map(|lightbox| lightbox.element(cx));
         v_flex()
             .id("thread-view")
             .on_resize({
@@ -1059,7 +1063,6 @@ impl Render for Thread {
             .size_full()
             .children(header)
             .child(div().flex_1().min_h_0().child(body))
-            .children(lightbox)
     }
 }
 

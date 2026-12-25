@@ -344,9 +344,10 @@ A change calls `refresh_windows`, which redraws cached views too.
 The composer's GIF picker talks to the Klipy GIF API through `KlipyClient` in
 `crates/core/src/gifs.rs`, shown only when `config.klipy` (an `apiKey`) is set.
 
-Videos play in the viewer (`lightbox.rs`), not in an external player: a click or a double
-click on a video opens it over the dimmed window and it plays at once. The picture is nd's
-`video()`, which decodes through Media Foundation on Windows and GStreamer on Linux (nd loads it
+Pictures and videos open in nd's preview window (`nd::preview`, fed by `previews.rs` and
+`viewer.rs`), not in an external player: a click or a double click opens it beside the
+conversation and a video plays at once. Fix the window itself in NativeDesktop, not here. nd
+decodes video through Media Foundation on Windows and GStreamer on Linux (nd loads it
 with dlopen; the package wraps the binary with `GST_PLUGIN_SYSTEM_PATH_1_0` for base, good and
 libav, and the nd dev shell provides the same set). macOS opens Quick Look instead. A file the
 platform cannot decode opens in the system's player instead (`nd::system::open_path`), with no

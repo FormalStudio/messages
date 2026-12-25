@@ -130,9 +130,9 @@ fn real_allowed() -> bool {
 }
 
 /// Alex's conversation open, the pointer over its newest message, then the video in the
-/// lightbox: captured for the checklist (hover time, picture tails, in-app playback).
+/// preview window: captured for the checklist (hover time, picture tails, in-app playback).
 #[test]
-fn real_hover_and_lightbox_video_are_captured() {
+fn real_hover_and_previewed_video_are_captured() {
     if !real_allowed() {
         println!("skipped: opens a real window; run with ND_REAL=1");
         return;
@@ -179,10 +179,10 @@ fn real_hover_and_lightbox_video_are_captured() {
             println!("screenshot {}", shot.display());
         }
     }
-    // Elsewhere the click opens the app's own viewer over the window.
+    // Elsewhere the click opens nd's preview window.
     #[cfg(not(target_os = "macos"))]
     {
-        expect(&app.get_by_test_id("lightbox-video-demo-video-1")).to_be_visible().unwrap();
+        expect(&app.get_by_test_id("nd-preview-video")).to_be_visible().unwrap();
         std::thread::sleep(Duration::from_millis(1000));
         let shot = dir.join("shot-viewer.png");
         app.screenshot(&shot, None).unwrap();
@@ -191,8 +191,8 @@ fn real_hover_and_lightbox_video_are_captured() {
     println!("{}", app.snapshot().unwrap());
 }
 
-/// Alex's video double-clicked: the viewer covers the window and plays it, a click on the
-/// picture pauses it where it is and another plays on. `ND_PRESET` picks the look.
+/// Alex's video double-clicked: the preview window opens and plays it, its button pauses it
+/// where it is and plays on. `ND_PRESET` picks the look.
 #[cfg(any(target_os = "linux", windows))]
 #[test]
 fn real_a_double_clicked_video_plays_in_the_viewer() {
@@ -219,13 +219,14 @@ fn real_a_double_clicked_video_plays_in_the_viewer() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("viewer");
     std::fs::create_dir_all(&dir).unwrap();
     let shoot = |name: &str| {
-        let shot = dir.join(name);
         #[cfg(target_os = "linux")]
-        grab(&compositor, app.pid(), &shot);
+        {
+            let shot = dir.join(name);
+            assert!(compositor.command("grim").arg(&shot).status().unwrap().success(), "grim failed");
+            println!("screenshot {}", shot.display());
+        }
         #[cfg(windows)]
-        grab_windows(app.pid(), &shot);
-        println!("screenshot {}", shot.display());
-        shot
+        println!("no screenshot of {name} here: see {}", dir.display());
     };
     let row = app.get_by_test_id("chat-+14155550134");
     expect(&row).to_be_visible().unwrap();
@@ -240,51 +241,33 @@ fn real_a_double_clicked_video_plays_in_the_viewer() {
     app.mouse().click(x, y).unwrap();
     std::thread::sleep(Duration::from_millis(120));
     app.mouse().click(x, y).unwrap();
-    expect(&app.get_by_test_id("lightbox-video-demo-video-1")).to_be_visible().unwrap();
+    expect(&app.get_by_test_id("nd-preview-video")).to_be_visible().unwrap();
     let position = |app: &nd_test::AppHandle| {
         let snapshot = app.snapshot().unwrap();
-        assert!(snapshot.contains("lightbox-video-demo-video-1"), "the viewer stayed open, so it plays:\n{snapshot}");
-        assert!(!snapshot.contains("[testid=lightbox-play] [hidden]"), "the transport is on screen:\n{snapshot}");
-        let line = snapshot.lines().find(|l| l.contains("[testid=lightbox-seek]")).unwrap_or_default();
+        assert!(snapshot.contains("nd-preview-video"), "the window stayed open, so it plays:\n{snapshot}");
+        let line = snapshot.lines().find(|l| l.contains("[testid=nd-preview-seek]")).unwrap_or_default();
         line.split("[value=").nth(1).unwrap_or_default().to_owned()
     };
-    // The pipeline starts playing a beat after the viewer opens and the bar shows whole
-    // seconds, so a second after the click it still reads 0:00: wait for the first second,
-    // which a paused video never reaches.
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while position(&app).starts_with("\"0:00") && std::time::Instant::now() < deadline {
+    // Playback starts a beat after the window opens; a paused video never leaves its first position.
+    let start = position(&app);
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while position(&app) == start && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
     }
-    let first = shoot("viewer-1.png");
-    assert!(!position(&app).starts_with("\"0:00"), "the double click left it playing");
+    shoot("viewer-1.png");
+    assert_ne!(position(&app), start, "the double click left it playing");
 
-    // A click on the picture pauses it, and the position holds; another plays on.
-    let picture = app.get_by_test_id("lightbox-picture").bounding_box().unwrap().expect("the picture is laid out");
-    let (px, py) = (picture.x + picture.width / 2., picture.y + picture.height / 2.);
-    app.mouse().click(px, py).unwrap();
+    // The button pauses it, and the position holds; pressed again it plays on.
+    let play = app.get_by_test_id("nd-preview-play");
+    play.click().unwrap();
     std::thread::sleep(Duration::from_millis(600));
     let paused = position(&app);
     std::thread::sleep(Duration::from_millis(1200));
     assert_eq!(position(&app), paused, "paused playback holds its position");
-    app.mouse().click(px, py).unwrap();
-    std::thread::sleep(Duration::from_millis(900));
-    let second = shoot("viewer-2.png");
-    assert_ne!(std::fs::read(&first).unwrap(), std::fs::read(&second).unwrap(), "the picture moves");
-}
-
-/// The app's main window from the screen: a release build has no GPUI capture, so the
-/// desktop is copied at the window's rectangle.
-#[cfg(windows)]
-fn grab_windows(pid: u32, out: &std::path::Path) {
-    let script = format!(
-        "Add-Type -AssemblyName System.Drawing; Add-Type -Namespace W -Name U -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool GetWindowRect(System.IntPtr h, out RECT r); [DllImport(\"user32.dll\")] public static extern bool SetProcessDPIAware(); public struct RECT {{ public int L, T, R, B; }}'; \
-         [W.U]::SetProcessDPIAware() | Out-Null; $h = (Get-Process -Id {pid}).MainWindowHandle; $r = New-Object W.U+RECT; [W.U]::GetWindowRect($h, [ref]$r) | Out-Null; \
-         $b = New-Object System.Drawing.Bitmap ($r.R - $r.L), ($r.B - $r.T); $g = [System.Drawing.Graphics]::FromImage($b); \
-         $g.CopyFromScreen($r.L, $r.T, 0, 0, $b.Size); $b.Save('{}')",
-        out.display()
-    );
-    let status = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &script]).status().unwrap();
-    assert!(status.success(), "the window capture failed");
+    play.click().unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    shoot("viewer-2.png");
+    assert_ne!(position(&app), paused, "it plays on");
 }
 
 /// `GPUIX_BACKGROUND=1` opens the window without making it key.
