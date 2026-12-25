@@ -228,10 +228,10 @@ impl CanaryLlmClient {
             }
             let body: PollResponse = poll.json().await.map_err(|error| CanaryLlmError(format!("canaryllm: {error}")))?;
             let data = body.data;
-            if let Some(status) = data.as_ref().and_then(|d| d.status.as_deref()) {
-                if status == "error" || status == "cancelled" {
-                    return Err(CanaryLlmError(format!("canaryllm: transcribe job {status}")));
-                }
+            if let Some(status) = data.as_ref().and_then(|d| d.status.as_deref())
+                && (status == "error" || status == "cancelled")
+            {
+                return Err(CanaryLlmError(format!("canaryllm: transcribe job {status}")));
             }
             let text = data.and_then(|d| d.result).and_then(|result| result.text.or(result.transcript));
             return text.ok_or_else(|| CanaryLlmError("canaryllm: transcribe completed with no text".to_owned()));

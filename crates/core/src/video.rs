@@ -100,7 +100,7 @@ fn parse_probe(json: &str) -> Option<VideoInfo> {
 /// than the file itself, both sides even as the scaler wants.
 pub fn decode_size(info: &VideoInfo, box_width: f32, box_height: f32, scale: f32) -> (u32, u32) {
     let (natural_w, natural_h) = (info.width as f32, info.height as f32);
-    let factor = ((box_width * scale) / natural_w).min((box_height * scale) / natural_h).min(1.).max(0.01);
+    let factor = ((box_width * scale) / natural_w).min((box_height * scale) / natural_h).clamp(0.01, 1.);
     let even = |value: f32| ((value.round() as u32).max(2) / 2 * 2).max(2);
     (even(natural_w * factor), even(natural_h * factor))
 }
@@ -341,7 +341,7 @@ async fn run_audio(path: PathBuf, start: f64, clock: Arc<Clock>) {
             break;
         }
         samples.clear();
-        samples.extend(bytes.chunks_exact(4).map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])));
+        samples.extend(bytes.as_chunks::<4>().0.iter().map(|chunk| f32::from_le_bytes(*chunk)));
         sink.push(&samples);
     }
     sink.finish();

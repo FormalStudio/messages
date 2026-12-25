@@ -1817,11 +1817,11 @@ impl MessagesStore {
             TransportEvent::FaceTime { call_uuid, status, from, can_answer } => self.inner.update(|state, events| {
                 let from = from.map(|handle| handle_name(&self.inner.directory.read().named(handle)).to_owned());
                 if status == FaceTimeStatus::Ended {
-                    if let Some(current) = &mut state.facetime {
-                        if current.call_uuid == call_uuid && current.status != FaceTimeCallStatus::Ready {
-                            current.status = FaceTimeCallStatus::Ended;
-                            push_event(events, StoreEvent::FaceTime);
-                        }
+                    if let Some(current) = &mut state.facetime
+                        && current.call_uuid == call_uuid && current.status != FaceTimeCallStatus::Ready
+                    {
+                        current.status = FaceTimeCallStatus::Ended;
+                        push_event(events, StoreEvent::FaceTime);
                     }
                     return;
                 }
@@ -2125,10 +2125,10 @@ impl MessagesStore {
     async fn rows_behind(&self) -> Result<u64, TransportError> {
         let Some(table) = self.inner.transport.table() else { return Ok(0) };
         let cursor = self.inner.state.read().cursor.clone();
-        if let Some(cursor) = cursor {
-            if let Some(behind) = table.rows_since(&cursor).await?.filter(|behind| *behind <= REPAGE_ROWS) {
-                return Ok(behind);
-            }
+        if let Some(cursor) = cursor
+            && let Some(behind) = table.rows_since(&cursor).await?.filter(|behind| *behind <= REPAGE_ROWS)
+        {
+            return Ok(behind);
         }
         let latest = table.latest_row().await?;
         self.follow_from(latest);
@@ -2425,10 +2425,10 @@ impl MessagesStore {
         }
         self.inner.batch(|| {
             for chat in &chats {
-                if let Some(last) = &chat.last_message {
-                    if last.reaction.is_some() {
-                        self.inner.update(|state, events| self.inner.stash_reaction(state, events, last, Arrival::History));
-                    }
+                if let Some(last) = &chat.last_message
+                    && last.reaction.is_some()
+                {
+                    self.inner.update(|state, events| self.inner.stash_reaction(state, events, last, Arrival::History));
                 }
             }
         });
@@ -3911,10 +3911,10 @@ impl MessagesStore {
     pub async fn decline_facetime(&self) {
         let call = self.inner.state.read().facetime.clone();
         self.set_facetime(None);
-        if let Some(call) = call.filter(|call| call.can_answer) {
-            if let Ok(cleared) = self.clear().await {
-                let _ = self.inner.transport.leave_facetime(cleared, &call.call_uuid).await;
-            }
+        if let Some(call) = call.filter(|call| call.can_answer)
+            && let Ok(cleared) = self.clear().await
+        {
+            let _ = self.inner.transport.leave_facetime(cleared, &call.call_uuid).await;
         }
     }
 
@@ -4016,7 +4016,7 @@ fn resolve_chat_guid(state: &AppState, guid: &str) -> String {
     let identifier = match guid.find(';') {
         Some(first) => match guid[first + 1..].find(';') {
             Some(second) => &guid[first + 1 + second + 1..],
-            None => &guid[..],
+            None => guid,
         },
         None => guid,
     };
@@ -5608,10 +5608,11 @@ mod tests {
             until("the send", || restarted.pending_sends() == 0).await;
             assert_eq!(transport.lock().send_calls, ["while away"]);
             restarted.load_older("a", true).await;
-            let state = restarted.state();
-            assert_eq!(state.messages["a"].len(), 81);
-            assert!(state.messages["a"][10].attachment_pending);
-            drop(state);
+            {
+                let state = restarted.state();
+                assert_eq!(state.messages["a"].len(), 81);
+                assert!(state.messages["a"][10].attachment_pending);
+            }
             restarted.stop().await;
             std::fs::remove_dir_all(&dir).ok();
         }
@@ -5679,12 +5680,13 @@ mod tests {
                 assert!(now_ms() - began >= SEND_TEXT_TIMEOUT.as_millis() as Millis);
                 assert_eq!(transport.lock().send_calls, ["ok"]);
                 store.reconcile().await;
-                let state = store.state();
-                let failed: Vec<&Arc<Message>> = state.messages["a"].iter().filter(|row| row.error.is_some()).collect();
-                assert_eq!(failed.iter().map(|row| row.error.as_deref().unwrap()).collect::<Vec<_>>(), [SEND_UNCONFIRMED]);
-                assert_eq!(state.messages["a"].len(), if failure == Failure::LostReply { 2 } else { 1 });
-                let failed = failed[0].guid.clone();
-                drop(state);
+                let failed = {
+                    let state = store.state();
+                    let failed: Vec<&Arc<Message>> = state.messages["a"].iter().filter(|row| row.error.is_some()).collect();
+                    assert_eq!(failed.iter().map(|row| row.error.as_deref().unwrap()).collect::<Vec<_>>(), [SEND_UNCONFIRMED]);
+                    assert_eq!(state.messages["a"].len(), if failure == Failure::LostReply { 2 } else { 1 });
+                    failed[0].guid.clone()
+                };
                 store.retry("a", &failed);
                 settle(&store).await;
                 assert_eq!(transport.lock().send_calls, ["ok", "ok"]);
@@ -6388,15 +6390,16 @@ mod tests {
                 store.discard(guid, &failed.guid);
             }
             settle(&store).await;
-            let state = store.state();
-            let b = state.chat("b").unwrap();
-            assert_eq!((b.last_message.as_ref().map(|last| last.guid.as_str()), b.last_activity), (Some(earlier.guid.as_str()), 900));
-            let a = state.chat("a").unwrap();
-            assert_eq!((a.last_message.as_ref(), a.last_activity), (None, 1000));
-            assert_eq!(state.chats[0].guid, "a");
-            let cached = snapshot_for_cache(&state, Vec::new(), HashMap::new());
-            assert!(cached.chats.iter().all(|chat| chat.last_message.as_ref().is_none_or(|last| last.text != "refused")));
-            drop(state);
+            {
+                let state = store.state();
+                let b = state.chat("b").unwrap();
+                assert_eq!((b.last_message.as_ref().map(|last| last.guid.as_str()), b.last_activity), (Some(earlier.guid.as_str()), 900));
+                let a = state.chat("a").unwrap();
+                assert_eq!((a.last_message.as_ref(), a.last_activity), (None, 1000));
+                assert_eq!(state.chats[0].guid, "a");
+                let cached = snapshot_for_cache(&state, Vec::new(), HashMap::new());
+                assert!(cached.chats.iter().all(|chat| chat.last_message.as_ref().is_none_or(|last| last.text != "refused")));
+            }
             store.stop().await;
         }
 
@@ -7120,7 +7123,8 @@ mod tests {
 
         #[tokio::test(start_paused = true)]
         async fn a_deletion_that_did_not_certainly_work_leaves_the_chat_and_is_never_repeated() {
-            let answers: [(&str, fn() -> Response); 6] = [
+            type Answer = fn() -> Response;
+            let answers: [(&str, Answer); 6] = [
                 ("Not deleted", || Response::json(500, json!({ "status": 500, "message": "no" }))),
                 ("Not deleted", || Response::json(403, json!({ "status": 403, "message": "no" }))),
                 ("Not deleted", || Response::json(404, json!({ "status": 404, "message": "no" }))),
@@ -8010,15 +8014,16 @@ mod tests {
             let mut events = store.events();
             store.reconcile().await;
             settle(&store).await;
-            let state = store.state();
-            assert!(chats_before.iter().zip(&state.chats).all(|(a, b)| Arc::ptr_eq(a, b)));
-            assert!(rows_before.iter().zip(&state.messages["a"]).all(|(a, b)| Arc::ptr_eq(a, b)));
-            let repaints: Vec<StoreEvent> = drain(&mut events)
-                .into_iter()
-                .filter(|event| matches!(event, StoreEvent::ChatList | StoreEvent::Chat(_) | StoreEvent::Thread(_) | StoreEvent::Message { .. }))
-                .collect();
-            assert_eq!(repaints, []);
-            drop(state);
+            {
+                let state = store.state();
+                assert!(chats_before.iter().zip(&state.chats).all(|(a, b)| Arc::ptr_eq(a, b)));
+                assert!(rows_before.iter().zip(&state.messages["a"]).all(|(a, b)| Arc::ptr_eq(a, b)));
+                let repaints: Vec<StoreEvent> = drain(&mut events)
+                    .into_iter()
+                    .filter(|event| matches!(event, StoreEvent::ChatList | StoreEvent::Chat(_) | StoreEvent::Thread(_) | StoreEvent::Message { .. }))
+                    .collect();
+                assert_eq!(repaints, []);
+            }
             store.stop().await;
         }
 
@@ -8435,11 +8440,12 @@ mod tests {
                 tokio::time::advance(PENDING_WAIT * 2).await;
                 store.reconcile().await;
             }
-            let state = store.state();
-            assert_eq!(state.messages["a"].len(), 130);
-            assert!(state.messages.values().flatten().all(|item| !item.attachment_pending));
-            assert_eq!(state.messages["a"].iter().chain(&state.messages["b"]).filter(|item| item.attachments.len() == 1).count(), 120 + 40);
-            drop(state);
+            {
+                let state = store.state();
+                assert_eq!(state.messages["a"].len(), 130);
+                assert!(state.messages.values().flatten().all(|item| !item.attachment_pending));
+                assert_eq!(state.messages["a"].iter().chain(&state.messages["b"]).filter(|item| item.attachments.len() == 1).count(), 120 + 40);
+            }
             transport.lock().guid_calls.clear();
             store.reconcile().await;
             assert!(transport.lock().guid_calls.is_empty());
@@ -9194,11 +9200,12 @@ mod tests {
             }
             store.reconcile().await;
             settle(&store).await;
-            let state = store.state();
-            for chat in &state.chats {
-                assert_eq!(chat.participants[0].name.as_deref(), Some("Casey Jones"), "{}", chat.guid);
+            {
+                let state = store.state();
+                for chat in &state.chats {
+                    assert_eq!(chat.participants[0].name.as_deref(), Some("Casey Jones"), "{}", chat.guid);
+                }
             }
-            drop(state);
             store.stop().await;
         }
 
@@ -9226,9 +9233,10 @@ mod tests {
             settle(&store).await;
             assert_eq!((shown("es"), shown("fr"), said_by()), ((None, None), (None, None), None));
             assert_eq!(shown("bare"), marta);
-            let state = store.state();
-            assert_eq!(conversation_guid(&state.grouping, "es"), "es");
-            drop(state);
+            {
+                let state = store.state();
+                assert_eq!(conversation_guid(&state.grouping, "es"), "es");
+            }
 
             transport.emit(TransportEvent::ChatRemoved { chat_guid: "fr".into() });
             settle(&store).await;
@@ -9601,7 +9609,7 @@ mod tests {
             assert_eq!(transport.lock().focus_calls.len(), 1);
 
             store.notify_silenced("+15550101", &mine.guid).await;
-            assert_eq!(transport.lock().notify_calls, [mine.guid.clone()]);
+            assert_eq!(transport.lock().notify_calls, std::slice::from_ref(&mine.guid));
             assert_eq!(store.state().messages["+15550101"][0].notified, Some(true));
             store.stop().await;
         }
@@ -9860,13 +9868,14 @@ mod tests {
             store.set_draft("chat-1", "see you then");
             store.set_replying_to("chat-1", Some("msg-1"));
             store.schedule_send("chat-1", "see you then", now_ms() + 3_600_000).await;
-            let state = store.state();
-            assert_eq!(state.drafts.get("chat-1").map(String::as_str), Some(""));
-            assert!(!state.replying_to.contains_key("chat-1"));
-            assert!(!state.editing.contains_key("chat-1"));
-            assert_eq!(state.scheduled.len(), 1);
-            assert_eq!(state.scheduled[0].text, "see you then");
-            drop(state);
+            {
+                let state = store.state();
+                assert_eq!(state.drafts.get("chat-1").map(String::as_str), Some(""));
+                assert!(!state.replying_to.contains_key("chat-1"));
+                assert!(!state.editing.contains_key("chat-1"));
+                assert_eq!(state.scheduled.len(), 1);
+                assert_eq!(state.scheduled[0].text, "see you then");
+            }
             store.stop().await;
         }
 
@@ -10204,10 +10213,11 @@ mod tests {
             let rows = texts(&store, "iMessage;-;+14155550134");
             let sent = rows.iter().position(|text| text == "on my way").unwrap();
             assert_eq!(rows[sent + 1], "ha, deal");
-            let state = store.state();
-            let mine = state.messages["iMessage;-;+14155550134"].iter().find(|message| message.text == "on my way").unwrap();
-            assert!(mine.date_read.is_some() && !mine.guid.starts_with("temp-"));
-            drop(state);
+            {
+                let state = store.state();
+                let mine = state.messages["iMessage;-;+14155550134"].iter().find(|message| message.text == "on my way").unwrap();
+                assert!(mine.date_read.is_some() && !mine.guid.starts_with("temp-"));
+            }
             store.stop().await;
         }
     }

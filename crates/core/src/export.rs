@@ -70,7 +70,7 @@ fn message_line(message: &Message) -> String {
 /// A heading with the participants, a `## <day>` whenever the date changes, one line per message.
 pub fn format_conversation_markdown(chat: &Chat, handles: &[Handle], messages: &[Arc<Message>]) -> String {
     let participants = if chat.is_group {
-        handles.iter().map(|h| handle_name(h)).collect::<Vec<_>>().join(", ")
+        handles.iter().map(handle_name).collect::<Vec<_>>().join(", ")
     } else {
         handles.first().map(|h| handle_name(h).to_owned()).unwrap_or_else(|| chat.identifier.clone())
     };

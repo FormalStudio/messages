@@ -57,7 +57,7 @@ pub fn group_chats(chats: &[Arc<Chat>], contacts: &ContactIndex) -> Grouping {
         if members.len() < 2 {
             continue;
         }
-        members.sort_by(|a, b| b.last_activity.cmp(&a.last_activity));
+        members.sort_by_key(|member| std::cmp::Reverse(member.last_activity));
         let primary = members[0].guid.clone();
         for chat in &members {
             grouping.primary_of.insert(chat.guid.clone(), primary.clone());

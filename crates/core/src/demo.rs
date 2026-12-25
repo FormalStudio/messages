@@ -694,11 +694,11 @@ impl DemoInner {
                 Some(index) => list[index] = message.clone(),
                 None => list.push(message.clone()),
             }
-            if update_chat && message.reaction.is_none() {
-                if let Some(chat) = state.chats.get_mut(&message.chat_guid) {
-                    chat.last_activity = chat.last_activity.max(message.date);
-                    chat.last_message = Some(message.clone());
-                }
+            if update_chat && message.reaction.is_none()
+                && let Some(chat) = state.chats.get_mut(&message.chat_guid)
+            {
+                chat.last_activity = chat.last_activity.max(message.date);
+                chat.last_message = Some(message.clone());
             }
             known.is_some()
         };
@@ -862,7 +862,7 @@ impl Transport for DemoTransport {
 
     async fn list_chats(&self, _options: ListChatsOptions) -> TransportResult<Page<Chat>> {
         let mut items: Vec<Chat> = self.inner.state.lock().chats.values().cloned().collect();
-        items.sort_by(|a, b| b.last_activity.cmp(&a.last_activity));
+        items.sort_by_key(|chat| std::cmp::Reverse(chat.last_activity));
         Ok(Page { items, has_more: false })
     }
 
@@ -911,10 +911,10 @@ impl Transport for DemoTransport {
                 if !filters.senders.is_empty() && !message.sender.as_ref().is_some_and(|sender| filters.senders.contains(&sender.address)) {
                     continue;
                 }
-                if let Some(filter) = filters.attachments {
-                    if !message.attachments.iter().any(|item| matches_attachment_filter(item, filter)) {
-                        continue;
-                    }
+                if let Some(filter) = filters.attachments
+                    && !message.attachments.iter().any(|item| matches_attachment_filter(item, filter))
+                {
+                    continue;
                 }
                 if filters.links && message.url_preview.is_none() && !split_links(&message.text).iter().any(|segment| matches!(segment, TextSegment::Link { .. })) {
                     continue;
@@ -925,7 +925,7 @@ impl Transport for DemoTransport {
                 out.push(message.clone());
             }
         }
-        out.sort_by(|a, b| b.date.cmp(&a.date));
+        out.sort_by_key(|message| std::cmp::Reverse(message.date));
         out.truncate(filters.limit.unwrap_or(50) as usize);
         Ok(out)
     }

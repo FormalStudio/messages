@@ -108,13 +108,13 @@ fn decode_gif_sync(path: &Path) -> Option<GifAnimation> {
     for frame in decoder.into_frames() {
         let frame = frame.ok()?;
         let (numer, denom) = frame.delay().numer_denom_ms();
-        let delay_ms = if denom == 0 { GIF_SLOW_FRAME.as_millis() as u32 } else { (numer / denom).max(1) };
+        let delay_ms = numer.checked_div(denom).map_or(GIF_SLOW_FRAME.as_millis() as u32, |ms| ms.max(1));
         let delay = if delay_ms < GIF_MIN_DELAY.as_millis() as u32 { GIF_SLOW_FRAME } else { Duration::from_millis(delay_ms as u64) };
         let buffer = frame.into_buffer();
         width = buffer.width();
         height = buffer.height();
         let mut bgra = buffer.into_raw();
-        for pixel in bgra.chunks_exact_mut(4) {
+        for pixel in bgra.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
         }
         frames.push(GifFrame { bgra, delay });

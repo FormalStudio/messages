@@ -53,7 +53,7 @@ pub fn merge_gif_favorites(current: &HashMap<String, GifFavorite>, incoming: &Ha
 /// Live favorites, newest first.
 pub fn favorite_gifs(favorites: &HashMap<String, GifFavorite>) -> Vec<Gif> {
     let mut entries: Vec<&GifFavorite> = favorites.values().filter(|entry| !entry.removed).collect();
-    entries.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.updated_at));
     entries.into_iter().map(|entry| entry.gif.clone()).collect()
 }
 

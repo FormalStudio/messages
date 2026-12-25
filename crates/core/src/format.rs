@@ -217,7 +217,7 @@ pub fn first_grapheme(value: &str) -> &str {
 
 /// "#" for an empty name or one starting with a digit, "+" or "(".
 pub fn initials(name: &str) -> String {
-    let words: Vec<&str> = name.trim().split_whitespace().filter(|w| !w.is_empty()).collect();
+    let words: Vec<&str> = name.split_whitespace().filter(|w| !w.is_empty()).collect();
     if words.is_empty() {
         return "#".to_owned();
     }

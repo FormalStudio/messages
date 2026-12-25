@@ -160,10 +160,10 @@ impl SocketIo {
         let shared = self.shared();
         shared.closed.send_replace(true);
         let task = shared.task.lock().take();
-        if let Some(mut task) = task {
-            if tokio::time::timeout(Duration::from_secs(2), &mut task).await.is_err() {
-                task.abort();
-            }
+        if let Some(mut task) = task
+            && tokio::time::timeout(Duration::from_secs(2), &mut task).await.is_err()
+        {
+            task.abort();
         }
     }
 }
@@ -301,10 +301,10 @@ fn handle_text(text: &str, shared: &Shared, events: &mpsc::UnboundedSender<Socke
                     let Ok(Value::Array(mut items)) = parse_json::<Value>(json.as_bytes()) else {
                         return Action::Nothing;
                     };
-                    if !items.is_empty() {
-                        if let Value::String(name) = items.remove(0) {
-                            let _ = events.send(SocketEvent::Event { name, args: items });
-                        }
+                    if !items.is_empty()
+                        && let Value::String(name) = items.remove(0)
+                    {
+                        let _ = events.send(SocketEvent::Event { name, args: items });
                     }
                     id.map_or(Action::Nothing, |id| Action::Reply(format!("43{id}[]")))
                 }
