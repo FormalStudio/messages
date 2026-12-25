@@ -87,8 +87,10 @@ impl Preview {
         if let Some((width, height)) = self.size {
             item = item.pixels(width, height);
         }
-        if let Some(ms) = self.duration_ms.filter(|ms| *ms > 0.) {
-            item = item.duration(Duration::from_secs_f64(ms / 1000.));
+        // The server's word: no number, or one past what a duration holds, is no length.
+        let length = self.duration_ms.and_then(|ms| Duration::try_from_secs_f64(ms / 1000.).ok());
+        if let Some(length) = length.filter(|length| !length.is_zero()) {
+            item = item.duration(length);
         }
         if let Some(poster) = &self.poster {
             item = item.stand_in(ImageSource::path(poster));
@@ -223,6 +225,22 @@ mod tests {
         let item = &previews(&clip, &media, &Downloads::new())[0];
         assert_eq!(item.poster.as_deref(), Some(std::path::Path::new("/cache/v.jpg")));
         assert!(item.item().stand_in.is_some());
+    }
+
+    #[test]
+    fn an_absurd_length_is_none() {
+        for (ms, length) in [
+            (1500., Some(Duration::from_millis(1500))),
+            (0., None),
+            (-1., None),
+            (f64::MAX, None),
+            (f64::INFINITY, None),
+            (f64::NAN, None),
+        ] {
+            let clip = Attachment { duration_ms: Some(ms), ..file("v", "video/mp4", Some("/cache/v.mp4")) };
+            let item = previews(&[message("m", vec![clip])], &Media::default(), &Downloads::new())[0].item();
+            assert_eq!(item.duration, length, "{ms}");
+        }
     }
 
     #[test]
