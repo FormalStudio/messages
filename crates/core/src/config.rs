@@ -242,7 +242,10 @@ fn write_private(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&temp, file)?;
     #[cfg(unix)]
     if let Some(dir) = file.parent() {
-        std::fs::File::open(dir)?.sync_all()?;
+        // The file is saved by now, only not yet proof against a power cut.
+        if let Err(error) = std::fs::File::open(dir).and_then(|dir| dir.sync_all()) {
+            tracing::warn!("config: saved, its folder not synced: {}", crate::private::scrub(error));
+        }
     }
     Ok(())
 }
@@ -327,6 +330,22 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_folder_that_cannot_be_synced_does_not_fail_the_save() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("messages-unsynced-{}-{}", std::process::id(), fastrand::u64(..)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode = |mode| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        // Files can be made and renamed in it, and it cannot be opened, except by root.
+        mode(0o300);
+        let saved = save_config_at(&dir.join("config.json"), |config| config.font = Some("Inter".into())).await;
+        mode(0o700);
+        assert_eq!(saved.unwrap().font.as_deref(), Some("Inter"));
+        assert_eq!(read_stored_config(&dir.join("config.json")).await.unwrap().font.as_deref(), Some("Inter"));
         std::fs::remove_dir_all(&dir).ok();
     }
 
