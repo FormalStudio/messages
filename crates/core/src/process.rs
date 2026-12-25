@@ -3,7 +3,7 @@
 use std::ffi::OsStr;
 
 /// The app is a GUI-subsystem binary on Windows, so every console program it
-/// starts (ffmpeg, PowerShell) gets a window of its own without this flag.
+/// starts (PowerShell) gets a window of its own without this flag.
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 

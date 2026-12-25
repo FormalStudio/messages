@@ -3,7 +3,6 @@
   rustPlatform,
   pkg-config,
   makeBinaryWrapper,
-  alsa-lib,
   fontconfig,
   freetype,
   libxkbcommon,
@@ -15,7 +14,6 @@
   libxcursor,
   libxi,
   libxrandr,
-  ffmpeg,
   gst_all_1,
   libnotify,
   xdg-utils,
@@ -79,7 +77,6 @@ rustPlatform.buildRustPackage (finalAttrs: {
   ] ++ lib.optional isDarwin libicns;
 
   buildInputs = lib.optionals isLinux [
-    alsa-lib
     fontconfig
     freetype
     libxkbcommon
@@ -98,7 +95,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
     export PATH="$TMPDIR/apple-bin:$PATH"
   '';
 
-  # The GPUI tests need a window server and the core tests shell out to ffmpeg.
+  # The GPUI tests need a window server.
   doCheck = false;
 
   postInstall = ''
@@ -118,9 +115,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
   dontStrip = isDarwin;
 
   # GPUI dlopens the windowing and GPU libraries at runtime on Linux.
-  postFixup = lib.optionalString isDarwin ''
-    wrapProgram $out/Applications/Messages.app/Contents/MacOS/messages --suffix PATH : ${lib.makeBinPath [ ffmpeg ]}
-  '' + lib.optionalString isLinux ''
+  postFixup = lib.optionalString isLinux ''
     patchelf $out/bin/messages --add-rpath ${
       lib.makeLibraryPath [
         vulkan-loader
@@ -150,7 +145,6 @@ rustPlatform.buildRustPackage (finalAttrs: {
       )
     } --suffix PATH : ${
       lib.makeBinPath [
-        ffmpeg
         fontconfig.bin
         libnotify
         xdg-utils

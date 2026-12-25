@@ -2,11 +2,11 @@
 //! thumbnails Linux needs because GPUI does not clip an `object-fit: cover`
 //! image there.
 
-use std::path::Path;
-use std::process::Stdio;
-use std::sync::LazyLock;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, OnceLock};
 
 use base64::Engine as _;
+use futures_util::future::BoxFuture;
 use image::{ImageEncoder, RgbaImage};
 use regex::Regex;
 use tokio::io::AsyncReadExt;
@@ -212,120 +212,33 @@ pub fn is_heif(bytes: &[u8]) -> bool {
     bytes.len() >= 12 && has(bytes, 4, b"ftyp") && HEIF_BRANDS.iter().any(|brand| has(bytes, 8, *brand))
 }
 
-/// HEIF still to PNG with ffmpeg, merging the sticker's second stream as alpha, then a plain decode. False without ffmpeg.
-/// `target` needs a `.png` extension: ffmpeg picks the muxer from it.
-pub async fn heif_to_png(source: &Path, target: &Path) -> bool {
-    let attempts: [&[&str]; 2] = [&["-filter_complex", "[0:v:0][0:v:1]alphamerge"], &[]];
-    for filter in attempts {
-        let status = crate::process::async_command("ffmpeg")
-            .args(["-y", "-v", "error", "-i"])
-            .arg(source)
-            .args(filter)
-            .args(["-frames:v", "1"])
-            .arg(target)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .status()
-            .await;
-        match status {
-            Err(_) => return false,
-            Ok(status) if status.success() && tokio::fs::metadata(target).await.is_ok() => return true,
-            Ok(_) => {}
-        }
-    }
-    false
+/// A decoded picture: its width and height, and straight sRGB RGBA, row by row.
+pub type Pixels = (u32, u32, Vec<u8>);
+
+/// Reads the whole picture in a file from a stranger, where a decoder gone wrong does no harm.
+pub type PictureDecoder = Box<dyn Fn(PathBuf) -> BoxFuture<'static, Option<Pixels>> + Send + Sync>;
+
+static DECODER: OnceLock<PictureDecoder> = OnceLock::new();
+
+/// Gives the core the app's decoder for what this crate has none for, HEIF above all. The first
+/// one given stays.
+pub fn set_picture_decoder(decoder: PictureDecoder) {
+    let _ = DECODER.set(decoder);
 }
 
-/// Above Apple's high quality size limit Messages transcodes a GIF itself and
-/// the other side gets a smeared, shrunken copy. The limit comes from Apple's
-/// server bag (`hq-photo-size-limit`), so this stays under it with room to spare.
-pub const GIF_SEND_BUDGET: u64 = 3 * 1024 * 1024;
-
-/// (frame rate cap, longest side cap), gentlest first. Frames go before
-/// pixels: a choppier GIF reads fine, a smaller one is what looked pixelated.
-const GIF_STEPS: [(Option<u32>, Option<u32>); 9] = [
-    (None, None),
-    (Some(15), None),
-    (Some(12), None),
-    (Some(10), None),
-    (Some(10), Some(400)),
-    (Some(10), Some(360)),
-    (Some(10), Some(320)),
-    (Some(8), Some(280)),
-    (Some(8), Some(240)),
-];
-
-/// A GIF Messages will send as it is: `source` when it already fits the
-/// budget, otherwise a re-encode in `dir` (palette per file, frames dropped
-/// before pixels) reused across retries. `source` again when ffmpeg is
-/// missing or fails, so a send never stalls on this.
-pub async fn fit_gif_for_send(source: &Path, dir: &Path) -> std::path::PathBuf {
-    let Ok(meta) = tokio::fs::metadata(source).await else { return source.to_owned() };
-    let is_gif = source.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("gif"));
-    if !is_gif || meta.len() <= GIF_SEND_BUDGET {
-        return source.to_owned();
-    }
-    let stem = source.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
-    let target = dir.join(format!("{stem}-{}.send.gif", meta.len()));
-    if tokio::fs::metadata(&target).await.is_ok() {
-        return target;
-    }
-    if tokio::fs::create_dir_all(dir).await.is_err() {
-        return source.to_owned();
-    }
-    // The same GIF can be on its way to two chats.
-    let part = Part(target.with_extension(format!("{:x}.part", fastrand::u64(..))));
-    let mut fitted = false;
-    for (fps, side) in GIF_STEPS {
-        let mut filters = Vec::new();
-        if let Some(fps) = fps {
-            filters.push(format!("fps={fps}"));
-        }
-        if let Some(side) = side {
-            filters.push(format!(
-                "scale=w='min({side},iw)':h='min({side},ih)':force_original_aspect_ratio=decrease:flags=lanczos"
-            ));
-        }
-        filters.push(
-            "split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle"
-                .into(),
-        );
-        let status = crate::process::async_command("ffmpeg")
-            .args(["-y", "-v", "error", "-i"])
-            .arg(source)
-            .args(["-filter_complex", &filters.join(","), "-f", "gif"])
-            .arg(&part.0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .status()
-            .await;
-        let Ok(status) = status else { break };
-        let Ok(encoded) = tokio::fs::metadata(&part.0).await else { break };
-        if !status.success() {
-            break;
-        }
-        fitted = true;
-        if encoded.len() <= GIF_SEND_BUDGET {
-            break;
-        }
-    }
-    if fitted && tokio::fs::rename(&part.0, &target).await.is_ok() {
-        return target;
-    }
-    source.to_owned()
+pub(crate) fn picture_decoder() -> Option<&'static PictureDecoder> {
+    DECODER.get()
 }
 
-/// Gone with whoever was writing it, who can be given up on halfway.
-struct Part(std::path::PathBuf);
-
-impl Drop for Part {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
+/// The HEIF still at `source` as a PNG at `target`, alpha and all. False when it cannot be read.
+pub(crate) async fn heif_to_png(decoder: &PictureDecoder, source: &Path, target: &Path) -> bool {
+    let Some((width, height, rgba)) = decoder(source.to_owned()).await else { return false };
+    let target = target.to_owned();
+    let written = tokio::task::spawn_blocking(move || {
+        RgbaImage::from_raw(width, height, rgba)
+            .is_some_and(|image| image.save_with_format(&target, image::ImageFormat::Png).is_ok())
+    });
+    written.await.unwrap_or(false)
 }
 
 /// Reads at most the first 256 KiB. Accepts a path or a `data:` URL.
@@ -409,52 +322,25 @@ pub fn square_thumbnail(bytes: &[u8], side: u32) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
-    fn test_dir(name: &str) -> std::path::PathBuf {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-home/fit-gif").join(name);
-        let _ = std::fs::remove_dir_all(&dir);
+    #[tokio::test]
+    async fn a_heif_is_written_as_the_pixels_its_decoder_gives() {
+        let dir = std::env::temp_dir().join(format!("messages-heif-{}-{}", std::process::id(), fastrand::u64(..)));
         std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[tokio::test]
-    async fn a_gif_under_the_budget_is_sent_as_it_is() {
-        let dir = test_dir("small");
-        let source = dir.join("small.gif");
-        std::fs::write(&source, b"GIF89a").unwrap();
-        assert_eq!(fit_gif_for_send(&source, &dir.join("out")).await, source);
-    }
-
-    #[tokio::test]
-    async fn a_gif_over_the_budget_is_reencoded_under_it_and_reused() {
-        if !crate::video::available() {
-            return;
+        let (source, target) = (dir.join("sticker.part"), dir.join("sticker.part.png"));
+        let rgba = vec![255, 0, 0, 255, 0, 0, 0, 0];
+        let answers = |answer: Option<Pixels>| -> PictureDecoder {
+            Box::new(move |_| {
+                let answer = answer.clone();
+                Box::pin(async move { answer })
+            })
+        };
+        for bad in [None, Some((9, 9, rgba.clone()))] {
+            assert!(!heif_to_png(&answers(bad), &source, &target).await);
+            assert!(!target.exists());
         }
-        let dir = test_dir("large");
-        let source = dir.join("noise.gif");
-        let status = std::process::Command::new("ffmpeg")
-            .args([
-                "-v",
-                "error",
-                "-nostdin",
-                "-y",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc2=size=480x360:rate=30:duration=4",
-                "-vf",
-                "noise=alls=40:allf=t",
-            ])
-            .arg(&source)
-            .status()
-            .unwrap();
-        assert!(status.success());
-        assert!(std::fs::metadata(&source).unwrap().len() > GIF_SEND_BUDGET);
-        let out = dir.join("out");
-        let fitted = fit_gif_for_send(&source, &out).await;
-        assert_ne!(fitted, source);
-        assert!(std::fs::metadata(&fitted).unwrap().len() <= GIF_SEND_BUDGET);
-        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
-        assert_eq!(fit_gif_for_send(&source, &out).await, fitted);
+        assert!(heif_to_png(&answers(Some((2, 1, rgba.clone()))), &source, &target).await);
+        assert_eq!(image::open(&target).unwrap().to_rgba8().into_raw(), rgba, "transparency stays");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn png(width: u32, height: u32) -> Vec<u8> {

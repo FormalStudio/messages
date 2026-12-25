@@ -169,7 +169,7 @@ for core items and `apps/desktop/src/ui/` for UI items at that commit
 
 ### Attachments and the cache dir
 - [x] Download without `original=true` for HEIC/HEIF/TIFF (to `.jpg`) and CAF (to `.m4a`), original for everything else (map.ts:557-572)
-- [x] Stickers downloaded original and converted with ffmpeg `alphamerge` of the second stream to PNG; fallback to the server's flattened JPEG (bluebubbles/client.ts:334-354; image.ts:297-311)
+- [x] Stickers downloaded original and converted to PNG with their alpha in nd's decode helper; fallback to the server's flattened JPEG (bluebubbles/client.ts:334-354; image.ts:297-311)
 - [x] Downloads stream to `<path>.part`, then rename; one download per guid at a time (bluebubbles/client.ts:312-354)
 - [x] Every entry is a symlink to `<sha1><ext>`; the shared path is returned; hard link, then copy as fallbacks (dedupe.ts:427-454)
 - [x] `cached_file` follows only the link itself (dedupe.ts:456-474)
@@ -237,7 +237,7 @@ for core items and `apps/desktop/src/ui/` for UI items at that commit
 - [x] Copy image as PNG bitmap on Linux (JPEG re-encoded once to `clip-<name>.png`), bitmap plus file on macOS and Windows, other files as a file (clipboard.ts:457-523)
 - [x] Open URLs and files with xdg-open, open, or the Windows protocol handler (open.ts:1-15)
 - [x] Link detection for http(s) and www., trailing punctuation trimmed (open.ts:17-34)
-- [x] Voice notes play through afplay or mpv, ffplay, paplay; one at a time; playing state queryable (open.ts:36-69)
+- [x] Voice notes play through nd's audio player; one at a time; playing state queryable (open.ts:36-69)
 
 ### Config keys and env vars
 - [x] `config.json` in `$XDG_CONFIG_HOME/messages` else `~/.config/messages`, dir 0700, file 0600 (config.ts:277-328)
@@ -257,7 +257,7 @@ for core items and `apps/desktop/src/ui/` for UI items at that commit
 - [x] macOS 26 chat guids start with `any;`; service from the last message's handle or participants (map.ts:187-200)
 - [x] `POST /message/query` with `attributedBody`/`payloadData` is slow per message: 10 per request in the sweep (store.ts:110-111)
 - [x] HEIC/TIFF and CAF converted server-side by not asking for the original (map.ts:557-572)
-- [x] Stickers: original HEIC with alpha, converted client-side with ffmpeg (bluebubbles/client.ts:334-354)
+- [x] Stickers: original HEIC with alpha, converted client-side in nd's decode helper (bluebubbles/client.ts:334-354)
 - [x] Server `width`/`height` ignore EXIF; the file header wins, including across re-reads (store.ts:217-230)
 - [x] Edit crashes Messages.app on macOS 26: capability off (model.ts:206-215)
 - [x] Private API events may use `iMessage;-;` while chat.db says `any;-;`: resolve by identifier (store.ts:778-785)
@@ -596,7 +596,7 @@ for core items and `apps/desktop/src/ui/` for UI items at that commit
 - [x] App id `dev.formalsnake.messages`, shipped `dev.formalsnake.messages.desktop` (`StartupWMClass` the same) and icon, so Hyprland rules and GNOME's dock group and show it (`tests/cold_start.rs` reads the window's class in Hyprland; the old `es.canarycoders` id is only migrated from)
 - [x] Per-view invalidation: a `StoreEvent` notifies only the entities watching it (sidebar row, bubble, header, composer) instead of re-rendering the whole tree; the sidebar, header and thread are cached views and settled bubbles are cached at their measured height, so a GIF frame re-renders one bubble
 - [x] GIFs decoded once per shared file and stepped by a clock that notifies only the bubbles showing it, with no React rebuild per frame and no ffmpeg frame dump
-- [x] Stills (previews, tiles, tail cuts, avatars) derived in process with the `image` crate; ffmpeg only for video posters and HEIF (the old ffmpeg still paths had no callers and are gone)
+- [x] Stills (previews, tiles, tail cuts, avatars) derived in process with the `image` crate; HEIF in nd's decode helper; no ffmpeg, so a video has no poster
 - [x] Drag files onto the window to attach them (TS has no drop target): nd's window drop arrives as `SystemEvent::FileDrop` and attaches to the open chat (code and nd-system's drop test; not driven by a real drag)
 - [x] No system TLS: rustls everywhere, so the Linux build needs no OpenSSL (`cargo tree --target all -i openssl-sys`, `openssl` and `native-tls` find nothing)
 - [ ] Performance budget from `docs/rust-architecture.md` met and measured: cold start under 150 ms, chat switch and keystroke under one frame, idle CPU about 0% (measured with `MESSAGES_TRACE=1`: switch and keystroke under 1 ms, idle 0%; first paint 150 to 178 ms on macOS and thread rows at 187 to 241 ms, so cold start is still over)

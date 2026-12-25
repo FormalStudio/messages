@@ -12,7 +12,7 @@ use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::dedupe::{cached_file, cached_file_blocking, share_by_content};
-use crate::image::{heif_to_png, is_heif, square_thumbnail};
+use crate::image::{heif_to_png, is_heif, picture_decoder, square_thumbnail};
 use crate::transport::{AttachmentPathOptions, DownloadProgress, OnProgress, TransportError, TransportResult};
 
 pub(crate) const TRANSFER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -79,7 +79,6 @@ type Download = Shared<BoxFuture<'static, TransportResult<PathBuf>>>;
 pub(crate) struct AttachmentCache {
     dir: PathBuf,
     downloads: Mutex<HashMap<String, Download>>,
-    ffmpeg: tokio::sync::OnceCell<bool>,
 }
 
 /// Ends a download, also one that panicked.
@@ -103,7 +102,7 @@ fn io_error(err: std::io::Error) -> TransportError {
 
 impl AttachmentCache {
     pub(crate) fn new(dir: PathBuf) -> Arc<Self> {
-        Arc::new(Self { dir, downloads: Mutex::new(HashMap::new()), ffmpeg: tokio::sync::OnceCell::new() })
+        Arc::new(Self { dir, downloads: Mutex::new(HashMap::new()) })
     }
 
     pub(crate) fn dir(&self) -> &Path {
@@ -181,15 +180,6 @@ impl AttachmentCache {
         share_by_content(&path, &plan.extension).await.map_err(io_error)
     }
 
-    async fn has_ffmpeg(&self) -> bool {
-        *self
-            .ffmpeg
-            .get_or_init(|| async {
-                tokio::task::spawn_blocking(|| which::which("ffmpeg").is_ok()).await.unwrap_or(false)
-            })
-            .await
-    }
-
     /// A sticker comes down as the original HEIC and is decoded here, alpha and all;
     /// when that cannot happen the server's flattened JPEG is taken instead.
     async fn download(
@@ -204,9 +194,9 @@ impl AttachmentCache {
         let mut part = path.as_os_str().to_owned();
         part.push(".part");
         let part = PathBuf::from(part);
-        let convert = plan.sticker && self.has_ffmpeg().await;
-        source.download(guid, convert || plan.original, &part, progress).await?;
-        if convert {
+        let decoder = picture_decoder().filter(|_| plan.sticker);
+        source.download(guid, decoder.is_some() || !plan.sticker && plan.original, &part, progress).await?;
+        if let Some(decoder) = decoder {
             let mut head = Vec::with_capacity(16);
             if let Ok(file) = tokio::fs::File::open(&part).await {
                 let _ = file.take(16).read_to_end(&mut head).await;
@@ -215,7 +205,7 @@ impl AttachmentCache {
                 let mut png = part.as_os_str().to_owned();
                 png.push(".png");
                 let png = PathBuf::from(png);
-                if heif_to_png(&part, &png).await {
+                if heif_to_png(decoder, &part, &png).await {
                     tokio::fs::rename(&png, &part).await.map_err(io_error)?;
                 } else {
                     source.download(guid, false, &part, progress).await?;

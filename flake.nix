@@ -41,7 +41,6 @@
             libxi
             libxrandr
             libglvnd
-            alsa-lib
             # The viewer's video() loads GStreamer with dlopen; libgstapp is in plugins-base.
             gst_all_1.gstreamer
             gst_all_1.gst-plugins-base

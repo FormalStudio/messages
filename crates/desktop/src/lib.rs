@@ -39,6 +39,7 @@ pub fn app() -> Application {
 
 /// Everything the window needs before it opens: settings, key bindings, menus, the bridge.
 pub fn init(cx: &mut App) {
+    messages_core::image::set_picture_decoder(Box::new(|path| Box::pin(ui::decoded(path))));
     settings::install(cx);
     actions::init(cx);
     composer::init(cx);

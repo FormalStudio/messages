@@ -351,8 +351,14 @@ decodes video through Media Foundation on Windows and GStreamer on Linux (nd loa
 with dlopen; the package wraps the binary with `GST_PLUGIN_SYSTEM_PATH_1_0` for base, good and
 libav, and the nd dev shell provides the same set). macOS opens Quick Look instead. A file the
 platform cannot decode stays in the window as its icon and name, with the Open button: never open one
-unasked, its sender chose its name. `crates/core/src/video.rs`, the
-ffmpeg player the GPUI client used, is not wired into the nd port.
+unasked, its sender chose its name.
+
+A received file is a stranger's bytes, so no external program starts on one unasked. Pictures, HEIC
+stickers included, are decoded in nd's sandboxed helper (`ui::decoded`, set as the core's
+`PictureDecoder`), a GIF to send is made smaller in process (`gif.rs`), and voice notes play through
+nd's guarded audio player (`Thread::play_audio`). nd has no way to take one picture out of a video
+there, so a video shows a plain box with the play mark until it is opened; posters an earlier
+version made are still shown.
 
 `crates/core/src/assistant.rs` (`CanaryLlmClient`) backs the summarize,
 translate and transcribe buttons in the desktop UI; every call is triggered by
@@ -392,7 +398,7 @@ which the app writes itself. A second launch hands over to the first
 (`nd-ipc`'s instance lock, `rt::claim_instance`) and exits; demo runs skip it.
 
 On NixOS, build and run inside the dev shell (`nix develop -c cargo run ...`):
-it provides pkg-config, the headers, alsa-lib for cpal, and the dlopened
+it provides pkg-config, the headers, and the dlopened
 Wayland, Vulkan and fontconfig libraries on `LD_LIBRARY_PATH`. Keep `flake.nix` git-tracked or
 the flake is invisible. `scripts/install-linux.sh` installs the desktop entry
 and icon so GNOME and Hyprland match the window's app id
@@ -450,8 +456,8 @@ log line may carry it. `Server` (`petrel/mod.rs`) is the only way to a client fo
   audio becomes AAC (labelled mp3). See `download_plan` in `map.rs`. Stickers
   are the exception: an iOS 17 sticker is HEIC with an alpha plane and the
   server's sips conversion flattens it onto black, so the client fetches the
-  original and runs it through ffmpeg (`heif_to_png`, alphamerge of the second
-  video stream), caching the result as `<guid>.png`.
+  original and has nd's helper decode it (`heif_to_png`), caching the result as
+  `<guid>.png`. Without a decoder (the MCP server) it takes the flattened one.
 - Every cache entry is a symlink to a file named by its SHA-1
   (`share_by_content` in `dedupe.rs`), and the store hands back that
   shared path. GPUI keys decoded images on the path string, so the same GIF

@@ -827,7 +827,6 @@ fn main() {
                 assert_eq!(sides(pinned), sides(row), "a pinned conversation's highlight lines up with a row's");
             }
             // Reduced motion still fades a page in: wait it out so the capture shows where it lands.
-            // The video poster comes from ffmpeg on tokio, then decodes on the image workers.
             for _ in 0..10 {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 // GPUI's own animations, a Windows popover's entrance, go by its clock.

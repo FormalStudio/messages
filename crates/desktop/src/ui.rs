@@ -1,9 +1,10 @@
 //! Small pieces every screen shares: avatars from the core's people, image sources for cached
 //! files and data URLs, focus by element id, shortcut labels.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use messages_core::{Chat, Handle, chat_title, handle_name};
+use nd::components::media::{DecodeRequest, ImagePipeline};
 use nd::prelude::*;
 
 /// The frame the window draws around the conversation: Messages' own on macOS, a Windows 11
@@ -30,6 +31,16 @@ pub fn image_source(src: &str) -> Option<ImageSource> {
         return Some(ImageSource::bytes(key, bytes));
     }
     Some(ImageSource::path(Path::new(src)))
+}
+
+/// The first picture of a file at its full size. nd decodes it in its helper, a process that can
+/// reach neither the network nor the user's files.
+pub async fn decoded(path: PathBuf) -> Option<messages_core::image::Pixels> {
+    let (done, decoded) = tokio::sync::oneshot::channel();
+    let request = DecodeRequest::at(ImageSource::path(&path), 0., 0., 1., ImageFit::Contain);
+    ImagePipeline::global().load(request, move |loaded| drop(done.send(loaded)));
+    let picture = decoded.await.ok()?.ok()?;
+    Some((picture.width, picture.height, picture.frames.first()?.rgba.to_vec()))
 }
 
 /// The bytes of a data URL, and the name the image cache has them under.

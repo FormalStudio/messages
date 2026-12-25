@@ -19,8 +19,8 @@ Contracts that are frozen (change only through the orchestrator):
 
 - `main` builds one tokio multi-thread runtime (2 worker threads, named
   `messages-rt`) before GPUI starts, and keeps it alive for the process.
-  Every network call, timer, file read or write, JSON parse, image decode and
-  ffmpeg run happens on it. A `reqwest::Client` is built once and cloned into
+  Every network call, timer, file read or write, JSON parse and image decode
+  happens on it. A `reqwest::Client` is built once and cloned into
   every client (BlueBubbles, agent, Klipy, CanaryLLM).
 - The GPUI foreground thread renders and handles input. It never awaits I/O.
   It reads state with `store.state()` (a `parking_lot` read guard, held only for
@@ -141,7 +141,7 @@ Platform code sits behind `cfg` in core, with a Linux path for each:
 | Clipboard files and images | wl-copy / wl-paste, xclip on X11 (`clipboard.rs`) | osascript | PowerShell |
 | Notifications | nd-system (freedesktop notifications, with an Open action) | nd-system | nd-system (toast under the app id) |
 | File picker | GPUI `prompt_for_paths` (xdg portal via ashpd) | GPUI | GPUI |
-| Audio playback | mpv, ffplay, paplay | afplay | not supported in TS either |
+| Audio playback | nd-media (GStreamer in process, common decoders only) | AVFoundation | not supported by nd |
 
 The NativeDesktop port ships app id `dev.formalsnake.messages`, with
 `packaging/linux/dev.formalsnake.messages.desktop` (its `StartupWMClass` is the same id) and
@@ -164,8 +164,8 @@ them):
   `/run/opengl-driver/lib`, `wayland`, `libxkbcommon`, `libxcb`,
   `xorg.libX11`, `xorg.libXcursor`, `xorg.libXi`, `xorg.libXrandr`,
   `fontconfig.lib`, `freetype`.
-- Tools the app shells out to: `ffmpeg` (posters, HEIF stickers),
-  `wl-clipboard`, `xclip` (X11 only), `libnotify` (notify-send), `mpv`.
+- Tools the app shells out to: `wl-clipboard`, `xclip` (X11 only), `libnotify`
+  (notify-send).
 
 ## Work split
 

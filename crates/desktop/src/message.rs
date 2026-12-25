@@ -89,7 +89,7 @@ pub struct Media {
     pub failed: HashSet<String>,
     /// Why the last download, open or save of an attachment failed, by guid.
     pub errors: HashMap<String, String>,
-    /// Video posters made with ffmpeg, by attachment guid.
+    /// Video posters, by attachment guid. An empty path while one is looked for, and when there is none.
     pub posters: HashMap<String, PathBuf>,
     /// The voice note playing now.
     pub playing: Option<String>,
@@ -917,7 +917,7 @@ fn attachment_block(
                 Some(Translation::Loading) => ("Transcribing\u{2026}".to_owned(), LabelTone::Secondary),
                 Some(Translation::Error(error)) => (error.clone(), LabelTone::Danger),
                 Some(Translation::Text(text)) => (text.clone(), LabelTone::Primary),
-                None => (String::new(), LabelTone::Primary),
+                None => (media.errors.get(&attachment.guid).cloned().unwrap_or_default(), LabelTone::Danger),
             };
             let pill = match tail {
                 Some(side) => with_tail(pill.into_any_element(), side, fill),

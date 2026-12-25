@@ -644,7 +644,7 @@ impl Transport for PetrelTransport {
     }
 
     async fn prepare_attachment(&self, path: &Path) -> TransportResult<Upload> {
-        let fitted = crate::image::fit_gif_for_send(path, self.inner.attachments.dir()).await;
+        let fitted = crate::gif::fit_for_send(path, self.inner.attachments.dir()).await;
         Upload::read(&fitted).await.map_err(|error| TransportError::Unsent(error.to_string()))
     }
 

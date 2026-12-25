@@ -4,7 +4,6 @@
 pub mod agent;
 pub mod assistant;
 mod attachments;
-pub mod audio;
 pub mod bluebubbles;
 pub mod cache;
 pub mod clipboard;
@@ -17,6 +16,7 @@ pub mod export;
 pub mod findmy;
 pub mod format;
 pub mod fuzzy;
+mod gif;
 pub mod gifs;
 pub mod image;
 mod locks;
@@ -32,7 +32,6 @@ pub mod store;
 #[cfg(test)]
 mod testing;
 pub mod transport;
-pub mod video;
 #[cfg(windows)]
 pub mod windows;
 

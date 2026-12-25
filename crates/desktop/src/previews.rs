@@ -59,7 +59,7 @@ impl Preview {
             // The server says 0 by 0 for a size it does not know.
             size: attachment.width.zip(attachment.height).filter(|(w, h)| *w > 0 && *h > 0),
             duration_ms: attachment.duration_ms,
-            // An empty path marks a poster still being made, or one that could not be.
+            // An empty path marks a poster still being looked for, or none.
             poster: media.posters.get(&attachment.guid).filter(|p| !p.as_os_str().is_empty()).cloned(),
             content: PreviewContent::of(attachment, media, downloads),
         })

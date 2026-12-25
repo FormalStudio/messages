@@ -400,7 +400,7 @@ const TYPING_IDLE_MS: u64 = 3000;
 const TYPING_SHOWN_MAX_MS: u64 = 60_000;
 const CONNECT_RETRY_MS: u64 = 2000;
 const CONNECT_RETRY_MAX_MS: u64 = 30_000;
-/// How long the disk, and ffmpeg with a large GIF, get to have an attachment ready. The rest of its chat waits as long.
+/// How long the disk, and a large GIF being made smaller, get to have an attachment ready. The rest of its chat waits as long.
 const PREPARE_LIMIT: Duration = Duration::from_secs(2 * 60);
 /// How often the deadline of a send whose fate is not known is looked at: a machine that slept has the wall clock move on alone.
 const SEND_POLL: Duration = Duration::from_secs(10);

@@ -19,6 +19,7 @@ use messages_core::private::{scrub, tag};
 use messages_core::{Chat, ConnectionStatus, FocusStatus, Handle, Message, MessagesStore, Service, handle_name};
 use nd::core::WindowId;
 use nd::prelude::*;
+use nd::system::{AudioEvent, AudioState, PlayOptions, Player, PlayerId, System, SystemEvent};
 
 use crate::actions::*;
 use crate::bridge::{self, Bridge, Topic};
@@ -104,6 +105,10 @@ pub struct Thread {
     entering: HashMap<String, Option<f64>>,
     /// The row under the pointer.
     hovered: Option<String>,
+    system: System,
+    /// Plays `media.playing`.
+    player: Option<Player>,
+    hears_audio: bool,
 }
 
 impl Thread {
@@ -140,6 +145,9 @@ impl Thread {
             known: HashSet::new(),
             entering: HashMap::new(),
             hovered: None,
+            system: nd::system::system(),
+            player: None,
+            hears_audio: false,
         }
     }
 
@@ -379,7 +387,7 @@ impl Thread {
             .collect()
     }
 
-    /// Starts the downloads and posters the visible messages need: pictures up to 25 MB and
+    /// Starts the downloads and looks up the posters the visible messages need: pictures up to 25 MB and
     /// videos up to 60 MB fetch on their own, stickers always.
     fn fetch_media(&mut self, store: &MessagesStore, messages: &[Arc<Message>], cx: &mut Context<Self>) {
         for message in messages.iter().rev().take(200) {
@@ -404,10 +412,9 @@ impl Thread {
                 {
                     self.media.posters.insert(attachment.guid.clone(), std::path::PathBuf::new());
                     let guid = attachment.guid.clone();
-                    let worker = poster_worker();
                     crate::rt::spawn_for(
                         cx.weak_entity(),
-                        async move { worker.video_poster(&path, &guid).await.map(|p| (guid, p)) },
+                        async move { messages_core::media::video_poster(&path, &guid).await.map(|p| (guid, p)) },
                         |this, poster, cx| {
                             if let Some((guid, path)) = poster {
                                 this.media.posters.insert(guid, path);
@@ -549,39 +556,64 @@ impl Thread {
         });
     }
 
+    /// Plays a voice note, or stops it when it is the one that plays.
     fn toggle_audio(&mut self, reference: &AttachmentRef, cx: &mut Context<Self>) {
-        if self.media.playing.take().is_some() {
-            messages_core::open::stop_audio();
+        let playing = self.media.playing.take();
+        if let Some(player) = self.player.take() {
+            drop(player.stop());
             cx.notify();
+        }
+        if playing.as_ref() == Some(&reference.attachment) {
             return;
         }
         let guid = reference.attachment.clone();
-        self.with_local(reference, cx, move |this, path, _, cx| {
-            if messages_core::open::play_audio(&path) {
-                this.media.playing = Some(guid);
-                this.watch_player(cx);
-                cx.notify();
+        self.with_local(reference, cx, move |this, path, _, cx| this.play_audio(guid, path, cx));
+    }
+
+    /// nd's player opens only a file that is a recording, with the common decoders alone.
+    fn play_audio(&mut self, guid: String, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        if let Some(before) = self.player.take() {
+            drop(before.stop());
+        }
+        if !std::mem::replace(&mut self.hears_audio, true) {
+            let weak = cx.weak_entity();
+            nd::system::on_event(&self.system, move |event, cx| {
+                let SystemEvent::Audio { player, event: AudioEvent::State { state, error, .. } } = event else {
+                    return;
+                };
+                let failed = match state {
+                    AudioState::Ended | AudioState::Stopped => None,
+                    AudioState::Error => Some(error.clone().unwrap_or_default()),
+                    AudioState::Playing | AudioState::Paused => return,
+                };
+                weak.update(cx, |this, cx| this.audio_over(*player, failed, cx));
+            });
+        }
+        let (player, started) = self.system.audio().play(PlayOptions::path(path));
+        let (weak, id) = (cx.weak_entity(), player.id());
+        self.player = Some(player);
+        self.media.errors.remove(&guid);
+        self.media.playing = Some(guid);
+        nd::system::spawn(started, move |started, cx| {
+            if let Err(error) = started {
+                weak.update(cx, |this, cx| this.audio_over(id, Some(error.to_string()), cx));
             }
         });
+        cx.notify();
     }
 
-    /// The player is a child process nobody hears back from, so it is checked every 400 ms.
-    fn watch_player(&mut self, cx: &mut Context<Self>) {
-        let weak = cx.weak_entity();
-        crate::rt::after(Duration::from_millis(400), move |cx| {
-            weak.update(cx, |this, cx| {
-                if this.media.playing.is_some() {
-                    if messages_core::open::is_audio_playing() {
-                        this.watch_player(cx);
-                    } else {
-                        this.media.playing = None;
-                        cx.notify();
-                    }
-                }
-            });
-        });
+    /// The player `id` came to its end, or `failed`. One stopped for another is no longer known.
+    fn audio_over(&mut self, id: PlayerId, failed: Option<String>, cx: &mut Context<Self>) {
+        let Some(player) = self.player.take_if(|player| player.id() == id) else { return };
+        drop(player.stop());
+        if let Some((guid, error)) = self.media.playing.take().zip(failed) {
+            tracing::warn!("voice note {}: {}", tag(&guid), scrub(&error));
+            self.media.errors.insert(guid, "Could not play this audio message.".to_owned());
+        }
+        cx.notify();
     }
 
+    /// Puts the attachment on the clipboard. `done` as for [`Self::open_attachment`].
     pub fn copy_attachment(
         &mut self,
         reference: &AttachmentRef,
@@ -908,11 +940,6 @@ fn mime_guess(path: &std::path::Path) -> String {
     .to_owned()
 }
 
-fn poster_worker() -> Arc<messages_core::media::MediaWorker> {
-    static WORKER: std::sync::OnceLock<Arc<messages_core::media::MediaWorker>> = std::sync::OnceLock::new();
-    WORKER.get_or_init(messages_core::media::MediaWorker::new).clone()
-}
-
 struct PropsInput {
     primary: String,
     is_group: bool,
@@ -1072,7 +1099,39 @@ impl Render for Thread {
 
 #[cfg(test)]
 mod tests {
+    use nd::test::TestApp;
+
     use super::*;
+
+    #[test]
+    fn a_voice_note_plays_alone_and_says_when_it_cannot() {
+        let mut app = TestApp::new();
+        let (system, fake) = System::fake();
+        let thread = app.new(Thread::new);
+        let at = |guid: &str| std::path::PathBuf::from(format!("/tmp/{guid}.m4a"));
+        let states = || fake.state().players.values().map(|player| player.state).collect::<Vec<_>>();
+        thread.update(&mut app, |thread, cx| {
+            thread.system = system;
+            thread.play_audio("one".into(), at("one"), cx);
+            let first = thread.player.as_ref().unwrap().id();
+            assert_eq!(thread.media.playing.as_deref(), Some("one"));
+
+            thread.play_audio("two".into(), at("two"), cx);
+            assert_eq!(states(), [AudioState::Playing], "the first one stopped");
+            thread.audio_over(first, Some("late".into()), cx);
+            assert_eq!(thread.media.playing.as_deref(), Some("two"), "the first one's end is not the second's");
+
+            let second = thread.player.as_ref().unwrap().id();
+            thread.audio_over(second, None, cx);
+            assert!(thread.media.playing.is_none() && thread.media.errors.is_empty());
+
+            thread.play_audio("three".into(), at("three"), cx);
+            let third = thread.player.as_ref().unwrap().id();
+            thread.audio_over(third, Some("no decoder".into()), cx);
+            assert!(thread.media.playing.is_none());
+            assert_eq!(thread.media.errors["three"], "Could not play this audio message.");
+        });
+    }
 
     #[test]
     fn a_new_width_versions_only_the_rows_it_resizes() {

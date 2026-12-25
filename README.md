@@ -97,8 +97,8 @@ This installs the app, its desktop entry and icon. `overlays.default` adds
 ### Other Linux
 
 Needs Rust 1.89+, Vulkan, and `libxkbcommon`, `wayland`, `vulkan-loader`,
-`fontconfig`, `freetype`, `alsa-lib`. `ffmpeg` is optional (video posters,
-playback).
+`fontconfig`, `freetype`. GStreamer with its good and libav plugins is optional
+(video and voice notes).
 
 ```
 git clone https://github.com/FormalStudio/messages

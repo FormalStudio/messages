@@ -1,12 +1,7 @@
-//! URLs and files to the desktop, link splitting, and voice note playback
-//! through an external player.
+//! URLs and files to the desktop, and link splitting.
 
-use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use std::time::Duration;
-
-use parking_lot::Mutex;
 
 /// xdg-open on Linux, open on macOS, url.dll FileProtocolHandler on Windows (`cmd /c start` would split a URL at its first `&`). Never blocks.
 pub fn open_external(target: &str) {
@@ -60,72 +55,6 @@ pub fn split_links(text: &str) -> Vec<TextSegment> {
         segments.push(TextSegment::Text(text[last..].to_owned()));
     }
     segments
-}
-
-fn player() -> &'static Mutex<Option<Child>> {
-    static PLAYER: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
-    PLAYER.get_or_init(|| Mutex::new(None))
-}
-
-/// Polls the child on its own OS thread (never the tokio runtime) so `is_audio_playing` clears itself once playback ends.
-fn watch_player() {
-    std::thread::spawn(|| {
-        loop {
-            std::thread::sleep(Duration::from_millis(200));
-            let mut guard = player().lock();
-            match guard.as_mut() {
-                Some(child) => {
-                    if matches!(child.try_wait(), Ok(Some(_))) {
-                        *guard = None;
-                        return;
-                    }
-                }
-                None => return,
-            }
-        }
-    });
-}
-
-/// Stops the previous clip, then plays through afplay (macOS) or mpv, ffplay, paplay (Linux). False when none exists.
-pub fn play_audio(path: &Path) -> bool {
-    stop_audio();
-    let candidates: &[&[&str]] = if cfg!(target_os = "macos") {
-        &[&["afplay"]]
-    } else {
-        &[
-            &["mpv", "--no-video", "--really-quiet"],
-            &["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet"],
-            &["paplay"],
-        ]
-    };
-    for command in candidates {
-        let bin = command[0];
-        if which::which(bin).is_err() {
-            continue;
-        }
-        let mut cmd = crate::process::command(bin);
-        cmd.args(&command[1..]).arg(path).stdout(Stdio::null()).stderr(Stdio::null());
-        match cmd.spawn() {
-            Ok(child) => {
-                *player().lock() = Some(child);
-                watch_player();
-                return true;
-            }
-            Err(error) => tracing::error!("audio: {error}"),
-        }
-    }
-    false
-}
-
-pub fn stop_audio() {
-    if let Some(mut child) = player().lock().take() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-}
-
-pub fn is_audio_playing() -> bool {
-    player().lock().is_some()
 }
 
 #[cfg(test)]
