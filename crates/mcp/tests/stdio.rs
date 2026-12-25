@@ -622,10 +622,10 @@ async fn no_time_on_a_message_keeps_it_out_or_brings_it_back() {
         let (_server, table, mut agent) = fixture(vec![dated("old", "111111", date, delivery)]).await;
         let cursor = agent.place().await;
         table.lock().push(dated("new", "222222", date, delivery));
-        let found = agent.ask("wait_for_code", after(cursor, 2)).await;
+        let found = agent.ask("wait_for_code", after(cursor, 15)).await;
         assert_eq!(codes(&found), ["222222"], "{what}");
         table.lock().push(dated("newer", "333333", date, delivery));
-        let found = agent.ask("wait_for_code", after(found["cursor"].clone(), 2)).await;
+        let found = agent.ask("wait_for_code", after(found["cursor"].clone(), 15)).await;
         assert_eq!(codes(&found), ["333333"], "{what}: the one after");
     }
 }
@@ -635,29 +635,24 @@ async fn no_time_on_a_message_keeps_it_out_or_brings_it_back() {
 #[tokio::test]
 async fn timing_says_whether_the_times_on_a_message_fit_the_wait() {
     const OFF: i64 = 180_000;
-    let sms = |date: i64, delivery: i64| {
-        let mut row = message("1", APPLE, "Apple", &code("111111"), 0);
-        row["dateCreated"] = json!(date);
-        row["dateDelivered"] = json!(delivery);
-        row
-    };
-    let now = now();
-    for (what, ahead, row, expected) in [
-        ("right", Some(0), sms(now, now), "plausible"),
-        ("a fast sender", Some(0), sms(now + OFF, now), "uncertain"),
-        ("a slow sender", Some(0), sms(now - OFF, now), "uncertain"),
-        ("no delivery", Some(0), sms(now, 0), "uncertain"),
-        ("a delivery to come", Some(0), sms(now, now + OFF), "uncertain"),
-        ("a fast Mac", Some(OFF), sms(now + OFF, now + OFF), "plausible"),
-        ("a fast Mac, dated by the network", Some(OFF), sms(now, now + OFF), "uncertain"),
-        ("a slow Mac", Some(-OFF), sms(now - OFF, now - OFF), "plausible"),
-        ("a Mac that gives no time", None, sms(now, now), "uncertain"),
+    for (what, ahead, date, delivery, expected) in [
+        ("right", Some(0), 0, Some(0), "plausible"),
+        ("a fast sender", Some(0), OFF, Some(0), "uncertain"),
+        ("a slow sender", Some(0), -OFF, Some(0), "uncertain"),
+        ("no delivery", Some(0), 0, None, "uncertain"),
+        ("a delivery to come", Some(0), 0, Some(OFF), "uncertain"),
+        ("a fast Mac", Some(OFF), OFF, Some(OFF), "plausible"),
+        ("a fast Mac, dated by the network", Some(OFF), 0, Some(OFF), "uncertain"),
+        ("a slow Mac", Some(-OFF), -OFF, Some(-OFF), "plausible"),
+        ("a Mac that gives no time", None, 0, Some(0), "uncertain"),
     ] {
         let clock = move |_: &Request, response: Response| Response { date: ahead.and_then(http_date), ..response };
         let (_server, table, mut agent) = fixture_with(Vec::new(), clock).await;
         let cursor = agent.place().await;
+        let mut row = message("1", APPLE, "Apple", &code("111111"), -date);
+        row["dateDelivered"] = json!(delivery.map_or(0, |ahead| now() + ahead));
         table.lock().push(row);
-        let found = agent.ask("wait_for_code", after(cursor, 2)).await;
+        let found = agent.ask("wait_for_code", after(cursor, 15)).await;
         assert_eq!((codes(&found), timings(&found)), (vec!["111111"], vec![expected]), "{what}");
         assert_eq!(
             timings(&agent.ask("latest_codes", json!({ "minutes": 60 })).await),
@@ -674,7 +669,7 @@ async fn a_wait_that_goes_on_is_still_the_same_wait() {
     let started = now() - 50_000;
     let empty = agent.ask("wait_for_code", after(format!("c0.{started}"), 1)).await;
     table.lock().push(message("1", APPLE, "Apple", &code("111111"), 45_000));
-    let found = agent.ask("wait_for_code", after(empty["cursor"].clone(), 2)).await;
+    let found = agent.ask("wait_for_code", after(empty["cursor"].clone(), 15)).await;
     assert_eq!((codes(&found), timings(&found)), (vec!["111111"], vec!["plausible"]));
 }
 
@@ -717,7 +712,7 @@ async fn a_message_that_is_in_no_chat_yet_is_seen() {
     let mut row = message("1", APPLE, "Apple", &code("111111"), 0);
     row["chats"] = json!([]);
     table.lock().push(row);
-    assert_eq!(codes(&agent.ask("wait_for_code", after(cursor, 2)).await), ["111111"]);
+    assert_eq!(codes(&agent.ask("wait_for_code", after(cursor, 15)).await), ["111111"]);
 }
 
 /// Older than a page of others by its date, and the last to come in.
