@@ -544,7 +544,7 @@ for core items and `apps/desktop/src/ui/` for UI items at that commit
 - [x] Images with a long edge over 840 px get a downscaled, uprighted preview (bubble.tsx:23, 86-101, 153-193)
 - [x] Click opens the lightbox (bubble.tsx:111)
 - [x] 2+ photos form one grid: 2 side by side, 3 one wide over two, 4 as 2x2, "+N" on the last, 2 px gaps, outer corners only rounded, 512 px square tiles, hover 0.94 (bubble.tsx:31-34, 196-214, 250-362)
-- [x] Video: auto-download up to 60 MB, poster at 0.5 s 640 px wide sized from the poster, 44 px play overlay, m:ss duration until the poster loads, click opens externally (bubble.tsx:15, 26, 665-770)
+- [x] Video: auto-download up to 60 MB, poster at 0.5 s sized from the message's dimensions, 44 px play overlay, m:ss duration until the poster loads, click opens externally (bubble.tsx:15, 26, 665-770)
 - [x] Audio: 40 px pill with play/stop, playing state polled every 400 ms, m:ss or "Audio message", "Transcribe"/"Transcribing…"/error, transcript below (bubble.tsx:782-845, 910-912)
 - [x] Stickers: `isSticker` or `stickerFor`, 110 px wide, no bubble or tail, always downloaded (bubble.tsx:16, 647-658, 915-917, 1023)
 - [x] GIF attachments (`image/gif`) animate; others are stills (bubble.tsx:105, 115)
@@ -596,7 +596,7 @@ for core items and `apps/desktop/src/ui/` for UI items at that commit
 - [x] App id `dev.formalsnake.messages`, shipped `dev.formalsnake.messages.desktop` (`StartupWMClass` the same) and icon, so Hyprland rules and GNOME's dock group and show it (`tests/cold_start.rs` reads the window's class in Hyprland; the old `es.canarycoders` id is only migrated from)
 - [x] Per-view invalidation: a `StoreEvent` notifies only the entities watching it (sidebar row, bubble, header, composer) instead of re-rendering the whole tree; the sidebar, header and thread are cached views and settled bubbles are cached at their measured height, so a GIF frame re-renders one bubble
 - [x] GIFs decoded once per shared file and stepped by a clock that notifies only the bubbles showing it, with no React rebuild per frame and no ffmpeg frame dump
-- [x] Stills (previews, tiles, tail cuts, avatars) derived in process with the `image` crate; HEIF in nd's decode helper; no ffmpeg, so a video has no poster
+- [x] Stills (previews, tiles, tail cuts, avatars) derived in process with the `image` crate; HEIF and video posters in nd's decode helper; no ffmpeg
 - [x] Drag files onto the window to attach them (TS has no drop target): nd's window drop arrives as `SystemEvent::FileDrop` and attaches to the open chat (code and nd-system's drop test; not driven by a real drag)
 - [x] No system TLS: rustls everywhere, so the Linux build needs no OpenSSL (`cargo tree --target all -i openssl-sys`, `openssl` and `native-tls` find nothing)
 - [ ] Performance budget from `docs/rust-architecture.md` met and measured: cold start under 150 ms, chat switch and keystroke under one frame, idle CPU about 0% (measured with `MESSAGES_TRACE=1`: switch and keystroke under 1 ms, idle 0%; first paint 150 to 178 ms on macOS and thread rows at 187 to 241 ms, so cold start is still over)

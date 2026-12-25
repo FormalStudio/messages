@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,11 +20,12 @@ use messages_core::private::{scrub, tag};
 use messages_core::{Chat, ConnectionStatus, FocusStatus, Handle, Message, MessagesStore, Service, handle_name};
 use nd::core::WindowId;
 use nd::prelude::*;
+use nd::preview::{Data, PosterTask};
 use nd::system::{AudioEvent, AudioState, PlayOptions, Player, PlayerId, System, SystemEvent};
 
 use crate::actions::*;
 use crate::bridge::{self, Bridge, Topic};
-use crate::message::{self, Kind, Media, Quote, RowProps, Translation};
+use crate::message::{self, Kind, Media, Poster, Quote, RowProps, Translation};
 use crate::rows::{BuildOptions, MessageRowData, Row, build_rows};
 use crate::ui;
 
@@ -41,6 +43,11 @@ const ENTER_WINDOW: f64 = 0.4;
 const ENTER: Duration = Duration::from_millis(180);
 /// How far a message is pulled to the right for letting go to reply to it.
 const REPLY_AT: f32 = 64.;
+/// Where in a video its poster is from: the first frame is often black.
+const POSTER_AT: Duration = Duration::from_millis(500);
+/// The longest side of a poster: the box it shows in, on a screen of twice the scale.
+const POSTER_SIDE: u32 = message::MEDIA_MAX_HEIGHT * 2;
+const POSTERS_AT_ONCE: usize = 3;
 
 #[derive(Clone)]
 pub struct Assistant {
@@ -92,6 +99,8 @@ pub struct Thread {
     empty: bool,
     loading_empty: bool,
     media: Media,
+    /// The posters under way, by attachment guid. Without a task while the disk is read or written.
+    poster_tasks: HashMap<String, Option<PosterTask>>,
     translations: HashMap<String, Translation>,
     highlight: Option<String>,
     pending_jump: Option<String>,
@@ -136,6 +145,7 @@ impl Thread {
             empty: false,
             loading_empty: false,
             media: Media::default(),
+            poster_tasks: HashMap::new(),
             translations: HashMap::new(),
             highlight: None,
             pending_jump: None,
@@ -224,6 +234,7 @@ impl Thread {
                     self.unwatch_chat(&previous, cx);
                 }
                 self.chat = None;
+                self.fetch_posters(&[], cx);
                 self.list.set_items_versioned(Vec::new(), cx);
                 return;
             };
@@ -302,6 +313,8 @@ impl Thread {
                 }
             }
         }
+        let videos = self.rendered_videos(&slots);
+        self.fetch_posters(&videos, cx);
         let mut keyed = Vec::with_capacity(slots.len());
         let mut map = HashMap::with_capacity(slots.len());
         for (key, slot) in slots {
@@ -390,8 +403,8 @@ impl Thread {
             .collect()
     }
 
-    /// Starts the downloads and looks up the posters the visible messages need: pictures up to 25 MB and
-    /// videos up to 60 MB fetch on their own, stickers always.
+    /// Starts the downloads the last messages need: pictures up to 25 MB and videos up to 60 MB
+    /// fetch on their own, stickers always.
     fn fetch_media(&mut self, store: &MessagesStore, messages: &[Arc<Message>], cx: &mut Context<Self>) {
         for message in messages.iter().rev().take(200) {
             for attachment in message.attachments.iter().filter(|a| !a.hidden) {
@@ -409,25 +422,89 @@ impl Thread {
                 {
                     self.fetch(store, message, attachment, cx);
                 }
-                if kind == Kind::Video
-                    && let Some(path) = attachment.local_path.clone()
-                    && !self.media.posters.contains_key(&attachment.guid)
-                {
-                    self.media.posters.insert(attachment.guid.clone(), std::path::PathBuf::new());
-                    let guid = attachment.guid.clone();
-                    crate::rt::spawn_for(
-                        cx.weak_entity(),
-                        async move { messages_core::media::video_poster(&path, &guid).await.map(|p| (guid, p)) },
-                        |this, poster, cx| {
-                            if let Some((guid, path)) = poster {
-                                this.media.posters.insert(guid, path);
-                                cx.notify();
-                            }
-                        },
-                    );
-                }
             }
         }
+    }
+
+    /// The videos of the rows the list has rendered, whose files are here.
+    fn rendered_videos(&self, slots: &[(String, Slot)]) -> Vec<(String, PathBuf)> {
+        let rendered: HashSet<String> = self.list.rendered().into_iter().collect();
+        let messages = slots.iter().filter_map(|(key, slot)| match slot {
+            Slot::Message { data, .. } if rendered.contains(key) => Some(&data.message),
+            _ => None,
+        });
+        messages
+            .flat_map(|m| m.attachments.iter().filter(|a| !a.hidden && message::kind_of(m, a) == Kind::Video))
+            .filter_map(|a| Some((a.guid.clone(), a.local_path.clone()?)))
+            .collect()
+    }
+
+    /// Gets the posters of `videos`, a few at a time, and gives up those of any other video. The
+    /// thread renders again as rows come and go and as each poster ends, which gets the next.
+    fn fetch_posters(&mut self, videos: &[(String, PathBuf)], cx: &mut Context<Self>) {
+        let is_shown = |guid: &String| videos.iter().any(|(shown, _)| shown == guid);
+        self.poster_tasks.retain(|guid, _| is_shown(guid));
+        self.media.posters.retain(|guid, poster| match poster {
+            Poster::Here(_) | Poster::Missing { may_pass: false } => true,
+            Poster::Wanted | Poster::Missing { may_pass: true } => is_shown(guid),
+        });
+        for (guid, video) in videos {
+            if self.media.posters.get(guid).is_some_and(|poster| *poster != Poster::Wanted) {
+                continue;
+            }
+            self.media.posters.insert(guid.clone(), Poster::Wanted);
+            if self.poster_tasks.len() >= POSTERS_AT_ONCE || self.poster_tasks.contains_key(guid) {
+                continue;
+            }
+            self.poster_tasks.insert(guid.clone(), None);
+            let (guid, video) = (guid.clone(), video.clone());
+            let kept = messages_core::media::kept_poster(&video, &guid);
+            crate::rt::spawn_for(cx.weak_entity(), kept, move |this, kept, cx| match kept {
+                Some(path) => this.poster_over(&guid, Poster::Here(path), cx),
+                None => this.take_poster(guid, video, cx),
+            });
+        }
+    }
+
+    /// nd decodes the video in its sandboxed helper.
+    fn take_poster(&mut self, guid: String, video: PathBuf, cx: &mut Context<Self>) {
+        // It scrolled away, or another request of it is further already.
+        let Some(None) = self.poster_tasks.get(&guid) else { return };
+        let (weak, of) = (cx.weak_entity(), guid.clone());
+        let task = nd::preview::poster(Data::Path(video.clone()), POSTER_AT, POSTER_SIDE, move |poster, cx| {
+            weak.update(cx, |this, cx| match poster {
+                Ok(poster) => {
+                    this.poster_tasks.insert(of.clone(), None);
+                    let kept = messages_core::media::keep_poster(
+                        &video,
+                        &of,
+                        (poster.width, poster.height),
+                        poster.rgba.clone(),
+                    );
+                    crate::rt::spawn_for(cx.weak_entity(), kept, move |this, kept, cx| {
+                        let poster = match kept {
+                            Ok(path) => Poster::Here(path),
+                            Err(error) => {
+                                tracing::warn!("poster of {}: {}", tag(&of), scrub(&error));
+                                Poster::Missing { may_pass: true }
+                            }
+                        };
+                        this.poster_over(&of, poster, cx);
+                    });
+                }
+                Err(trouble) => {
+                    tracing::warn!("poster of {}: {trouble:?}", tag(&of));
+                    this.poster_over(&of, Poster::Missing { may_pass: trouble.may_pass() }, cx);
+                }
+            });
+        });
+        self.poster_tasks.insert(guid, Some(task));
+    }
+
+    fn poster_over(&mut self, guid: &str, poster: Poster, cx: &mut Context<Self>) {
+        self.poster_tasks.remove(guid);
+        self.media.posters.insert(guid.to_owned(), poster);
+        cx.notify();
     }
 
     fn fetch(
@@ -461,7 +538,7 @@ impl Thread {
         &mut self,
         reference: &AttachmentRef,
         cx: &mut Context<Self>,
-        then: impl FnOnce(&mut Self, std::path::PathBuf, String, &mut Context<Self>) + 'static,
+        then: impl FnOnce(&mut Self, PathBuf, String, &mut Context<Self>) + 'static,
     ) {
         let Some(store) = bridge::store(cx) else { return };
         let Some(attachment) = store
@@ -530,15 +607,6 @@ impl Thread {
         cx: &mut Context<Self>,
         done: impl FnOnce(Done, &mut App) + 'static,
     ) {
-        let audio = bridge::store(cx).is_some_and(|store| {
-            store.state().find_message(&reference.at.chat, &reference.at.message).is_some_and(|m| {
-                m.attachments.iter().any(|a| a.guid == reference.attachment && message::kind_of(m, a) == Kind::Audio)
-            })
-        });
-        if audio {
-            self.toggle_audio(reference, cx);
-            return;
-        }
         let guid = reference.attachment.clone();
         self.with_local(reference, cx, move |this, path, _, cx| {
             let opened = this.system.shell().open_path(&path).map_err(|error| format!("Could not open: {error}"));
@@ -585,7 +653,7 @@ impl Thread {
     }
 
     /// Plays a voice note, or stops it when it is the one that plays.
-    fn toggle_audio(&mut self, reference: &AttachmentRef, cx: &mut Context<Self>) {
+    pub fn toggle_audio(&mut self, reference: &AttachmentRef, cx: &mut Context<Self>) {
         let playing = self.media.playing.take();
         if let Some(player) = self.player.take() {
             drop(player.stop());
@@ -599,7 +667,7 @@ impl Thread {
     }
 
     /// nd's player opens only a file that is a recording, with the common decoders alone.
-    fn play_audio(&mut self, guid: String, path: std::path::PathBuf, cx: &mut Context<Self>) {
+    fn play_audio(&mut self, guid: String, path: PathBuf, cx: &mut Context<Self>) {
         if let Some(before) = self.player.take() {
             drop(before.stop());
         }
@@ -621,6 +689,7 @@ impl Thread {
         let (weak, id) = (cx.weak_entity(), player.id());
         self.player = Some(player);
         self.media.errors.remove(&guid);
+        self.media.unplayable.remove(&guid);
         self.media.playing = Some(guid);
         nd::system::spawn(started, move |started, cx| {
             if let Err(error) = started {
@@ -636,7 +705,7 @@ impl Thread {
         drop(player.stop());
         if let Some((guid, error)) = self.media.playing.take().zip(failed) {
             tracing::warn!("voice note {}: {}", tag(&guid), scrub(&error));
-            self.media.errors.insert(guid, "Could not play this audio message.".to_owned());
+            self.media.unplayable.insert(guid);
         }
         cx.notify();
     }
@@ -1038,6 +1107,7 @@ fn version(slot: &Slot, media: &Media) -> u64 {
                     media.errors.get(guid),
                     media.posters.get(guid),
                     media.playing.as_ref() == Some(guid),
+                    media.unplayable.contains(guid),
                     media.transcripts.get(guid),
                 )
                     .hash(&mut h);
@@ -1133,16 +1203,21 @@ impl Render for Thread {
 
 #[cfg(test)]
 mod tests {
+    use messages_core::StoreOptions;
+    use messages_core::demo::DemoTransport;
+    use nd::system::fake::Call;
     use nd::test::TestApp;
 
     use super::*;
+
+    const ALEX: &str = "iMessage;-;+14155550134";
 
     #[test]
     fn a_voice_note_plays_alone_and_says_when_it_cannot() {
         let mut app = TestApp::new();
         let (system, fake) = System::fake();
         let thread = app.new(Thread::new);
-        let at = |guid: &str| std::path::PathBuf::from(format!("/tmp/{guid}.m4a"));
+        let at = |guid: &str| PathBuf::from(format!("/tmp/{guid}.m4a"));
         let states = || fake.state().players.values().map(|player| player.state).collect::<Vec<_>>();
         thread.update(&mut app, |thread, cx| {
             thread.system = system;
@@ -1163,7 +1238,82 @@ mod tests {
             let third = thread.player.as_ref().unwrap().id();
             thread.audio_over(third, Some("no decoder".into()), cx);
             assert!(thread.media.playing.is_none());
-            assert_eq!(thread.media.errors["three"], "Could not play this audio message.");
+            assert!(thread.media.unplayable.contains("three"));
+        });
+    }
+
+    #[test]
+    fn a_refused_voice_note_opens_elsewhere_only_when_asked() {
+        let mut app = TestApp::new();
+        let (system, fake) = System::fake();
+        let thread = app.new(Thread::new);
+        let options = StoreOptions { reconcile_every_ms: Some(0), warm_chats: Some(0), ..StoreOptions::default() };
+        let store = MessagesStore::new(Arc::new(DemoTransport::new()), options, crate::rt::handle());
+        crate::rt::handle().block_on(store.start());
+        crate::rt::handle().block_on(store.select_chat(Some(ALEX)));
+        let reference = {
+            let state = store.state();
+            let messages = conversation_messages(&state, ALEX);
+            let is_file = |a: &messages_core::Attachment| {
+                a.local_path.as_ref().is_some_and(|path| !path.to_string_lossy().starts_with("data:"))
+            };
+            let picture = messages.iter().find_map(|m| Some((m, m.attachments.iter().find(|a| is_file(a))?)));
+            let (message, attachment) = picture.expect("a file that is here");
+            AttachmentRef {
+                at: MessageRef { chat: message.chat_guid.clone(), message: message.guid.clone() },
+                attachment: attachment.guid.clone(),
+            }
+        };
+        bridge::set_store(&mut app, store);
+        let guid = reference.attachment.clone();
+        let opened = || fake.calls().iter().filter(|call| matches!(call, Call::OpenPath(_) | Call::OpenUrl(_))).count();
+        thread.update(&mut app, |thread, cx| {
+            thread.system = system;
+            thread.toggle_audio(&reference, cx);
+            assert_eq!(thread.media.playing.as_ref(), Some(&guid));
+            let player = thread.player.as_ref().unwrap().id();
+            thread.audio_over(player, Some("no decoder".into()), cx);
+            assert!(thread.media.unplayable.contains(&guid));
+            assert_eq!(opened(), 0, "nothing starts on it unasked");
+            thread.open_attachment(&reference, cx, |_, _| {});
+            assert_eq!(opened(), 1);
+            assert!(thread.media.unplayable.contains(&guid), "it still cannot play here");
+            thread.toggle_audio(&reference, cx);
+            assert!(thread.media.unplayable.is_empty(), "another try takes the button away");
+        });
+    }
+
+    #[test]
+    fn posters_come_a_few_at_a_time_and_only_for_videos_on_screen() {
+        let mut app = TestApp::new();
+        let thread = app.new(Thread::new);
+        let videos: Vec<(String, PathBuf)> =
+            (0..5).map(|n| (format!("v{n}"), PathBuf::from(format!("/nowhere/{n}.mp4")))).collect();
+        let under_way = |thread: &Thread| {
+            let mut guids: Vec<String> = thread.poster_tasks.keys().cloned().collect();
+            guids.sort();
+            guids
+        };
+        thread.update(&mut app, |thread, cx| {
+            thread.fetch_posters(&videos, cx);
+            assert_eq!(under_way(thread), ["v0", "v1", "v2"]);
+            assert_eq!(thread.media.posters["v4"], Poster::Wanted, "the others wait");
+
+            thread.poster_over("v0", Poster::Here("/nowhere/v0.jpg".into()), cx);
+            thread.poster_over("v1", Poster::Missing { may_pass: false }, cx);
+            thread.poster_over("v2", Poster::Missing { may_pass: true }, cx);
+            thread.fetch_posters(&videos, cx);
+            assert_eq!(under_way(thread), ["v3", "v4"], "what ended is not asked for again");
+
+            thread.fetch_posters(&videos[3..4], cx);
+            assert_eq!(under_way(thread), ["v3"], "v4 scrolled away");
+            assert!(!thread.media.posters.contains_key("v4") && !thread.media.posters.contains_key("v2"));
+            thread.take_poster("v4".into(), videos[4].1.clone(), cx);
+            assert_eq!(under_way(thread), ["v3"], "and its file is not read any more");
+
+            thread.fetch_posters(&videos[..3], cx);
+            assert_eq!(under_way(thread), ["v2"], "one that may do better is asked for once it is back");
+            assert!(thread.media.poster("v0").is_some() && thread.media.poster("v1").is_none());
         });
     }
 

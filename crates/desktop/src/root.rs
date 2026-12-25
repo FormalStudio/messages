@@ -542,6 +542,11 @@ impl Root {
                 this.thread.update(cx, |thread, cx| thread.open_attachment(r, cx, |_, _| {}));
             }
         }))
+        .on_action(cx.listener(|this, PlayVoiceNote(r): &PlayVoiceNote, _, cx| {
+            if this.has_attachment(r) {
+                this.thread.update(cx, |thread, cx| thread.toggle_audio(r, cx));
+            }
+        }))
         .on_action(cx.listener(|this, SaveAttachment(r): &SaveAttachment, window, cx| {
             if this.has_attachment(r) {
                 let window = window.id();

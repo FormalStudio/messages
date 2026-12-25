@@ -59,8 +59,7 @@ impl Preview {
             // The server says 0 by 0 for a size it does not know.
             size: attachment.width.zip(attachment.height).filter(|(w, h)| *w > 0 && *h > 0),
             duration_ms: attachment.duration_ms,
-            // An empty path marks a poster still being looked for, or none.
-            poster: media.posters.get(&attachment.guid).filter(|p| !p.as_os_str().is_empty()).cloned(),
+            poster: media.poster(&attachment.guid).cloned(),
             content: PreviewContent::of(attachment, media, downloads),
         })
     }
@@ -135,6 +134,7 @@ pub fn previews(messages: &[Arc<Message>], media: &Media, downloads: &Downloads)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::message::Poster;
 
     fn file(guid: &str, mime: &str, path: Option<&str>) -> Attachment {
         Attachment {
@@ -219,9 +219,9 @@ mod tests {
     fn a_video_has_its_poster_once_there_is_one() {
         let mut media = Media::default();
         let clip = [message("m", vec![file("v", "video/mp4", Some("/cache/v.mp4"))])];
-        media.posters.insert("v".into(), PathBuf::new());
+        media.posters.insert("v".into(), Poster::Wanted);
         assert_eq!(previews(&clip, &media, &Downloads::new())[0].poster, None);
-        media.posters.insert("v".into(), "/cache/v.jpg".into());
+        media.posters.insert("v".into(), Poster::Here("/cache/v.jpg".into()));
         let item = &previews(&clip, &media, &Downloads::new())[0];
         assert_eq!(item.poster.as_deref(), Some(std::path::Path::new("/cache/v.jpg")));
         assert!(item.item().stand_in.is_some());

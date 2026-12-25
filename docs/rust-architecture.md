@@ -32,7 +32,7 @@ Contracts that are frozen (change only through the orchestrator):
 - Writers hold the write lock only to mutate; no I/O under it. Timers from the
   TS store (`setTimeout`/`setInterval`) become tokio tasks whose `AbortHandle`
   lives in the store's private state.
-- Desktop-only work that is not pixels (GIF decode, previews, tiles, posters,
+- Desktop-only work that is not pixels (GIF decode, previews, tiles,
   tail cuts) goes through `messages_core::media::MediaWorker` on the runtime,
   and the result is handed back to the view with `cx.spawn` + `this.update`.
 

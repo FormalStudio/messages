@@ -89,12 +89,34 @@ pub struct Media {
     pub failed: HashSet<String>,
     /// Why the last download, open or save of an attachment failed, by guid.
     pub errors: HashMap<String, String>,
-    /// Video posters, by attachment guid. An empty path while one is looked for, and when there is none.
-    pub posters: HashMap<String, PathBuf>,
+    /// Of the videos that were on screen, by attachment guid.
+    pub posters: HashMap<String, Poster>,
     /// The voice note playing now.
     pub playing: Option<String>,
+    /// Voice notes the player refused, which offer to open in another app.
+    pub unplayable: HashSet<String>,
     /// Transcripts of voice notes, by attachment guid.
     pub transcripts: HashMap<String, Translation>,
+}
+
+impl Media {
+    pub fn poster(&self, guid: &str) -> Option<&PathBuf> {
+        match self.posters.get(guid)? {
+            Poster::Here(path) => Some(path),
+            Poster::Wanted | Poster::Missing { .. } => None,
+        }
+    }
+}
+
+/// The picture that stands for a video in the thread.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Poster {
+    Wanted,
+    Here(PathBuf),
+    /// The video gave none. `may_pass` when it may the next time it is on screen.
+    Missing {
+        may_pass: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -817,11 +839,8 @@ fn attachment_block(
         }
         Kind::Video => {
             let (w, h) = media_dims(attachment, max_width);
-            let poster = media
-                .posters
-                .get(&attachment.guid)
-                .filter(|p| !p.as_os_str().is_empty())
-                .and_then(|p| ui::image_source(&p.to_string_lossy()));
+            let poster = media.poster(&attachment.guid).and_then(|p| ui::image_source(&p.to_string_lossy()));
+            let is_waiting = media.posters.get(&attachment.guid) == Some(&Poster::Wanted);
             let duration = attachment.duration_ms.map(format_duration).unwrap_or_default();
             // A click opens the viewer and plays it there, fetching it first when it is not here.
             let show = ShowAttachment(reference);
@@ -859,16 +878,18 @@ fn attachment_block(
                     v_flex()
                         .items_center()
                         .gap_1()
-                        .child(
-                            div()
-                                .size(px(44.))
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .bg(theme.surface.overlay)
-                                .child(icon(Icon::Play, 22.).text_color(theme.text.primary).label("Play")),
-                        )
+                        .when(!is_waiting, |col| {
+                            col.child(
+                                div()
+                                    .size(px(44.))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(theme.surface.overlay)
+                                    .child(icon(Icon::Play, 22.).text_color(theme.text.primary).label("Play")),
+                            )
+                        })
                         .child(
                             div().px_2().rounded_full().bg(theme.surface.overlay).child(
                                 text(if attachment.local_path.is_none() && fetching {
@@ -891,7 +912,8 @@ fn attachment_block(
         Kind::Audio => {
             let playing = media.playing.as_deref() == Some(attachment.guid.as_str());
             let duration = attachment.duration_ms.map(format_duration).unwrap_or_else(|| "Audio message".to_owned());
-            let toggle = OpenAttachment(reference.clone());
+            let toggle = PlayVoiceNote(reference.clone());
+            let open = OpenAttachment(reference.clone());
             let transcribe = Transcribe(reference);
             let transcript = media.transcripts.get(&attachment.guid).cloned();
             let fill = if message.from_me { theme.accent } else { theme.surface.raised_hover };
@@ -913,11 +935,15 @@ fn attachment_block(
                 } else {
                     theme.text.primary
                 }));
+            let is_unplayable = media.unplayable.contains(&attachment.guid);
             let (line, tone) = match &transcript {
                 Some(Translation::Loading) => ("Transcribing\u{2026}".to_owned(), LabelTone::Secondary),
                 Some(Translation::Error(error)) => (error.clone(), LabelTone::Danger),
                 Some(Translation::Text(text)) => (text.clone(), LabelTone::Primary),
-                None => (media.errors.get(&attachment.guid).cloned().unwrap_or_default(), LabelTone::Danger),
+                None => {
+                    let refused = is_unplayable.then(|| "Could not play this audio message.".to_owned());
+                    (media.errors.get(&attachment.guid).cloned().or(refused).unwrap_or_default(), LabelTone::Danger)
+                }
             };
             let pill = match tail {
                 Some(side) => with_tail(pill.into_any_element(), side, fill),
@@ -936,6 +962,12 @@ fn attachment_block(
                     )
                 })
                 .when(!line.is_empty(), |col| col.child(label(line).tone(tone).wraps().selectable()))
+                .when(is_unplayable, |col| {
+                    col.child(
+                        button(format!("open-{}", attachment.guid), "Open")
+                            .on_click(move |_, window, cx| crate::ui::dispatch(window, cx, open.clone())),
+                    )
+                })
                 .into_any_element()
         }
         Kind::File => {

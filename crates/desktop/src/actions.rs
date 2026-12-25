@@ -113,6 +113,7 @@ attachment_actions!(
     CopyAttachment,
     CopyAttachmentName,
     ShowAttachment,
+    PlayVoiceNote,
     Transcribe,
     Download
 );

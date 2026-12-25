@@ -400,13 +400,17 @@ impl Render for Details {
                 )
         });
         let file_rows = files.iter().map(|(message, attachment)| {
-            let open = OpenAttachment(reference(message, attachment));
+            let reference = reference(message, attachment);
+            let plays = crate::message::kind_of(message, attachment) == crate::message::Kind::Audio;
             let name = if message.is_audio { "Audio message".to_owned() } else { attachment.name.clone() };
             v_flex()
                 .id(format!("gallery-file-{}", attachment.guid))
                 .px_2()
                 .py_1()
-                .on_tap(move |_, window, cx| crate::ui::dispatch(window, cx, open.clone()))
+                .on_tap(move |_, window, cx| match plays {
+                    true => crate::ui::dispatch(window, cx, PlayVoiceNote(reference.clone())),
+                    false => crate::ui::dispatch(window, cx, OpenAttachment(reference.clone())),
+                })
                 .child(text(name))
                 .child(
                     text(format_bytes(attachment.bytes))

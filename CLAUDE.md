@@ -355,10 +355,12 @@ unasked, its sender chose its name.
 
 A received file is a stranger's bytes, so no external program starts on one unasked. Pictures, HEIC
 stickers included, are decoded in nd's sandboxed helper (`ui::decoded`, set as the core's
-`PictureDecoder`), a GIF to send is made smaller in process (`gif.rs`), and voice notes play through
-nd's guarded audio player (`Thread::play_audio`). nd has no way to take one picture out of a video
-there, so a video shows a plain box with the play mark until it is opened; posters an earlier
-version made are still shown.
+`PictureDecoder`), and so is a video's poster (`nd::preview::poster`, Linux only). `Thread::fetch_posters`
+asks for those of the rendered rows, three at a time, drops the task of a row that scrolled away, and
+keeps each as `<guid>.poster.jpg` beside its video. A video nd gives no poster of shows a plain box
+with the play mark. A GIF to send is made smaller in process (`gif.rs`). Voice notes play through
+nd's guarded audio player (`Thread::play_audio`), as the server converted them or as the CAF or AMR
+they were. One it refuses says so and has an Open button.
 
 `crates/core/src/assistant.rs` (`CanaryLlmClient`) backs the summarize,
 translate and transcribe buttons in the desktop UI; every call is triggered by
