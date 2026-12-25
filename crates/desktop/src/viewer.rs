@@ -92,11 +92,9 @@ impl Viewer {
                 OPEN => self.on(item, cx, |thread, item, _, cx| thread.open_attachment(item, cx)),
                 _ => {}
             },
-            // The system's player takes what the platform's decoders do not.
-            Event::CannotPlay(id) => {
-                self.on(id, cx, |thread, item, _, cx| thread.open_attachment(item, cx));
-                self.view.update(cx, |view, cx| view.close(cx));
-            }
+            // The window says why and has its Open button. Opening the file is the user's call: its
+            // sender chose the name, and with it the program that would run.
+            Event::CannotPlay(_) => {}
             // It arrives late: the window may show something again by now.
             Event::Close if self.view.read(cx).items().is_empty() => {
                 self.follow(None, cx);
@@ -263,6 +261,20 @@ mod tests {
         assert!(matches!(fixture.current(), Some((_, Content::Failed(why))) if why == "offline"));
         fixture.viewer.clone().update(&mut fixture.app, |viewer, cx| viewer.heard(&Event::Retry(REMOTE.into()), cx));
         fixture.until_here(REMOTE);
+    }
+
+    #[test]
+    fn what_cannot_play_stays_in_the_window() {
+        let mut fixture = Fixture::new();
+        fixture.show(REMOTE);
+        fixture.until_here(REMOTE);
+        fixture
+            .viewer
+            .clone()
+            .update(&mut fixture.app, |viewer, cx| viewer.heard(&Event::CannotPlay(REMOTE.into()), cx));
+        fixture.app.run_until_idle();
+        assert_eq!(fixture.current().unwrap().0, REMOTE);
+        assert!(fixture.window().is_some());
     }
 
     #[test]
