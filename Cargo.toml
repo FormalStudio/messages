@@ -23,11 +23,11 @@ debug = "line-tables-only"
 # NativeDesktop at one rev, here and in crates/desktop/Cargo.toml. nd carries its own patched
 # GPUI, which only reaches this workspace through the patch table below.
 [patch.crates-io]
-gpui-pre = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "c9567f6e3eed840e680de1c7c6424e135a31c300" }
-gpui-fast = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "c9567f6e3eed840e680de1c7c6424e135a31c300" }
-gpui-pre-linux = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "c9567f6e3eed840e680de1c7c6424e135a31c300" }
-gpui-fast-linux = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "c9567f6e3eed840e680de1c7c6424e135a31c300" }
-gpui-pre-wgpu = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "c9567f6e3eed840e680de1c7c6424e135a31c300" }
-gpui-fast-wgpu = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "c9567f6e3eed840e680de1c7c6424e135a31c300" }
-gpui-pre-windows = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "c9567f6e3eed840e680de1c7c6424e135a31c300" }
-gpui-pre-apple = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "c9567f6e3eed840e680de1c7c6424e135a31c300" }
+gpui-pre = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "e294754fe2ed495d0fbc3089096162a6f1f10a59" }
+gpui-fast = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "e294754fe2ed495d0fbc3089096162a6f1f10a59" }
+gpui-pre-linux = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "e294754fe2ed495d0fbc3089096162a6f1f10a59" }
+gpui-fast-linux = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "e294754fe2ed495d0fbc3089096162a6f1f10a59" }
+gpui-pre-wgpu = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "e294754fe2ed495d0fbc3089096162a6f1f10a59" }
+gpui-fast-wgpu = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "e294754fe2ed495d0fbc3089096162a6f1f10a59" }
+gpui-pre-windows = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "e294754fe2ed495d0fbc3089096162a6f1f10a59" }
+gpui-pre-apple = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "e294754fe2ed495d0fbc3089096162a6f1f10a59" }
