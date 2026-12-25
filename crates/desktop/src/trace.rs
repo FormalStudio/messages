@@ -13,7 +13,7 @@ static ENABLED: LazyLock<bool> =
 pub static FIRST_RENDER: AtomicBool = AtomicBool::new(false);
 pub static FIRST_ROWS: AtomicBool = AtomicBool::new(false);
 
-/// First thing in `run`, so the times count from process start.
+/// Right after the `Application` is made in `run`, so the times count from process start.
 pub fn init() {
     START.get_or_init(Instant::now);
 }

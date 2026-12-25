@@ -364,6 +364,10 @@ with the play mark. A GIF to send is made smaller in process (`gif.rs`). Voice n
 nd's guarded audio player (`Thread::play_audio`), as the server converted them or as the CAF or AMR
 they were. One it refuses says so and has an Open button.
 
+The helper is this executable started again (`--nd-helper`), and `Application::new` takes over in it. So
+`app()` is the first call in `run`, before anything that writes, claims or starts a thread;
+`tests/helper.rs` starts one and checks that nothing of the app ran.
+
 `crates/core/src/assistant.rs` (`CanaryLlmClient`) backs the summarize,
 translate and transcribe buttons in the desktop UI; every call is triggered by
 a click, never a timer or an incoming message, sends at most the last 200

@@ -86,10 +86,12 @@ pub fn open_demo_with(cx: &mut App, (width, height): (f32, f32), chat: Option<&s
 }
 
 pub fn run() -> nd::Result<()> {
+    // nd starts this executable again to read files in, and such a copy never gets past
+    // `Application::new`: anything before it runs there too, and a thread can end the copy.
+    let app = app();
     trace::init();
-    // nd starts this executable again to read files in, and those never get past `Application::run`:
-    // what is for the app alone comes after it.
-    let ended = app().run(move |cx| {
+    // The crash helper gets as far as `Application::run`, so what is for the app alone comes after it.
+    let ended = app.run(move |cx| {
         migrate::run();
         // A second launch hands over to the first and exits; demo and test runs skip the lock.
         let instance = if settings::demo_requested() { None } else { rt::claim_instance() };
