@@ -361,6 +361,158 @@ fn a_drop_attaches_each_file_once() {
     }
 }
 
+/// Ctrl+V of a picture attaches it once, in a conversation and in a new message. Copied text is
+/// pasted. AppKit's field takes its pastes itself.
+#[cfg(not(target_os = "macos"))]
+fn a_pasted_picture_attaches_once() {
+    use nd_gpui::gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat};
+
+    let text = nd_gpui::gpui_platform::current_platform(true).text_system();
+    let mut cx =
+        HeadlessAppContext::with_platform(text, Arc::new(()), nd_gpui::gpui_platform::current_headless_renderer);
+    let cx = &mut cx;
+    let mut window = None;
+    let host = &cx.update(|cx| {
+        GpuiHost::builder().quit_when_empty(false).start(cx, |app| {
+            let backend = app.backend_as::<GpuiBackend>().unwrap().clone();
+            app.set_global(nd::components::Chrome(GpuiChrome::new(backend)));
+            window = Some(messages::open_demo_with(app, (960., 620.), Some(ALEX)).id());
+        })
+    });
+    let window = window.unwrap();
+    settle(cx, host);
+    for composer in ["composer", "new-chat-composer"] {
+        if composer == "new-chat-composer" {
+            let at = centre(host, window, "new-chat").unwrap();
+            click(cx, host, window, at);
+        }
+        let (field, chip) = (format!("{composer}.field"), format!("{composer}.chip."));
+        let at = centre(host, window, &field).unwrap();
+        click(cx, host, window, at);
+        let now = || {
+            host.read(|app| {
+                let tree = app.semantic_window(window).unwrap();
+                let id = |n: &nd_ui::SemanticNode, id: &str| n.test_id.as_deref().is_some_and(|at| at.starts_with(id));
+                let text = tree.root.iter().find(|n| id(n, &field)).unwrap().value.clone().unwrap_or_default();
+                (text, tree.root.iter().filter(|n| id(n, &chip)).count())
+            })
+        };
+        cx.update(|gcx| gcx.write_to_clipboard(ClipboardItem::new_string("words".into())));
+        press(cx, host, window, "ctrl-v");
+        let picture = Image::from_bytes(ImageFormat::Png, b"pixels".to_vec());
+        cx.update(|gcx| gcx.write_to_clipboard(ClipboardItem { entries: vec![ClipboardEntry::Image(picture)] }));
+        press(cx, host, window, "ctrl-v");
+        // Long enough for a second one to show.
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        while std::time::Instant::now() < end || now() != ("words".to_owned(), 1) {
+            let late = end + std::time::Duration::from_secs(15);
+            assert!(std::time::Instant::now() < late, "{composer}: {:?}", now());
+            draw(cx, host);
+        }
+    }
+}
+
+/// With as many files as it takes, a new message keeps its field and Send in the window. While it
+/// is on its way nothing takes it away, and one that got no answer can be thrown away.
+fn a_new_message_stays_in_reach() {
+    use messages_core::demo::STARTS;
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("many");
+    std::fs::create_dir_all(&dir).unwrap();
+    let files: Vec<PathBuf> = (0..102).map(|n| dir.join(format!("a-file-with-a-long-name-{n:03}.txt"))).collect();
+    files.iter().for_each(|file| std::fs::write(file, "text").unwrap());
+    let sizes = [(960., 620.), (400., 700.)];
+    for (width, height) in sizes.into_iter().take(if Preset::current() == Preset::Adwaita { 2 } else { 1 }) {
+        let text = nd_gpui::gpui_platform::current_platform(true).text_system();
+        let mut cx =
+            HeadlessAppContext::with_platform(text, Arc::new(()), nd_gpui::gpui_platform::current_headless_renderer);
+        let cx = &mut cx;
+        let mut window = None;
+        let host = &cx.update(|cx| {
+            GpuiHost::builder().quit_when_empty(false).start(cx, |app| {
+                let backend = app.backend_as::<GpuiBackend>().unwrap().clone();
+                app.set_global(nd::components::Chrome(GpuiChrome::new(backend)));
+                window = Some(messages::open_demo_with(app, (width, height), None).id());
+            })
+        });
+        let window = window.unwrap();
+        settle(cx, host);
+        let compact = width < 600.;
+        let enabled = |id: &str| {
+            host.read(|app| {
+                let tree = app.semantic_window(window).unwrap();
+                tree.root.iter().find(|n| n.test_id.as_deref() == Some(id)).map(|n| n.enabled)
+            })
+        };
+        let click_on = |cx: &mut HeadlessAppContext, id: &str| {
+            let at = centre(host, window, id).expect(id);
+            click(cx, host, window, at);
+            settle(cx, host);
+        };
+        let wait = |cx: &mut HeadlessAppContext, what: &str, done: &dyn Fn() -> bool| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while !done() {
+                assert!(std::time::Instant::now() < end, "{width}: {what}");
+                draw(cx, host);
+            }
+        };
+        let inside = |id: &str| {
+            let at = bounds(host, window, id).expect(id);
+            assert!(at.origin.y >= 0. && at.origin.y + at.size.height <= height, "{width}: {id} at {at:?}");
+        };
+        click_on(cx, "new-chat");
+        click_on(cx, "new-chat-to");
+        press(cx, host, window, "1 5 5 5 5 5 5 0 1 2 3 enter");
+        assert!(bounds(host, window, "recipient-0").is_some());
+        let opened = nd::system::SystemEvent::OpenFiles(files.clone());
+        cx.update(|gcx| host.update(gcx, |app| messages::notify::event(&opened, app)));
+        settle(cx, host);
+        let chips = host.read(|app| {
+            let tree = app.semantic_window(window).unwrap();
+            let chip = |n: &&nd_ui::SemanticNode| {
+                n.test_id.as_deref().is_some_and(|id| id.starts_with("new-chat-composer.chip."))
+            };
+            tree.root.iter().filter(chip).count()
+        });
+        assert_eq!(chips, 100);
+        inside("new-chat-files");
+        inside("new-chat-composer.field");
+        // Nothing to press for files alone.
+        assert_eq!(enabled("new-chat-composer.send"), None);
+        click_on(cx, "new-chat-composer.field");
+        press(cx, host, window, "h i");
+        settle(cx, host);
+        inside("new-chat-composer.field");
+        inside("new-chat-composer.send");
+
+        let calls = STARTS.calls.load(SeqCst);
+        STARTS.held.store(true, SeqCst);
+        STARTS.lost.store(compact, SeqCst);
+        let send = centre(host, window, "new-chat-composer.send").unwrap();
+        double_click(cx, host, window, send);
+        wait(cx, "the request", &|| STARTS.calls.load(SeqCst) > calls);
+        settle(cx, host);
+        assert_eq!(enabled("new-chat-cancel"), Some(false), "{width}");
+        click_on(cx, "new-chat-cancel");
+        inside("new-chat-composer.field");
+        STARTS.held.store(false, SeqCst);
+        if !compact {
+            wait(cx, "the conversation", &|| bounds(host, window, "new-chat-composer.field").is_none());
+        } else {
+            wait(cx, "the way out", &|| enabled("new-chat-cancel") == Some(true));
+            click_on(cx, "back");
+            click_on(cx, "new-chat");
+            assert!(bounds(host, window, "recipient-0").is_some(), "it is gone");
+            click_on(cx, "new-chat-cancel");
+            click_on(cx, "new-chat");
+            assert!(bounds(host, window, "recipient-0").is_none() && enabled("new-chat-cancel").is_none());
+            STARTS.lost.store(false, SeqCst);
+        }
+        assert_eq!(STARTS.calls.load(SeqCst), calls + 1);
+    }
+}
+
 /// After a conversation was scrolled, a click on a picture or a document in it opens that one's
 /// preview: the rows that left the view, above and below, take none of it.
 fn a_click_after_scrolling_opens_what_it_is_on() {
@@ -873,6 +1025,9 @@ fn main() {
     a_click_after_scrolling_opens_what_it_is_on();
     #[cfg(not(target_os = "macos"))]
     a_drop_attaches_each_file_once();
+    #[cfg(not(target_os = "macos"))]
+    a_pasted_picture_attaches_once();
+    a_new_message_stays_in_reach();
     react_and_reply();
     if preset == Preset::Adwaita {
         sidebar_selection();

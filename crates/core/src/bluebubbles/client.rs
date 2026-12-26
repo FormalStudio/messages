@@ -1985,9 +1985,10 @@ mod tests {
 
     #[tokio::test]
     async fn only_a_connection_that_was_never_made_says_a_send_did_not_leave() {
-        // Bound and never accepting is a port nobody else gets; dropped, it refuses.
-        let closed =
-            format!("http://{}", tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap());
+        // Bound and not listening is a port that refuses and that nobody else gets.
+        let held = tokio::net::TcpSocket::new_v4().unwrap();
+        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let closed = format!("http://{}", held.local_addr().unwrap());
         let dir = crate::dedupe::tests::TestDir::new("unsent");
         let nobody = transport_at(&closed, &dir.join("cache"));
         assert!(matches!(

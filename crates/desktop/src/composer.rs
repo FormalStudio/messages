@@ -42,6 +42,12 @@ actions!(composer, [EditLast, PasteAttachments, ChooseFiles, ShowGifs, ShowEffec
 
 pub const CONTEXT: &str = "Composer";
 
+/// Stands for the conversation that a new message has yet to start. The store keeps no draft of it.
+const NEW_CHAT: &str = "new";
+
+/// How many attachments one message takes.
+const MAX_FILES: usize = 100;
+
 pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("up", EditLast, Some(CONTEXT)),
@@ -65,6 +71,18 @@ struct GifState {
     epoch: u64,
     loading: bool,
     items: Vec<Gif>,
+}
+
+/// Says what of a batch was not attached.
+fn left_out(folders: usize, over: usize) -> Option<String> {
+    let count = |n: usize, one: &str| match n {
+        0 => None,
+        1 => Some(format!("1 {one}")),
+        n => Some(format!("{n} {one}s")),
+    };
+    let over = count(over, "file").map(|files| format!("{files} over the {MAX_FILES} that go in one message"));
+    let parts: Vec<String> = count(folders, "folder").into_iter().chain(over).collect();
+    (!parts.is_empty()).then(|| format!("Not attached: {}", parts.join(", ")))
 }
 
 pub struct Composer {
@@ -121,6 +139,13 @@ impl Composer {
             klipy: None,
             focus_for: None,
         }
+    }
+
+    /// Holds the draft of a new message, for whoever shows it.
+    pub fn for_new_chat(cx: &mut Context<Self>) -> Self {
+        let mut composer = Self::new(cx);
+        composer.chat = Some(NEW_CHAT.to_owned());
+        composer
     }
 
     /// Follows the selected conversation and loads drafts the store changed (a send clears
@@ -186,24 +211,26 @@ impl Composer {
                 self.send(cx);
                 return;
             }
-            // GPUI's window reports every drop, those on the field too, and `notify::event` stages
-            // them. AppKit reports what is dropped or pasted on the field to the field alone.
-            ComposerEvent::Files(_) if !cfg!(target_os = "macos") => return,
             _ => {}
         }
         self.change(event, cx);
     }
 
-    fn change(&mut self, event: &ComposerEvent, cx: &mut Context<Self>) {
-        if matches!(event, ComposerEvent::Files(_) | ComposerEvent::Images(_)) && !self.takes_files(cx) {
+    pub fn change(&mut self, event: &ComposerEvent, cx: &mut Context<Self>) {
+        // GPUI's window reports every drop, those on the field too, and `notify::event` stages
+        // them. AppKit reports what is dropped or pasted on the field to the field alone.
+        if matches!(event, ComposerEvent::Files(_)) && !cfg!(target_os = "macos") {
+            return;
+        }
+        if let ComposerEvent::Files(_) | ComposerEvent::Images(_) = event {
+            if let Some(chat) = self.chat.clone() {
+                self.attach(&chat, event.clone(), cx);
+            }
             return;
         }
         self.draft.apply(event);
-        if let ComposerEvent::Images(_) = event {
-            self.save_pasted(cx);
-        }
         if let ComposerEvent::Edited(text) = event
-            && let (Some(store), Some(chat)) = (bridge::store(cx), self.chat.clone())
+            && let (Some(store), Some(chat)) = (bridge::store(cx), self.chat.clone().filter(|chat| chat != NEW_CHAT))
             && text.as_ref() != self.last_draft
         {
             self.last_draft = text.to_string();
@@ -224,29 +251,59 @@ impl Composer {
         takes
     }
 
-    fn stage_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        self.draft.apply(&ComposerEvent::Files(paths));
-        cx.notify();
+    /// Stages `paths` in the new message.
+    pub fn stage_in_new_chat(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.stage_files_in(NEW_CHAT, paths, cx);
     }
 
     /// Stages `paths` in the draft of `chat`, where they were asked for, which need not be the
     /// open one any more.
     pub fn stage_files_in(&mut self, chat: &str, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let Some(store) = bridge::store(cx) else { return };
-        if !self.takes_files(cx) {
+        self.attach(chat, ComposerEvent::Files(paths), cx);
+    }
+
+    /// The one way for files and pictures into a draft. Says what was left out.
+    fn attach(&mut self, chat: &str, mut event: ComposerEvent, cx: &mut Context<Self>) {
+        let Some(store) = bridge::store(cx).filter(|_| self.takes_files(cx)) else { return };
+        let Some(draft) = self.draft_of(chat, cx) else {
+            store.report("Not attached: the conversation is gone".to_owned());
             return;
+        };
+        // What still waits for the picker or the clipboard comes through here itself.
+        let there = draft.attachments.iter().filter(|a| a.path.is_some() || a.bytes.is_some()).count();
+        let room = MAX_FILES.saturating_sub(there);
+        let (mut folders, mut over) = (0, 0);
+        match &mut event {
+            ComposerEvent::Files(paths) => {
+                let all = paths.len();
+                paths.retain(|path| !path.is_dir());
+                folders = all - paths.len();
+                over = paths.len().saturating_sub(room);
+                paths.truncate(room);
+            }
+            ComposerEvent::Images(images) => {
+                over = images.len().saturating_sub(room);
+                images.truncate(room);
+            }
+            _ => {}
         }
+        draft.apply(&event);
+        self.save_pasted(cx);
+        left_out(folders, over).into_iter().for_each(|why| store.report(why));
+        cx.notify();
+    }
+
+    /// The draft of `chat`, None when there is no such conversation any more.
+    fn draft_of(&mut self, chat: &str, cx: &mut Context<Self>) -> Option<&mut Draft> {
+        let store = bridge::store(cx)?;
         let conversation = |chat: &str| conversation_guid(&store.state().grouping, chat).to_owned();
         let chat = conversation(chat);
         if self.chat.as_deref().map(conversation).as_ref() == Some(&chat) {
-            self.stage_files(paths, cx);
-        } else if store.state().chat(&chat).is_some() {
-            let mut draft = self.take_staged(&chat, conversation).unwrap_or_default();
-            draft.apply(&ComposerEvent::Files(paths));
-            self.staged.insert(chat, draft);
-        } else {
-            store.report("Not attached: the conversation is gone".to_owned());
+            return Some(&mut self.draft);
         }
+        store.state().chat(&chat)?;
+        let draft = self.take_staged(&chat, conversation).unwrap_or_default();
+        Some(self.staged.entry(chat).or_insert(draft))
     }
 
     /// Holds the draft for files that were asked for and are not known yet.
@@ -274,10 +331,10 @@ impl Composer {
                 &attachment.id != id
             });
         }
+        cx.notify();
         if waiting && !paths.is_empty() {
             self.stage_files_in(chat, paths, cx);
         }
-        cx.notify();
     }
 
     fn send(&mut self, cx: &mut Context<Self>) {
@@ -311,8 +368,8 @@ impl Composer {
         cx.notify();
     }
 
-    /// Whether every attachment of the draft has its file; until then it does not go.
-    fn all_saved(&self) -> bool {
+    /// Whether all of the draft is there, every attachment with its file; until then it does not go.
+    pub fn all_saved(&self) -> bool {
         self.draft.attachments.iter().all(|attachment| attachment.path.is_some())
     }
 
@@ -320,8 +377,9 @@ impl Composer {
     /// number their attachments each for themselves, so these get an id that finds them whichever
     /// draft is open by then.
     fn save_pasted(&mut self, cx: &mut Context<Self>) {
-        for attachment in self.draft.attachments.iter_mut().filter(|a| a.path.is_none() && !a.id.starts_with("pasted-"))
-        {
+        let drafts = std::iter::once(&mut self.draft).chain(self.staged.values_mut());
+        let pasted = drafts.flat_map(|draft| &mut draft.attachments);
+        for attachment in pasted.filter(|a| a.path.is_none() && !a.id.starts_with("pasted-")) {
             let Some(bytes) = attachment.bytes.clone() else { continue };
             self.pasted += 1;
             let id = SharedString::from(format!("pasted-{}", self.pasted));
@@ -342,8 +400,36 @@ impl Composer {
         }
     }
 
+    /// Lets `area`, which holds the field, attach what is pasted in it.
+    pub fn takes_pasted<E: InteractiveElement>(area: E, cx: &mut Context<Self>) -> E {
+        area.key_context(CONTEXT).on_action(cx.listener(|this, _: &PasteAttachments, _, cx| this.paste_attachments(cx)))
+    }
+
+    /// What goes above the field `id`: the attachments that cannot go yet, and that the clipboard
+    /// had none. nd shows the ones that can go, which are in the draft that is returned.
+    fn above_field(&self, id: &str, cx: &mut Context<Self>) -> (Vec<AnyElement>, Draft) {
+        let notice = self.nothing_pasted(cx);
+        let chips = self.unsaved_chips(id, cx);
+        let chips = (!chips.is_empty())
+            .then(|| h_flex().flex_wrap().gap_2().px(px(11.)).pt(px(11.)).children(chips).into_any_element());
+        let mut ready = self.draft.clone();
+        ready.attachments.retain(|attachment| attachment.path.is_some());
+        (notice.into_iter().chain(chips).collect(), ready)
+    }
+
+    pub fn nothing_pasted(&self, cx: &App) -> Option<AnyElement> {
+        let theme = cx.theme();
+        self.clipboard_notice.then(|| {
+            text("Nothing to attach on the clipboard")
+                .text_size(theme.type_scale.caption)
+                .text_color(theme.text.tertiary)
+                .px_4()
+                .into_any_element()
+        })
+    }
+
     /// The attachments without a file yet, or that will not get one.
-    fn unsaved_chips(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub fn unsaved_chips(&self, field: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = cx.theme().clone();
         let unsaved = self.draft.attachments.iter().filter(|attachment| attachment.path.is_none());
         unsaved
@@ -351,7 +437,7 @@ impl Composer {
                 let id = attachment.id.clone();
                 let error = self.unsaved.get(&id).cloned();
                 h_flex()
-                    .id(format!("composer.chip.{id}"))
+                    .id(format!("{field}.chip.{id}"))
                     .gap_1()
                     .items_center()
                     .child(match &error {
@@ -368,7 +454,7 @@ impl Composer {
                             .map(|error| text(error).text_size(theme.type_scale.caption).text_color(theme.text.danger)),
                     )
                     .child(
-                        icon_button(format!("composer.remove.{id}"), Icon::X)
+                        icon_button(format!("{field}.remove.{id}"), Icon::X)
                             .tooltip(format!("Remove {}", attachment.name))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.unsaved.remove(&id);
@@ -778,7 +864,9 @@ impl Composer {
         self.path_text = SharedString::default();
         self.path_error = None;
         self.popover = Popover::None;
-        self.stage_files(vec![path], cx);
+        if let Some(chat) = self.chat.clone() {
+            self.stage_files_in(&chat, vec![path], cx);
+        }
     }
 
     fn path_popover(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -955,11 +1043,8 @@ impl Render for Composer {
             })
         });
 
-        // nd shows the attachments that can go, and these the ones that cannot.
-        let chips = self.unsaved_chips(cx);
-        let mut ready = self.draft.clone();
-        ready.attachments.retain(|attachment| attachment.path.is_some());
-        let held = !is_editing && !chips.is_empty();
+        let (above, ready) = self.above_field("composer", cx);
+        let held = !is_editing && !self.all_saved();
 
         if self.popover == Popover::Schedule && !self.can_schedule(&store) {
             self.popover = Popover::None;
@@ -976,17 +1061,14 @@ impl Render for Composer {
         // area to point at.
         let extras = div().id("composer-apps").w(px(1.)).h(px(COMPOSER_ROW)).children(popover);
 
-        v_flex()
-            .id("composer-area")
+        Self::takes_pasted(v_flex().id("composer-area"), cx)
             .w_full()
             .flex_none()
-            .key_context(CONTEXT)
             .on_action(cx.listener(|this, _: &EditLast, _, cx| {
                 if !this.edit_last(cx) {
                     cx.propagate();
                 }
             }))
-            .on_action(cx.listener(|this, _: &PasteAttachments, _, cx| this.paste_attachments(cx)))
             .on_action(cx.listener(|this, _: &ChooseFiles, window, cx| this.choose_files(window, cx)))
             .on_action(cx.listener(|this, _: &ShowGifs, _, cx| this.open_panel(Popover::Gif, cx)))
             .on_action(cx.listener(|this, _: &ShowEffects, _, cx| this.open_panel(Popover::Effects, cx)))
@@ -1011,17 +1093,7 @@ impl Render for Composer {
             .children(scheduled_rows)
             .children(reply_banner)
             .children(edit_banner)
-            .when(self.clipboard_notice, |col| {
-                col.child(
-                    text("Nothing to attach on the clipboard")
-                        .text_size(theme.type_scale.caption)
-                        .text_color(theme.text.tertiary)
-                        .px_4(),
-                )
-            })
-            .when(!chips.is_empty(), |col| {
-                col.child(h_flex().flex_wrap().gap_2().px(px(11.)).pt(px(11.)).children(chips))
-            })
+            .children(above)
             .child(
                 // Messages' bar, measured: the plus button 11 pt from the pane's edge and the
                 // window's bottom (the menu's 1 pt anchor sits before it).
@@ -1042,7 +1114,7 @@ impl Render for Composer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::path::Path;
     use std::time::{Duration, Instant};
@@ -1061,13 +1133,17 @@ mod tests {
     /// back from tokio waits in one queue per process, which other tests fill too. `None` is
     /// the outer run, where the work is done by then.
     fn alone(name: &str) -> Option<PathBuf> {
+        alone_in("composer", name)
+    }
+
+    pub(crate) fn alone_in(module: &str, name: &str) -> Option<PathBuf> {
         if let Some(dir) = std::env::var_os(RUN) {
             return Some(dir.into());
         }
         let dir = std::env::temp_dir().join(format!("messages-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let run = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &format!("composer::tests::{name}")])
+            .args(["--exact", &format!("{module}::tests::{name}")])
             .env(RUN, &dir)
             .env("PATH", format!("{}:{}", dir.join("bin").display(), std::env::var("PATH").unwrap_or_default()))
             .env("WAYLAND_DISPLAY", "none")
@@ -1314,6 +1390,49 @@ mod tests {
         fixture.with(|composer, cx| composer.send(cx));
         assert_eq!(fixture.sent(FIRST, "look at this").0, 1);
         assert_eq!(fixture.draft(), (String::new(), 0));
+    }
+
+    /// Whichever way they come, and in whichever order.
+    #[test]
+    fn a_message_takes_a_hundred_attachments_and_no_folder() {
+        let Some(dir) = alone("a_message_takes_a_hundred_attachments_and_no_folder") else { return };
+        let files: Vec<PathBuf> = (0..MAX_FILES + 2).map(|n| dir.join(format!("{n}.txt"))).collect();
+        files.iter().for_each(|file| std::fs::write(file, b"text").unwrap());
+        let over = |n: &str| format!("Not attached: {n} over the 100 that go in one message");
+        let picture = PastedImage { bytes: Arc::from(&b"pixels"[..]), mime: "image/png".into() };
+        let images = |n: usize| ComposerEvent::Images(vec![picture.clone(); n]);
+        let mut fixture = Fixture::new(&dir.join("images"));
+
+        fixture.with(|composer, cx| composer.stage_files_in(FIRST, files.clone(), cx));
+        assert_eq!((fixture.draft().1, fixture.error()), (MAX_FILES, over("2 files")));
+        fixture.with(|composer, cx| composer.change(&images(1), cx));
+        assert_eq!((fixture.draft().1, fixture.error()), (MAX_FILES, over("1 file")));
+        fixture.store.clear_error();
+        fixture.with(|composer, cx| {
+            let id = composer.await_files(cx);
+            composer.files_arrived(&id, FIRST, files[..1].to_vec(), cx);
+        });
+        assert_eq!((fixture.draft().1, fixture.error()), (MAX_FILES, over("1 file")));
+        fixture.with(|composer, cx| {
+            composer.send(cx);
+        });
+        let mine = |fixture: &Fixture| {
+            let state = fixture.store.state();
+            state.messages[FIRST].iter().filter(|row| row.temp_guid.is_some()).map(|row| row.attachments.len()).sum()
+        };
+        let sent: usize = mine(&fixture);
+        assert_eq!(sent, MAX_FILES);
+
+        // Another conversation's draft, and pictures that are still being saved.
+        let other = fixture.other();
+        fixture.with(|composer, cx| {
+            composer.change(&images(2), cx);
+            composer.stage_files_in(FIRST, files[..99].to_vec(), cx);
+            composer.stage_files_in(&other, vec![dir.clone(), files[0].clone()], cx);
+        });
+        assert_eq!((fixture.draft().1, fixture.error()), (MAX_FILES, "Not attached: 1 folder".to_owned()));
+        fixture.open(&other);
+        assert_eq!(fixture.draft().1, 1);
     }
 
     /// File pickers that stay open until the test answers them.

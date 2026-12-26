@@ -205,6 +205,13 @@ queue (`prepare`, `Transport::prepare_attachment`), one file at a time over all 
 next one once that is sent: the queue itself reads no file of the user's. `flush_outbox` sends and runs only while there is a connection; `watch_deadlines`
 ends what ran out of time and needs none.
 
+A conversation starts with a text alone, so the files of a new message are queued once the
+server answered with the conversation: all under one lock, with the marks of the look before
+the request (`hand_over`). Until that is on disk the message is a draft in
+`new-message/draft.json` beside the state, with copies of its files (`new_message.rs`). Nothing
+reads it but New Message, and nothing sends it but a click. A copy goes when its send leaves
+the outbox; the message in the thread then downloads the server's.
+
 A send carries the `ServerMarks` it was written for, and `transport::looks_the_same` asks the
 server for them again right before each send, after everything else that takes time: a tunnel
 that leads to another Mac, or another account on the same one, does not drop the connection.

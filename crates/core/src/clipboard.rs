@@ -16,17 +16,16 @@ use tokio::process::Command;
 use crate::config::attachments_dir;
 use crate::image::{picture_decoder, picture_to_png};
 
-/// `text/uri-list` to existing local paths; comments and non-file URIs dropped.
+/// `text/uri-list` to existing local paths; comments, non-file URIs and files of another host dropped.
 pub fn parse_uri_list(text: &str) -> Vec<PathBuf> {
     text.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .filter(|line| line.starts_with("file://"))
-        .filter_map(|line| {
-            percent_encoding::percent_decode_str(&line["file://".len()..])
-                .decode_utf8()
-                .ok()
-                .map(|s| PathBuf::from(s.into_owned()))
+        .filter_map(|line| line.strip_prefix("file://"))
+        .map(|rest| rest.strip_prefix("localhost").unwrap_or(rest))
+        .filter(|path| path.starts_with('/'))
+        .filter_map(|path| {
+            percent_encoding::percent_decode_str(path).decode_utf8().ok().map(|s| PathBuf::from(s.into_owned()))
         })
         .filter(|path| path.exists())
         .collect()
@@ -399,6 +398,16 @@ mod tests {
     #[test]
     fn drops_entries_that_are_not_file_uris() {
         assert!(parse_uri_list("https://example.com/a.jpg\n").is_empty());
+    }
+
+    #[test]
+    fn drops_files_of_another_host() {
+        // Read as a path from the working directory, `src/lib.rs` is there.
+        assert!(parse_uri_list("file://src/lib.rs\nfile://\nfile://localhost\n").is_empty());
+        let here = existing_file();
+        let path = utf8_percent_encode(&here.to_string_lossy(), ENCODE_URI_SAFE).to_string();
+        assert!(parse_uri_list(&format!("file://elsewhere{path}\nfile://localhostile{path}\n")).is_empty());
+        assert_eq!(parse_uri_list(&format!("file://localhost{path}\n")), vec![here]);
     }
 
     #[test]

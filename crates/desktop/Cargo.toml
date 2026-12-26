@@ -26,6 +26,7 @@ libc = "0.2"
 rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
+messages-core = { workspace = true, features = ["testing"] }
 nd = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "07935b93ec1c26d68e78c06e1f9077b3347f97e0", features = ["test", "audit"] }
 nd-ui = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "07935b93ec1c26d68e78c06e1f9077b3347f97e0" }
 nd-test = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "07935b93ec1c26d68e78c06e1f9077b3347f97e0" }

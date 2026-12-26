@@ -1157,6 +1157,8 @@ impl Transport for DemoTransport {
         first_message: &str,
         service: Option<Service>,
     ) -> TransportResult<Chat> {
+        #[cfg(feature = "testing")]
+        STARTS.answer().await?;
         let service = service.unwrap_or_default();
         let first = addresses.first().cloned().unwrap_or_else(|| "unknown".into());
         let prefix = match service {
@@ -1396,6 +1398,39 @@ impl DemoTransport {
             .get(chat_guid)
             .and_then(|list| list.iter().find(|item| item.guid == message_guid).cloned())
             .ok_or_else(|| TransportError::Network("Message not found".into()))
+    }
+}
+
+#[cfg(feature = "testing")]
+pub use starts::STARTS;
+
+#[cfg(feature = "testing")]
+mod starts {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use crate::transport::{TransportError, TransportResult};
+
+    /// What the demo does when it is asked to start a conversation.
+    pub struct Starts {
+        pub calls: AtomicUsize,
+        /// It takes the text and does not answer yet.
+        pub held: AtomicBool,
+        /// Its answers do not arrive.
+        pub lost: AtomicBool,
+    }
+
+    pub static STARTS: Starts =
+        Starts { calls: AtomicUsize::new(0), held: AtomicBool::new(false), lost: AtomicBool::new(false) };
+
+    impl Starts {
+        pub(crate) async fn answer(&self) -> TransportResult<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            while self.held.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+            }
+            let lost = self.lost.load(Ordering::SeqCst);
+            if lost { Err(TransportError::Network("connection reset".into())) } else { Ok(()) }
+        }
     }
 }
 

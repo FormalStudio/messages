@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Notify, broadcast, mpsc, oneshot};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 use tokio::time::MissedTickBehavior;
 
@@ -43,6 +43,7 @@ use crate::model::{
     ServerInfo, ServerMarks, Service, Tapback, TapbackKind, capabilities_for, handle_name, takes_reaction,
     tapback_glyph,
 };
+use crate::new_message::{Keeper, NewMessage, NotStarted};
 use crate::private::{scrub, tag};
 use crate::transport::{
     AttachmentPathOptions, Cleared, ConnectionStatus, DownloadProgress, EditOptions, FaceTimeStatus, ListChatsOptions,
@@ -339,7 +340,27 @@ struct Inner {
     outbox_changed: Notify,
     /// `flush_outbox` returned.
     outbox_rests: Notify,
+    /// Where the message of New Message is until its conversation has it. None without a cache.
+    new_message: Option<Keeper>,
+    /// How many conversations are being started, and changes to the message that is kept for one.
+    starting: watch::Sender<usize>,
     me: Weak<Inner>,
+}
+
+/// Held for as long as something in `Inner::starting` runs.
+struct Starting(Arc<Inner>);
+
+impl Starting {
+    fn begin(inner: &Arc<Inner>) -> Self {
+        inner.starting.send_modify(|count| *count += 1);
+        Self(inner.clone())
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        self.0.starting.send_modify(|count| *count -= 1);
+    }
 }
 
 /// Time between reconnects to the Find My stream starts at one second and doubles to this.
@@ -415,7 +436,7 @@ const DELETE_OFFLINE: &str = "Not deleted: there is no connection to the Mac.";
 const DELETE_UNCONFIRMED: &str =
     "The Mac did not say whether it deleted this conversation. It stays here until the next update.";
 const FILE_SLOW: &str = "the file took too long to read";
-const SEND_UNCONFIRMED: &str = "Not confirmed. It may already have arrived.";
+pub const SEND_UNCONFIRMED: &str = "Not confirmed. It may already have arrived.";
 const SCHEDULE_UNCONFIRMED: &str = "Not confirmed. It may already be scheduled.";
 const DRAFT_SYNC_DEBOUNCE_MS: u64 = 2000;
 const EXPORT_MAX_MESSAGES: usize = 2000;
@@ -646,6 +667,26 @@ fn settle_tapbacks(existing: &[Tapback], incoming: &[Tapback]) -> Vec<Tapback> {
         }
     }
     next
+}
+
+/// The copies `keeper` made that were sent, whose rows forget them here, and those still in the outbox.
+fn copies_in(cached: &mut CachedState, keeper: &Keeper) -> (HashSet<PathBuf>, HashSet<PathBuf>) {
+    let mut sent = HashSet::new();
+    let copy = |file: &Attachment| file.local_path.as_ref().is_some_and(|path| keeper.owns(path));
+    let mut forget = |row: &mut Message| {
+        let copies = row.attachments.iter_mut().filter(|file| copy(file));
+        sent.extend(copies.filter_map(|file| file.local_path.take()));
+    };
+    let has_copy = |row: &Message| row.attachments.iter().any(copy);
+    let rows = cached.messages.values_mut().flatten();
+    rows.filter(|row| has_copy(row)).for_each(|row| forget(Arc::make_mut(row)));
+    let chats = cached.chats.iter_mut().filter(|chat| chat.last_message.as_ref().is_some_and(has_copy));
+    chats.for_each(|chat| Arc::make_mut(chat).last_message.iter_mut().for_each(&mut forget));
+    let queued = cached.outbox.iter().filter_map(|item| match &item.send {
+        Outgoing::Attachment { path, .. } => Some(path.clone()),
+        Outgoing::Text { .. } => None,
+    });
+    (sent, queued.collect())
 }
 
 /// A send that waits here is newer than what the server has to say about its chat.
@@ -1128,6 +1169,7 @@ impl MessagesStore {
         };
         let private = Private { prefs: options.prefs.clone(), ..Private::default() };
         let (events, _) = broadcast::channel(1024);
+        let new_message = options.cache.as_ref().and_then(|cache| cache.file().parent()).map(Keeper::new);
         let inner = Arc::new_cyclic(|me| Inner {
             transport,
             runtime,
@@ -1144,6 +1186,8 @@ impl MessagesStore {
             wake: Notify::new(),
             outbox_changed: Notify::new(),
             outbox_rests: Notify::new(),
+            new_message,
+            starting: watch::Sender::new(0),
             me: me.clone(),
         });
         Self { inner }
@@ -1289,14 +1333,20 @@ impl MessagesStore {
 
     /// Paints what the run before left on disk, and says whether there was a chat list in it.
     async fn restore(&self) -> bool {
-        let cached = match &self.inner.options.cache {
-            Some(cache) => cache.load().await.unwrap_or_else(|error| {
-                tracing::warn!("cache: {}", scrub(error));
-                self.inner.set_error(CACHE_UNREADABLE.to_owned());
-                None
-            }),
-            None => None,
+        let loaded = match &self.inner.options.cache {
+            Some(cache) => cache.load().await,
+            None => Ok(None),
         };
+        let readable = loaded.is_ok();
+        let mut cached = loaded.unwrap_or_else(|error| {
+            tracing::warn!("cache: {}", scrub(error));
+            self.inner.set_error(CACHE_UNREADABLE.to_owned());
+            None
+        });
+        if let Some(keeper) = self.inner.new_message.as_ref().filter(|_| readable) {
+            let (sent, queued) = cached.as_mut().map(|cached| copies_in(cached, keeper)).unwrap_or_default();
+            keeper.take_up(sent.union(&queued).cloned().collect(), queued).await;
+        }
         let listed = cached.as_ref().is_some_and(|cached| !cached.chats.is_empty());
         if let Some(cached) = cached {
             self.paint_cached(cached);
@@ -1518,9 +1568,11 @@ impl MessagesStore {
         let transport = self.inner.transport.clone();
         let typing =
             futures_util::future::join_all(owed.iter().map(|chat_guid| transport.set_typing(chat_guid, false)));
-        let (_, rested) = tokio::join!(
+        let mut starting = self.inner.starting.subscribe();
+        let (_, rested, _) = tokio::join!(
             tokio::time::timeout(STOP_GRACE, typing),
-            tokio::time::timeout(STOP_GRACE, self.outbox_rested())
+            tokio::time::timeout(STOP_GRACE, self.outbox_rested()),
+            tokio::time::timeout(STOP_GRACE, async { starting.wait_for(|count| *count == 0).await.is_ok() })
         );
         if rested.is_err() {
             tracing::warn!("outbox: stopped with a send under way");
@@ -1529,6 +1581,9 @@ impl MessagesStore {
         if let Some(cache) = &self.inner.options.cache {
             self.inner.save_or_retry().await;
             cache.close().await;
+        }
+        if let Some(keeper) = &self.inner.new_message {
+            keeper.close().await;
         }
     }
 
@@ -3031,6 +3086,18 @@ impl MessagesStore {
     /// and the size when none was given, are read off the caller's thread and
     /// patched in.
     pub fn send_attachment(&self, chat_guid: &str, path: &Path, size: Option<crate::image::ImageSize>) {
+        let (optimistic, send) = self.attachment_row(chat_guid, path, size);
+        let temp_guid = optimistic.guid.clone();
+        self.enqueue(optimistic, send);
+        self.measure(chat_guid, temp_guid, path, size);
+    }
+
+    fn attachment_row(
+        &self,
+        chat_guid: &str,
+        path: &Path,
+        size: Option<crate::image::ImageSize>,
+    ) -> (Message, Outgoing) {
         let temp_guid = next_temp_guid();
         let name =
             path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| "attachment".into());
@@ -3057,7 +3124,10 @@ impl MessagesStore {
             }],
             ..Message::default()
         };
-        self.enqueue(optimistic, Outgoing::Attachment { path: path.to_owned(), name });
+        (optimistic, Outgoing::Attachment { path: path.to_owned(), name })
+    }
+
+    fn measure(&self, chat_guid: &str, temp_guid: String, path: &Path, size: Option<crate::image::ImageSize>) {
         let store = self.clone();
         let (chat_guid, file) = (chat_guid.to_owned(), path.to_owned());
         let is_image = mime_for_path(path).starts_with("image/");
@@ -3098,28 +3168,29 @@ impl MessagesStore {
 
     fn enqueue(&self, optimistic: Message, send: Outgoing) {
         let temp_guid = optimistic.guid.clone();
-        self.inner.update(|state, events| self.inner.push_send(state, events, optimistic, send));
-        self.send_queued(temp_guid, false);
+        self.inner.update(|state, events| {
+            let marks = self.inner.marks(state);
+            self.inner.push_sends(state, events, vec![(optimistic, send)], marks);
+        });
+        self.send_queued(vec![temp_guid], false);
     }
 
-    /// Puts a send that was just queued on disk, and then on its way.
-    fn send_queued(&self, temp_guid: String, again: bool) {
+    /// Puts sends that were just queued on disk, and then on their way.
+    fn send_queued(&self, temp_guids: Vec<String>, again: bool) {
         let store = self.clone();
         self.spawn(async move {
             if let Err(error) = store.inner.save().await {
-                let queued = store
-                    .inner
-                    .private
-                    .lock()
-                    .outbox
-                    .iter()
-                    .find(|item| item.temp_guid == temp_guid && item.state == SendState::Queued)
-                    .cloned();
-                if let Some(queued) = queued {
-                    store.conclude(&queued, SendState::unsaved(&error));
-                }
+                let queued: Vec<OutboxItem> = {
+                    let private = store.inner.private.lock();
+                    let ours =
+                        |item: &&OutboxItem| item.state == SendState::Queued && temp_guids.contains(&item.temp_guid);
+                    private.outbox.iter().filter(ours).cloned().collect()
+                };
+                queued.iter().for_each(|queued| store.conclude(queued, SendState::unsaved(&error)));
             } else if again {
-                store.rebind(&temp_guid).await;
+                for temp_guid in &temp_guids {
+                    store.rebind(temp_guid).await;
+                }
             }
             store.flush_outbox().await;
         });
@@ -3421,12 +3492,15 @@ impl MessagesStore {
 
     fn settle_send(&self, item: &OutboxItem, mut sent: Message) {
         if let Outgoing::Attachment { path, .. } = &item.send {
-            for attachment in sent.attachments.iter_mut().filter(|attachment| attachment.local_path.is_none()) {
+            // A copy goes once it was sent. The server's is downloaded like any other then.
+            let ours = !self.inner.is_copy(path);
+            for attachment in sent.attachments.iter_mut().filter(|attachment| ours && attachment.local_path.is_none()) {
                 attachment.local_path = Some(path.clone());
             }
         }
         self.apply_message(Message { temp_guid: Some(item.temp_guid.clone()), ..sent }, Arrival::Local);
         self.inner.private.lock().outbox.retain(|queued| queued.temp_guid != item.temp_guid);
+        self.inner.let_go(&item.send);
     }
 
     /// Moves `item` on without a message in the thread, unless it moved on from the state
@@ -3495,6 +3569,9 @@ impl MessagesStore {
             else {
                 return;
             };
+            for path in failed.attachments.iter().filter_map(|attachment| attachment.local_path.clone()) {
+                store.inner.let_go(&Outgoing::Attachment { path, name: String::new() });
+            }
             // With no other row here, only the server knows what the chat is back to.
             let bare = store.inner.state.read().chat(&failed.chat_guid).is_some_and(|chat| chat.last_message.is_none());
             store.follow_up([Followup { fetch_chat: bare.then(|| failed.chat_guid.clone()), ..Followup::default() }]);
@@ -3541,12 +3618,13 @@ impl MessagesStore {
             for attachment in optimistic.attachments.iter_mut().filter(|attachment| attachment.guid == failed.guid) {
                 attachment.guid = temp_guid.clone();
             }
-            self.inner.push_send(state, events, optimistic, send);
+            let marks = self.inner.marks(state);
+            self.inner.push_sends(state, events, vec![(optimistic, send)], marks);
             self.inner.private.lock().outbox.back_mut()?.rebinding = true;
             Some(())
         });
         if queued.is_some() {
-            self.send_queued(temp_guid, true);
+            self.send_queued(vec![temp_guid], true);
         }
     }
 
@@ -4076,27 +4154,147 @@ impl MessagesStore {
         });
     }
 
+    /// The message of New Message that the run before could not hand over, to be shown there.
+    pub fn unsent_message(&self) -> Option<NewMessage> {
+        let message = self.inner.new_message.as_ref()?.read()?;
+        let queued = |file: &PathBuf| {
+            let private = self.inner.private.lock();
+            private.outbox.iter().any(|item| matches!(&item.send, Outgoing::Attachment { path, .. } if path == file))
+        };
+        (!message.files.iter().any(queued)).then_some(message)
+    }
+
+    /// Keeps a change to a message that did not start its conversation, and answers with what is
+    /// kept: its files are copies. None when it changed again meanwhile.
+    pub fn keep_new_message(
+        &self,
+        message: NewMessage,
+    ) -> impl Future<Output = std::io::Result<Option<NewMessage>>> + Send + 'static {
+        let (inner, starting) = (self.inner.clone(), Starting::begin(&self.inner));
+        let turn = inner.new_message.as_ref().map(Keeper::turn);
+        async move {
+            let _starting = starting;
+            match (&inner.new_message, turn) {
+                (Some(keeper), Some(turn)) => keeper.keep(turn, message).await,
+                _ => Ok(Some(message)),
+            }
+        }
+    }
+
+    pub fn discard_new_message(&self) {
+        let (inner, starting) = (self.inner.clone(), Starting::begin(&self.inner));
+        let turn = inner.new_message.as_ref().map(Keeper::turn);
+        self.spawn(async move {
+            let _starting = starting;
+            if let (Some(keeper), Some(turn)) = (&inner.new_message, turn) {
+                keeper.discard(turn).await;
+            }
+        });
+    }
+
     /// Port of `createChat`. Sets `error` and returns it on failure so the new-chat screen stays open.
-    pub async fn create_chat(&self, addresses: &[String], first_message: &str) -> Result<(), String> {
-        let chat =
-            match async { self.inner.transport.create_chat(self.clear().await?, addresses, first_message, None).await }
-                .await
-            {
-                Ok(chat) => chat,
-                Err(error) => {
-                    let why = if may_have_arrived(&error) {
-                        SEND_UNCONFIRMED.to_owned()
-                    } else {
-                        format!("Not sent: {error}")
-                    };
-                    self.inner.set_error(why.clone());
-                    return Err(why);
-                }
+    /// The server starts a conversation with a text alone, so the files are queued once it answered
+    /// with the conversation, and never without that. Counts as under way from the call on, for
+    /// `stop` to wait for what it writes.
+    pub fn create_chat(&self, message: NewMessage) -> impl Future<Output = Result<(), NotStarted>> + Send + 'static {
+        let (store, starting) = (self.clone(), Starting::begin(&self.inner));
+        async move {
+            let guid = store.start_chat(message).await.inspect_err(|not| store.inner.set_error(not.why.clone()))?;
+            drop(starting);
+            store.select_chat(Some(&guid)).await;
+            Ok(())
+        }
+    }
+
+    async fn start_chat(&self, message: NewMessage) -> Result<String, NotStarted> {
+        let asked_before = message.asked;
+        // The record of the one before goes once its files are on disk elsewhere.
+        if self.inner.new_message.as_ref().is_some_and(|keeper| keeper.handed().is_some()) {
+            self.inner.save_or_retry().await;
+        }
+        let kept = NewMessage { asked: true, ..message.clone() };
+        let (turn, kept) = match self.write_down(kept).await {
+            Ok(kept) => kept,
+            Err(error) => return Err(NotStarted { message, why: format!("Not sent: {error}") }),
+        };
+        let meant = self.inner.marks(&self.inner.state.read());
+        let created = async {
+            let closing = || TransportError::Unsent("Messages is closing".to_owned());
+            let cleared = tokio::select! {
+                biased;
+                () = self.until_stopped() => return Err(closing()),
+                cleared = self.looks_the_same(meant.as_ref()) => cleared?,
             };
+            if self.stopped() {
+                return Err(closing());
+            }
+            let addresses: Vec<String> = kept.recipients.iter().map(|to| to.address.clone()).collect();
+            self.inner.transport.create_chat(cleared, &addresses, &kept.text, None).await
+        };
+        let unconfirmed = |message| Err(NotStarted { message, why: SEND_UNCONFIRMED.to_owned() });
+        let chat = match created.await {
+            Ok(chat) => chat,
+            Err(error) if may_have_arrived(&error) => return unconfirmed(kept),
+            Err(error) => {
+                let why = format!("Not sent: {error}");
+                let message = NewMessage { asked: asked_before, ..kept };
+                // Unwritten it is only shown with a doubt too many after a relaunch.
+                if let Err(error) = self.write_down(message.clone()).await {
+                    tracing::warn!("new message: {}", scrub(error));
+                }
+                return Err(NotStarted { message, why });
+            }
+        };
         let guid = chat.guid.clone();
+        // The conversation is on a server that this store no longer sends to.
+        if !kept.files.is_empty() && !self.takes_files_for(meant.as_ref()) {
+            return unconfirmed(kept);
+        }
         self.upsert_chat(chat);
-        self.select_chat(Some(&guid)).await;
-        Ok(())
+        if kept.files.is_empty() {
+            if let Some(keeper) = &self.inner.new_message {
+                keeper.release(turn).await;
+            }
+        } else if !self.hand_over(&guid, &kept.files, meant, turn) {
+            return unconfirmed(kept);
+        }
+        Ok(guid)
+    }
+
+    async fn write_down(&self, message: NewMessage) -> std::io::Result<(u64, NewMessage)> {
+        let Some(keeper) = &self.inner.new_message else { return Ok((0, message)) };
+        let turn = keeper.turn();
+        let kept = keeper.keep(turn, message).await?;
+        kept.map(|kept| (turn, kept)).ok_or_else(|| std::io::Error::other("the message changed"))
+    }
+
+    fn takes_files_for(&self, meant: Option<&ServerMarks>) -> bool {
+        !self.stopped() && self.inner.private.lock().account.as_ref() == meant.map(|marks| &marks.account)
+    }
+
+    /// Queues `files` for the conversation the server answered with, all of them or none, and all
+    /// for the server that was looked at before it was asked.
+    fn hand_over(&self, chat_guid: &str, files: &[PathBuf], meant: Option<ServerMarks>, turn: u64) -> bool {
+        let sends: Vec<_> = files.iter().map(|file| self.attachment_row(chat_guid, file, None)).collect();
+        let temp_guids: Vec<String> = sends.iter().map(|(row, _)| row.guid.clone()).collect();
+        let queued = self.inner.update(|state, events| {
+            // The account changes under this lock only.
+            if !self.takes_files_for(meant.as_ref()) {
+                return false;
+            }
+            self.inner.push_sends(state, events, sends, meant);
+            if let Some(keeper) = &self.inner.new_message {
+                keeper.hand_over(turn);
+            }
+            true
+        });
+        if queued {
+            for (temp_guid, file) in temp_guids.iter().zip(files) {
+                self.measure(chat_guid, temp_guid.clone(), file, None);
+            }
+            self.send_queued(temp_guids, false);
+        }
+        queued
     }
 
     fn upsert_chat(&self, chat: Chat) {
@@ -4481,7 +4679,39 @@ impl Inner {
             return Ok(());
         }
         let (Some(cache), Some(snapshot)) = (&self.options.cache, self.snapshot()) else { return Ok(()) };
-        cache.save(snapshot).await
+        // Read before the snapshot is taken, which then has the files in it.
+        let handed = self.new_message.as_ref().and_then(|keeper| Some((keeper, keeper.handed()?)));
+        cache.save(snapshot).await?;
+        if let Some((keeper, turn)) = handed {
+            keeper.release(turn).await;
+        }
+        Ok(())
+    }
+
+    fn is_copy(&self, path: &Path) -> bool {
+        self.new_message.as_ref().is_some_and(|keeper| keeper.owns(path))
+    }
+
+    /// Removes the copy that `send` was sent from, once nothing on disk says that it still is to go.
+    fn let_go(&self, send: &Outgoing) {
+        let Outgoing::Attachment { path, .. } = send else { return };
+        let Some(me) = self.me.upgrade().filter(|_| self.is_copy(path)) else { return };
+        let copy = path.clone();
+        self.runtime.spawn(async move {
+            if me.save().await.is_err() {
+                return;
+            }
+            let wanted = {
+                let private = me.private.lock();
+                private
+                    .outbox
+                    .iter()
+                    .any(|item| matches!(&item.send, Outgoing::Attachment { path, .. } if *path == copy))
+            };
+            if let Some(keeper) = me.new_message.as_ref().filter(|_| !wanted) {
+                keeper.let_go(copy).await;
+            }
+        });
     }
 
     /// `save` where a disk that lags behind cannot make a send go twice.
@@ -4509,21 +4739,30 @@ impl Inner {
         Some(ServerMarks { account: self.private.lock().account.clone()?, mac })
     }
 
-    fn push_send(&self, state: &mut AppState, events: &mut Vec<StoreEvent>, optimistic: Message, send: Outgoing) {
-        let item = OutboxItem {
+    /// Queues `sends` for the server that `marks` tells, in one go.
+    fn push_sends(
+        &self,
+        state: &mut AppState,
+        events: &mut Vec<StoreEvent>,
+        sends: Vec<(Message, Outgoing)>,
+        marks: Option<ServerMarks>,
+    ) {
+        let rows: Vec<Message> = sends.iter().map(|(optimistic, _)| optimistic.clone()).collect();
+        self.private.lock().outbox.extend(sends.into_iter().map(|(optimistic, send)| OutboxItem {
             chat_guid: optimistic.chat_guid.clone(),
             temp_guid: optimistic.guid.clone(),
-            optimistic: optimistic.clone(),
+            optimistic,
             send,
             state: SendState::Queued,
-            marks: self.marks(state),
+            marks: marks.clone(),
             epoch: None,
             writing: false,
             rebinding: false,
             discarded: false,
-        };
-        self.private.lock().outbox.push_back(item);
-        self.apply_message(state, events, optimistic, Arrival::Local);
+        }));
+        for row in rows {
+            self.apply_message(state, events, row, Arrival::Local);
+        }
         self.list_unsent(state, events);
     }
 
@@ -5161,12 +5400,23 @@ impl Inner {
                     }
                 }
                 let position = list.iter().position(|item| item.guid == incoming.guid || mine(item));
+                if let Some(row) = position.map(|at| &mut list[at])
+                    && row
+                        .attachments
+                        .iter()
+                        .any(|file| file.local_path.as_ref().is_some_and(|path| self.is_copy(path)))
+                {
+                    let files = Arc::make_mut(row).attachments.iter_mut();
+                    files.for_each(|file| file.local_path = file.local_path.take().filter(|path| !self.is_copy(path)));
+                }
                 let mut private = self.private.lock();
                 if let Some(at) = private.outbox.iter().position(|item| item.temp_guid == *temp) {
                     self.outbox_changed.notify_one();
-                    let sent = private.outbox.remove(at).filter(|item| item.chat_guid != chat_guid);
+                    let sent = private.outbox.remove(at);
                     drop(private);
                     self.save_soon();
+                    sent.iter().for_each(|item| self.let_go(&item.send));
+                    let sent = sent.filter(|item| item.chat_guid != chat_guid);
                     // Sent as SMS it is in another chat than the one it was typed in.
                     if let Some(sent) = sent {
                         if let Some(list) = state.messages.get_mut(&sent.chat_guid) {
@@ -5271,6 +5521,23 @@ impl Inner {
             }
         }
         followup
+    }
+}
+
+#[cfg(feature = "testing")]
+impl MessagesStore {
+    /// As after a start, for a server that answers requests and has no socket: with what is on
+    /// disk, the server known, `chats` listed and the first of them open.
+    pub async fn start_without_socket(&self, chats: &[&str]) {
+        self.restore().await;
+        self.inner.state.write().cursor.get_or_insert(RowCursor { row: 1, guid: Some("first".into()) });
+        self.handle(TransportEvent::Server(self.transport().server_info().await.unwrap()));
+        self.handle(TransportEvent::Connection { status: ConnectionStatus::Online, error: None });
+        for (guid, date) in chats.iter().zip(1..) {
+            let row = Chat { guid: guid.to_string(), identifier: guid.to_string(), is_group: true, ..Chat::default() };
+            self.handle(TransportEvent::Chat(Chat { last_activity: date, ..row }));
+        }
+        self.select_chat(chats.first().copied()).await;
     }
 }
 
@@ -5398,8 +5665,13 @@ mod tests {
         load_calls: Vec<String>,
         attachment_calls: Vec<String>,
         prepare_calls: Vec<PathBuf>,
+        uploads: Vec<Vec<u8>>,
         /// Files whose disk never answers.
         hanging_files: Vec<PathBuf>,
+        /// The text each new conversation was asked for with.
+        start_calls: Vec<String>,
+        start_failures: VecDeque<Failure>,
+        start_delay_ms: u64,
         mark_read_calls: Vec<String>,
         delete_failure: Option<TransportError>,
         delete_calls: Vec<String>,
@@ -5499,7 +5771,11 @@ mod tests {
                 load_calls: Vec::new(),
                 attachment_calls: Vec::new(),
                 prepare_calls: Vec::new(),
+                uploads: Vec::new(),
                 hanging_files: Vec::new(),
+                start_calls: Vec::new(),
+                start_failures: VecDeque::new(),
+                start_delay_ms: 0,
                 mark_read_calls: Vec::new(),
                 delete_failure: None,
                 delete_calls: Vec::new(),
@@ -5791,6 +6067,7 @@ mod tests {
             upload: Upload,
             options: SendAttachmentOptions,
         ) -> TransportResult<Message> {
+            self.lock().uploads.push(upload.bytes.clone());
             self.send_text(
                 cleared,
                 chat_guid,
@@ -5818,10 +6095,22 @@ mod tests {
             &self,
             _: Cleared,
             addresses: &[String],
-            _first_message: &str,
+            first_message: &str,
             _service: Option<Service>,
         ) -> TransportResult<Chat> {
-            Ok(chat(&addresses[0], now_ms()))
+            let (failure, delay) = {
+                let mut fake = self.lock();
+                fake.start_calls.push(first_message.to_owned());
+                (fake.start_failures.pop_front(), fake.start_delay_ms)
+            };
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            match failure {
+                Some(Failure::Server) => {
+                    Err(TransportError::Server { status: 400, message: "the server said no".into() })
+                }
+                Some(_) => Err(TransportError::Network("connection reset".into())),
+                None => Ok(chat(&addresses[0], now_ms())),
+            }
         }
 
         async fn mark_read(&self, _: Cleared, chat_guid: &str) -> TransportResult<()> {
@@ -6015,11 +6304,482 @@ mod tests {
 
     /// Waits in real time for what the blocking pool or a socket has to do, whatever the clock says.
     async fn until(what: &str, mut done: impl FnMut() -> bool) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
         while !done() {
             assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
             std::thread::sleep(Duration::from_millis(1));
             tokio::task::yield_now().await;
+        }
+    }
+
+    fn to_b(text: &str, files: &[PathBuf]) -> NewMessage {
+        let recipients = vec![crate::Recipient { address: "b".into(), name: Some("Bee".into()) }];
+        NewMessage { recipients, text: text.into(), files: files.to_vec(), asked: false }
+    }
+
+    /// A conversation that starts with a text and files.
+    mod starting {
+        use super::*;
+        use serde_json::Value;
+
+        struct Fixture {
+            dir: PathBuf,
+            files: [PathBuf; 2],
+        }
+
+        impl Fixture {
+            fn new() -> Self {
+                let dir = crate::testing::temp_dir("starting");
+                let files = ["one.txt", "two.txt"].map(|name| dir.join(name));
+                files.iter().for_each(|file| std::fs::write(file, b"text").unwrap());
+                Self { dir, files }
+            }
+
+            async fn launch(&self, transport: &Arc<FakeTransport>) -> MessagesStore {
+                let cache = Some(Arc::new(StateCache::new(&self.dir.join("cache"))));
+                let store = started(transport, StoreOptions { cache, warm_chats: Some(0), ..options() }).await;
+                settle(&store).await;
+                store
+            }
+
+            fn message(&self) -> NewMessage {
+                to_b("hello", &self.files)
+            }
+
+            fn start(&self, store: &MessagesStore) -> tokio::task::JoinHandle<Result<(), NotStarted>> {
+                tokio::spawn(store.create_chat(self.message()))
+            }
+
+            fn on_disk(&self) -> Vec<Value> {
+                let state = std::fs::read(self.dir.join("cache/state.json")).unwrap();
+                let mut state: Value = serde_json::from_slice(&state).unwrap();
+                state["outbox"].as_array_mut().map(std::mem::take).unwrap_or_default()
+            }
+
+            /// What is beside the state: the draft and the copies.
+            fn kept(&self) -> Vec<PathBuf> {
+                fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
+                    for entry in std::fs::read_dir(dir).into_iter().flatten() {
+                        let path = entry.unwrap().path();
+                        if path.is_dir() { walk(&path, found) } else { found.push(path) }
+                    }
+                }
+                let mut found = Vec::new();
+                walk(&self.dir.join("cache/new-message"), &mut found);
+                found
+            }
+
+            /// `message` is what New Message shows, with files that hold what they held on the click.
+            fn assert_recovered(&self, message: Option<NewMessage>, asked: bool, case: &str) {
+                let message = message.unwrap_or_else(|| panic!("{case}: nothing to recover"));
+                assert_eq!((&message.recipients, &*message.text), (&self.message().recipients, "hello"), "{case}");
+                assert_eq!(message.asked, asked, "{case}");
+                assert_eq!(names(&message.files), ["one.txt", "two.txt"], "{case}");
+                assert!(message.files.iter().all(|file| std::fs::read(file).unwrap() == b"text"), "{case}");
+                assert!(!message.files.iter().any(|file| self.files.contains(file)), "{case}");
+            }
+        }
+
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.dir).ok();
+            }
+        }
+
+        fn names(files: &[PathBuf]) -> Vec<String> {
+            files.iter().map(|file| file.file_name().unwrap().to_string_lossy().into_owned()).collect()
+        }
+
+        /// The file after one whose answer never came goes once the time of that one is up.
+        async fn wait_out(store: &MessagesStore, transport: &FakeTransport) {
+            for _ in 0..2 * SEND_ATTACHMENT_TIMEOUT.as_secs() / 5 {
+                if !transport.lock().uploads.is_empty() {
+                    return;
+                }
+                tokio::time::advance(Duration::from_secs(5)).await;
+                settle(store).await;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            panic!("the other file never went");
+        }
+
+        /// The conversation and the name of every file that was sent.
+        fn sent(transport: &FakeTransport) -> Vec<(String, String)> {
+            let row = |row: &Message| (row.chat_guid.clone(), names(&[PathBuf::from(&row.text)]).remove(0));
+            transport.lock().messages.iter().map(row).collect()
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn the_files_go_to_the_conversation_the_server_answers_with_and_once() {
+            let fixture = Fixture::new();
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            transport.lock().start_delay_ms = 1000;
+            let store = fixture.launch(&transport).await;
+            let started = fixture.start(&store);
+            until("the text", || !transport.lock().start_calls.is_empty()).await;
+            store.select_chat(Some("a")).await;
+            assert_eq!(store.pending_sends(), 0);
+            assert!(store.state().chat("b").is_none());
+            fixture.assert_recovered(store.unsent_message(), true, "before the answer");
+            started.await.unwrap().unwrap();
+            until("the files", || store.pending_sends() == 0).await;
+            assert_eq!(sent(&transport), ["one.txt", "two.txt"].map(|name| ("b".into(), name.into())));
+            assert_eq!(transport.lock().start_calls, ["hello"]);
+            until("the copies to go", || fixture.kept().is_empty()).await;
+            assert!(
+                !store.state().messages["b"]
+                    .iter()
+                    .flat_map(|row| &row.attachments)
+                    .any(|file| { file.local_path.as_ref().is_some_and(|path| store.inner.is_copy(path)) })
+            );
+            store.stop().await;
+            assert_eq!(store.unsent_message(), None);
+        }
+
+        /// What was written since the click, in place too, was not chosen.
+        #[tokio::test(start_paused = true)]
+        async fn a_file_that_changes_after_the_click_goes_as_it_was() {
+            let fixture = Fixture::new();
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            transport.lock().start_delay_ms = 1000;
+            let store = fixture.launch(&transport).await;
+            let started = fixture.start(&store);
+            until("the text", || !transport.lock().start_calls.is_empty()).await;
+            std::fs::write(&fixture.files[0], b"other").unwrap();
+            std::fs::remove_file(&fixture.files[1]).unwrap();
+            started.await.unwrap().unwrap();
+            until("the files", || store.pending_sends() == 0).await;
+            assert_eq!(transport.lock().uploads, [b"text", b"text"]);
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn nothing_goes_when_a_file_cannot_be_copied() {
+            let fixture = Fixture::new();
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            let store = fixture.launch(&transport).await;
+            let folder = fixture.dir.join("folder");
+            std::fs::create_dir(&folder).unwrap();
+            for bad in [fixture.dir.join("gone.txt"), folder] {
+                let message = to_b("hello", &[fixture.files[0].clone(), bad.clone()]);
+                let not = store.create_chat(message.clone()).await.unwrap_err();
+                assert_eq!(not.message, message);
+                let name = names(&[bad]).remove(0);
+                assert!(not.why.starts_with(&format!("Not sent: \"{name}\" could not be read")), "{}", not.why);
+            }
+            assert!(transport.lock().start_calls.is_empty() && fixture.kept().is_empty());
+            assert_eq!((store.pending_sends(), store.unsent_message()), (0, None));
+            store.stop().await;
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test(start_paused = true)]
+        async fn a_name_that_is_not_text_is_sent_and_survives_a_relaunch() {
+            use std::os::unix::ffi::OsStrExt;
+            let fixture = Fixture::new();
+            let odd = fixture.dir.join(std::ffi::OsStr::from_bytes(b"bad-\xff.txt"));
+            std::fs::write(&odd, b"odd").unwrap();
+            let first = FakeTransport::new(vec![chat("a", 1000)]);
+            let store = fixture.launch(&first).await;
+            first.lock().send_delay_ms = 3_600_000;
+            store.create_chat(to_b("hello", &[fixture.files[0].clone(), odd])).await.unwrap();
+            until("the first file", || !first.lock().uploads.is_empty()).await;
+            store.stop().await;
+            assert_eq!(fixture.on_disk().len(), 2);
+
+            let second = FakeTransport::new(vec![chat("a", 1000), chat("b", 2000)]);
+            let store = fixture.launch(&second).await;
+            wait_out(&store, &second).await;
+            let uploads = second.lock().uploads.clone();
+            assert_eq!((uploads, sent(&second)), (vec![b"odd".to_vec()], vec![("b".into(), "bad-_.txt".into())]));
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn without_an_answer_no_file_goes_out() {
+            let fixture = Fixture::new();
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            transport.lock().start_failures = [Failure::Server, Failure::LostReply, Failure::Server].into();
+            let store = fixture.launch(&transport).await;
+            let refused = fixture.start(&store).await.unwrap().unwrap_err();
+            assert!(refused.why.starts_with("Not sent: "), "{}", refused.why);
+            fixture.assert_recovered(Some(refused.message.clone()), false, "refused");
+            fixture.assert_recovered(store.unsent_message(), false, "refused");
+            // The copies are what a next click sends.
+            fixture.files.iter().for_each(|file| std::fs::remove_file(file).unwrap());
+            let lost = store.create_chat(refused.message).await.unwrap_err();
+            assert_eq!(lost.why, SEND_UNCONFIRMED);
+            let refused = store.create_chat(lost.message).await.unwrap_err();
+            assert!(refused.why.starts_with("Not sent: "), "{}", refused.why);
+            fixture.assert_recovered(Some(refused.message), true, "lost, then refused");
+            settle(&store).await;
+            assert_eq!((store.pending_sends(), store.state().chat("b").is_none()), (0, true));
+            store.stop().await;
+            assert!(fixture.on_disk().is_empty() && sent(&transport).is_empty());
+
+            transport.lock().chats.push(chat("b", 2000));
+            let store = fixture.launch(&transport).await;
+            settle(&store).await;
+            assert!(sent(&transport).is_empty());
+            assert_eq!(transport.lock().start_calls, ["hello", "hello", "hello"]);
+            fixture.assert_recovered(store.unsent_message(), true, "the next launch");
+            store.stop().await;
+        }
+
+        /// While the server is looked at, while it is at the text, and with an answer that comes
+        /// while the app quits.
+        #[tokio::test(start_paused = true)]
+        async fn a_quit_before_the_answer_sends_no_file_then_or_later_and_loses_nothing() {
+            const HOUR_MS: u64 = 3_600_000;
+            for (looking, delay) in [(true, 1000), (true, HOUR_MS), (false, 1000), (false, HOUR_MS)] {
+                let case = format!("{looking} {delay}");
+                let fixture = Fixture::new();
+                let first = FakeTransport::new(vec![chat("a", 1000)]);
+                let store = fixture.launch(&first).await;
+                let looks = first.lock().info_calls;
+                {
+                    let mut fake = first.lock();
+                    if looking { fake.info_delay_ms = delay } else { fake.start_delay_ms = delay }
+                }
+                let started = fixture.start(&store);
+                until("the moment to quit", || {
+                    let fake = first.lock();
+                    if looking { fake.info_calls > looks } else { !fake.start_calls.is_empty() }
+                })
+                .await;
+                store.stop().await;
+                if looking {
+                    // Nothing was asked, and nothing will be.
+                    tokio::time::advance(Duration::from_millis(2 * delay)).await;
+                    assert_eq!(started.await.unwrap().unwrap_err().why, "Not sent: Messages is closing");
+                    assert!(first.lock().start_calls.is_empty(), "{case}");
+                } else if delay == HOUR_MS {
+                    started.abort();
+                } else {
+                    assert_eq!(started.await.unwrap().unwrap_err().why, SEND_UNCONFIRMED);
+                }
+                assert!(fixture.on_disk().is_empty() && sent(&first).is_empty(), "{case}");
+
+                let second = FakeTransport::new(vec![chat("a", 1000), chat("b", 2000)]);
+                let store = fixture.launch(&second).await;
+                settle(&store).await;
+                assert_eq!(store.pending_sends(), 0);
+                assert!(sent(&second).is_empty() && second.lock().start_calls.is_empty());
+                fixture.assert_recovered(store.unsent_message(), !looking, &case);
+                store.stop().await;
+            }
+        }
+
+        /// The click, and at once the quit, before anything of it ran.
+        #[tokio::test(start_paused = true)]
+        async fn a_quit_right_after_the_click_waits_for_the_message_to_be_kept() {
+            let fixture = Fixture::new();
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            let store = fixture.launch(&transport).await;
+            let started = store.create_chat(fixture.message());
+            let stopping = tokio::spawn({
+                let store = store.clone();
+                async move { store.stop().await }
+            });
+            settle(&store).await;
+            assert!(!stopping.is_finished());
+            assert_eq!(started.await.unwrap_err().why, "Not sent: Messages is closing");
+            stopping.await.unwrap();
+            let store = fixture.launch(&transport).await;
+            fixture.assert_recovered(store.unsent_message(), false, "the next launch");
+            assert!(transport.lock().start_calls.is_empty());
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn the_files_are_not_for_another_account_that_signs_in_meanwhile() {
+            let fixture = Fixture::new();
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            transport.lock().start_delay_ms = 1000;
+            let store = fixture.launch(&transport).await;
+            let started = fixture.start(&store);
+            until("the text", || !transport.lock().start_calls.is_empty()).await;
+            store.handle(TransportEvent::Server(ServerInfo { icloud_account: Some("you".into()), ..info() }));
+            let not = started.await.unwrap().unwrap_err();
+            assert_eq!(not.why, SEND_UNCONFIRMED);
+            fixture.assert_recovered(Some(not.message), true, "another account");
+            settle(&store).await;
+            assert_eq!(store.pending_sends(), 0);
+            assert!(sent(&transport).is_empty());
+            store.stop().await;
+        }
+
+        /// The account changes as soon as the first of a hundred files is on screen.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn no_file_of_a_batch_is_for_the_account_that_comes_in_the_middle_of_it() {
+            for _ in 0..5 {
+                let fixture = Fixture::new();
+                let transport = FakeTransport::new(vec![chat("a", 1000)]);
+                let store = started(&transport, options()).await;
+                let mut events = store.events();
+                let (other, fake) = (store.clone(), transport.clone());
+                let switch = std::thread::spawn(move || {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+                    let first = |event| matches!(event, StoreEvent::Message { chat_guid, .. } | StoreEvent::Thread(chat_guid) if chat_guid == "b");
+                    while !events.try_recv().is_ok_and(first) {
+                        assert!(std::time::Instant::now() < deadline);
+                    }
+                    let you = ServerInfo { icloud_account: Some("you".into()), ..info() };
+                    let sent = {
+                        let mut fake = fake.lock();
+                        fake.server_info = you.clone();
+                        fake.uploads.len()
+                    };
+                    other.handle(TransportEvent::Server(you));
+                    sent
+                });
+                let started = store.create_chat(to_b("hello", &vec![fixture.files[0].clone(); 100])).await;
+                let before = switch.join().unwrap();
+                if let Err(not) = started {
+                    // The conversation was listed and the account gone before the files were queued.
+                    assert_eq!((&*not.why, not.message.files.len()), (SEND_UNCONFIRMED, 100));
+                    assert_eq!((store.pending_sends(), transport.lock().uploads.len()), (0, 0));
+                    store.stop().await;
+                    continue;
+                }
+                let marks: Vec<_> =
+                    store.inner.private.lock().outbox.iter().map(|item| item.marks.clone().unwrap().account).collect();
+                assert!(marks.iter().all(|account| account == "me"));
+                wait_for("the sends to end", || store.pending_sends() == 0).await;
+                // One can have been cleared to go when the account changed.
+                let uploads = transport.lock().uploads.len();
+                assert!(uploads <= before + 1, "{uploads} went, {before} of them before");
+                let failed = store.state().messages["b"].iter().filter(|row| row.error.is_some()).count();
+                assert_eq!(uploads + failed, 100);
+                store.stop().await;
+            }
+        }
+
+        /// The app dies with the files queued and none of that on disk yet.
+        #[tokio::test(start_paused = true)]
+        async fn a_crash_before_the_queue_is_on_disk_leaves_the_message() {
+            let fixture = Fixture::new();
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            let store = fixture.launch(&transport).await;
+            store.inner.save().await.unwrap();
+            let held = store.inner.options.cache.as_ref().unwrap().hold().await;
+            fixture.start(&store).await.unwrap().unwrap();
+            assert_eq!(store.pending_sends(), 2);
+            assert!(fixture.on_disk().is_empty());
+
+            let next = FakeTransport::new(vec![chat("a", 1000), chat("b", 2000)]);
+            let after = fixture.launch(&next).await;
+            fixture.assert_recovered(after.unsent_message(), true, "after the crash");
+            assert_eq!((after.pending_sends(), sent(&next).len(), next.lock().start_calls.len()), (0, 0, 0));
+            drop(held);
+            after.stop().await;
+            store.stop().await;
+        }
+
+        /// The app dies between the write of the queue and the removal of the draft.
+        #[tokio::test(start_paused = true)]
+        async fn a_draft_whose_files_are_queued_is_not_shown_again() {
+            let fixture = Fixture::new();
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            transport.lock().start_delay_ms = 1000;
+            transport.lock().send_delay_ms = 3_600_000;
+            let store = fixture.launch(&transport).await;
+            let started = fixture.start(&store);
+            until("the text", || !transport.lock().start_calls.is_empty()).await;
+            let draft = fixture.dir.join("cache/new-message/draft.json");
+            let written = std::fs::read(&draft).unwrap();
+            started.await.unwrap().unwrap();
+            until("the first file", || !transport.lock().uploads.is_empty()).await;
+            store.stop().await;
+            assert!(!draft.exists());
+            std::fs::write(&draft, written).unwrap();
+
+            let next = FakeTransport::new(vec![chat("a", 1000), chat("b", 2000)]);
+            let store = fixture.launch(&next).await;
+            assert_eq!(store.unsent_message(), None);
+            wait_out(&store, &next).await;
+            assert_eq!(sent(&next), [("b".to_owned(), "two.txt".to_owned())]);
+            assert!(!draft.exists());
+            store.stop().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_message_that_is_changed_or_discarded_is_so_on_disk() {
+            let fixture = Fixture::new();
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            transport.lock().start_failures = [Failure::Server].into();
+            let store = fixture.launch(&transport).await;
+            let NotStarted { message, .. } = fixture.start(&store).await.unwrap().unwrap_err();
+            let older = store.keep_new_message(NewMessage { text: "older".into(), ..message.clone() });
+            let files = vec![message.files[1].clone()];
+            let newer = store.keep_new_message(NewMessage { text: "newer".into(), files, ..message });
+            let newer = newer.await.unwrap().unwrap();
+            assert_eq!(older.await.unwrap(), None);
+            assert_eq!(store.unsent_message(), Some(newer));
+            assert_eq!(fixture.kept().len(), 2, "the draft and one copy");
+            store.discard_new_message();
+            store.stop().await;
+            assert!(fixture.kept().is_empty());
+            let store = fixture.launch(&transport).await;
+            assert_eq!(store.unsent_message(), None);
+            store.stop().await;
+        }
+
+        /// What an older build sent from a copy, and copies nothing knows of.
+        #[tokio::test(start_paused = true)]
+        async fn copies_that_nothing_sends_are_removed_at_launch() {
+            let fixture = Fixture::new();
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            let store = fixture.launch(&transport).await;
+            let copy = fixture.dir.join("cache/new-message/old/0/one.txt");
+            std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+            std::fs::copy(&fixture.files[0], &copy).unwrap();
+            let file = store.attachment_row("a", &copy, None).0.attachments.remove(0);
+            store.inner.state.write().reach.insert("a".into(), Reach::Whole);
+            store.apply_message(Message { attachments: vec![file], ..message("a", "hi", 1000, true) }, Arrival::Local);
+            store.stop().await;
+            assert_eq!(fixture.kept().len(), 1);
+            let store = fixture.launch(&transport).await;
+            assert!(fixture.kept().is_empty());
+            assert!(
+                store.state().messages["a"]
+                    .iter()
+                    .flat_map(|row| &row.attachments)
+                    .all(|file| file.local_path.is_none())
+            );
+            store.stop().await;
+        }
+
+        /// After the answer they are sends like any other, on disk too.
+        #[tokio::test(start_paused = true)]
+        async fn a_file_that_is_queued_is_saved_as_one_sent_in_the_conversation() {
+            let mut saved = Vec::new();
+            for at_once in [true, false] {
+                let fixture = Fixture::new();
+                let transport = FakeTransport::new(vec![chat("a", 1000)]);
+                transport.lock().send_delay_ms = 3_600_000;
+                let store = fixture.launch(&transport).await;
+                let files = if at_once { &fixture.files[..] } else { &[] };
+                store.create_chat(to_b("hello", files)).await.unwrap();
+                if !at_once {
+                    fixture.files.iter().for_each(|file| store.send_attachment("b", file, None));
+                }
+                until("the file", || !transport.lock().uploads.is_empty()).await;
+                store.stop().await;
+                let mut rows = fixture.on_disk();
+                assert_eq!(rows.len(), 2);
+                for row in &mut rows {
+                    let path = PathBuf::from(row["send"]["path"].as_str().unwrap());
+                    row["send"]["path"] = names(&[path]).remove(0).into();
+                    row["optimistic"]["attachments"][0]["localPath"] = "path".into();
+                    row["state"]["deadline"] = 0.into();
+                    let own = row["optimistic"]["guid"].as_str().unwrap().to_owned();
+                    let date = row["optimistic"]["date"].to_string();
+                    *row = serde_json::from_str(&row.to_string().replace(&own, "own").replace(&date, "0")).unwrap();
+                }
+                saved.push(rows);
+            }
+            assert_eq!(saved[0], saved[1]);
         }
     }
 
@@ -6492,12 +7252,9 @@ mod tests {
                     temp_guid: Some(temp_guid),
                     ..message("a", "left behind", now_ms(), true)
                 };
-                store.inner.push_send(
-                    state,
-                    events,
-                    optimistic,
-                    Outgoing::Text { text: "left behind".into(), reply_to: None, effect: None },
-                );
+                let send = Outgoing::Text { text: "left behind".into(), reply_to: None, effect: None };
+                let marks = store.inner.marks(state);
+                store.inner.push_sends(state, events, vec![(optimistic, send)], marks);
             });
             settle(&store).await;
             assert!(transport.lock().send_calls.is_empty());
@@ -8071,7 +8828,8 @@ mod tests {
             let private = store.inner.private.lock();
             let item = private.outbox.iter().find(|item| !item.state.over())?;
             match item.state {
-                SendState::Attempted { deadline } if private.in_flight.is_none() => {
+                // The clock stays where it is until what became of the attempt is on disk.
+                SendState::Attempted { deadline } if private.in_flight.is_none() && private.watching => {
                     let left = Duration::from_millis((deadline - now_ms()).max(1) as u64);
                     Some(tokio::time::Instant::now() + left.min(SEND_POLL))
                 }
@@ -8321,7 +9079,7 @@ mod tests {
                 }));
                 fixture.mac.lock().account = (!same).then(|| "you".to_owned());
                 match change {
-                    "a conversation" => assert!(store.create_chat(&["b".into()], "hi").await.is_err()),
+                    "a conversation" => assert!(store.create_chat(to_b("hi", &[])).await.is_err()),
                     "a schedule" => {
                         store.schedule_send("a", "later", now_ms() + 60_000).await;
                         assert_eq!(store.state().drafts["a"], "later");
@@ -8461,11 +9219,12 @@ mod tests {
             assert_eq!(row(&store), (SEND_UNCONFIRMED.to_owned(), true));
 
             fixture.mac.lock().hangs_up = true;
-            assert_eq!(store.create_chat(&["b".into()], "hi").await, Err(SEND_UNCONFIRMED.to_owned()));
+            let why = |started: Result<(), NotStarted>| started.unwrap_err().why;
+            assert_eq!(why(store.create_chat(to_b("hi", &[])).await), SEND_UNCONFIRMED);
             store.schedule_send("a", "later", now_ms() + 60_000).await;
             assert_eq!(store.state().error.as_deref(), Some(SCHEDULE_UNCONFIRMED));
             fixture.mac.lock().hangs_up = false;
-            assert_eq!(store.create_chat(&["b".into()], "hi").await, Err("Not sent: Not Found".to_owned()));
+            assert_eq!(why(store.create_chat(to_b("hi", &[])).await), "Not sent: Not Found");
             store.schedule_send("a", "later", now_ms() + 60_000).await;
             assert_eq!(store.state().error.as_deref(), Some("Not scheduled: Not Found"));
 

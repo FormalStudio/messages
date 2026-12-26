@@ -105,6 +105,11 @@ pub struct Root {
     info_open: bool,
     focus_search: bool,
     pub(crate) new_chat: Option<Entity<new_chat::NewChat>>,
+    /// The new message that was sent and did not start a conversation yet, on screen or not. It
+    /// is what New Message shows until it did, or is cancelled.
+    pub(crate) unstarted: Option<Entity<new_chat::NewChat>>,
+    /// Whether what the run before left unsent was asked for.
+    looked_for_unsent: bool,
     switcher: switcher::Switcher,
     toast: Option<(String, SharedString)>,
     toast_epoch: u64,
@@ -145,6 +150,8 @@ impl Root {
             info_open: false,
             focus_search: false,
             new_chat: None,
+            unstarted: None,
+            looked_for_unsent: false,
             switcher: switcher::Switcher::default(),
             toast: None,
             toast_epoch: 0,
@@ -275,7 +282,8 @@ impl Root {
     }
 
     pub fn start_new_chat(&mut self, cx: &mut Context<Self>) {
-        if crate::ui::look(cx) == Look::Adwaita && (self.new_chat.is_some() || self.store().is_none()) {
+        let Some(store) = self.store().cloned() else { return };
+        if crate::ui::look(cx) == Look::Adwaita && self.new_chat.is_some() {
             return;
         }
         let refused = self.store().and_then(|store| {
@@ -287,7 +295,36 @@ impl Root {
         }
         self.set_info(false, cx);
         let root = cx.weak_entity();
-        self.new_chat = Some(cx.new(|cx| new_chat::NewChat::new(root, cx)));
+        // After the first look, whatever is on disk is from this run and in `unstarted`.
+        if !std::mem::replace(&mut self.looked_for_unsent, true)
+            && self.unstarted.is_none()
+            && let Some(message) = store.unsent_message()
+        {
+            let root = root.clone();
+            self.unstarted = Some(cx.new(|cx| new_chat::NewChat::again(root, message, cx)));
+        }
+        self.new_chat = self.unstarted.clone().or_else(|| Some(cx.new(|cx| new_chat::NewChat::new(root, cx))));
+        cx.notify();
+    }
+
+    /// Throws the new message away, unless it is on its way.
+    pub fn cancel_new_chat(&mut self, cx: &mut Context<Self>) {
+        let written = self.unstarted.as_ref().or(self.new_chat.as_ref());
+        if written.is_some_and(|new_chat| new_chat.read(cx).busy) {
+            return;
+        }
+        if self.unstarted.take().is_some()
+            && let Some(store) = self.store()
+        {
+            store.discard_new_message();
+        }
+        self.close_new_chat(cx);
+    }
+
+    /// `started` has its conversation. A message that was begun since stays.
+    pub fn finish_new_chat(&mut self, started: &Entity<new_chat::NewChat>, cx: &mut Context<Self>) {
+        self.unstarted.take_if(|unstarted| unstarted == started);
+        self.new_chat.take_if(|shown| shown == started);
         cx.notify();
     }
 
@@ -325,7 +362,7 @@ impl Root {
     /// Files dropped on the window or picked: staged in the composer of the open chat.
     pub fn attach_files(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
         if let Some(new_chat) = &self.new_chat {
-            new_chat.update(cx, |new_chat, cx| new_chat.refuse_attachments(cx));
+            new_chat.update(cx, |new_chat, cx| new_chat.attach_files(paths, cx));
             return;
         }
         let Some(chat) = self.selected() else {
@@ -1042,11 +1079,14 @@ impl Render for Root {
                             .leading(primary_menu())
                     };
                 }
-                if self.new_chat.is_some() {
+                if let Some(new_chat) = &self.new_chat {
                     bar = bar.centered_item(label("New Message").font_weight(FontWeight::BOLD));
-                    if !compact {
-                        bar = bar.item(button("new-chat-cancel", "Cancel").on_click(|_, _, cx| {
-                            with_root(cx, |root, cx| root.close_new_chat(cx));
+                    // Back leaves one that was never sent, and keeps one that was.
+                    if !compact || self.unstarted.is_some() {
+                        let new_chat = new_chat.read(cx);
+                        let cancel = button("new-chat-cancel", new_chat.cancel_label()).disabled(new_chat.busy);
+                        bar = bar.item(cancel.on_click(|_, _, cx| {
+                            with_root(cx, |root, cx| root.cancel_new_chat(cx));
                         }));
                     }
                 }

@@ -22,6 +22,7 @@ pub mod image;
 mod locks;
 pub mod media;
 pub mod model;
+mod new_message;
 pub mod notify;
 pub mod open;
 pub mod petrel;
@@ -29,12 +30,13 @@ pub mod private;
 pub mod process;
 pub mod search;
 pub mod store;
-#[cfg(test)]
-mod testing;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod transport;
 #[cfg(windows)]
 pub mod windows;
 
 pub use model::*;
+pub use new_message::{NewMessage, NotStarted, Recipient};
 pub use store::{AppState, MessagesStore, StoreEvent, StoreOptions};
 pub use transport::{ConnectionStatus, DownloadProgress, Transport, TransportError, TransportEvent};
