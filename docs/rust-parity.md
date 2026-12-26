@@ -233,7 +233,6 @@ for core items and `apps/desktop/src/ui/` for UI items at that commit
 ### Clipboard, open, audio
 - [x] Paste files or an image from the clipboard (Wayland wl-paste, X11 xclip, macOS osascript, Windows PowerShell) into the attachment cache (clipboard.ts:369-432)
 - [x] `text/uri-list` parsed to existing file paths (clipboard.ts:338-346)
-- [x] Rust only: also `x-special/gnome-copied-files`; each file once, never one on another computer; three seconds for an answer
 - [x] Copy text (clipboard.ts:440-455)
 - [x] Copy image as PNG bitmap on Linux (JPEG re-encoded once to `clip-<name>.png`), bitmap plus file on macOS and Windows, other files as a file (clipboard.ts:457-523)
 - [x] Open URLs and files with xdg-open, open, or the Windows protocol handler (open.ts:1-15)
@@ -353,7 +352,7 @@ for core items and `apps/desktop/src/ui/` for UI items at that commit
 - [x] Draft placeholder "iMessage" (or "Add someone first"), 1 to 6 rows (new-chat.tsx:255-257)
 - [x] Send enabled with a draft and at least one recipient, else dimmed to 0.5 (new-chat.tsx:106, 275-278)
 - [x] Sending creates the chat and closes the screen; failure keeps it open (new-chat.tsx:94-104)
-- [x] Rust only: takes pasted, dropped and opened files, kept in the outbox with the text before the conversation starts, and sent once it has
+- [x] Rust only: takes pasted pictures and dropped and opened files, kept in the outbox with the text before the conversation starts, and sent once it has
 
 ### Scheduled sends UI
 - [x] Row with clock icon, text, "Sends at <time>" (scheduled.tsx:27-31)
@@ -461,7 +460,6 @@ for core items and `apps/desktop/src/ui/` for UI items at that commit
 - [x] Path field "Path to a file, for example ~/Pictures/photo.jpg", `~` expands, "Add file" and "Cancel" (composer.tsx:203-208, 267-269)
 - [x] Staged attachments: 56 px thumbnails for images, chips for files, each removable (composer.tsx:58-79, 272-279)
 - [x] Rust only: a pasted image is written to the attachment cache when it is pasted; the draft cannot be sent while one is being written or failed, nor while the clipboard is read or the file picker is open
-- [x] Rust only: a paste is one read of the clipboard. Another copy made before it is done attaches nothing and says so. Keys typed meanwhile are held and go behind it, Return too
 - [x] Rust only: at most 100 attachments in a message, and no folders; what is left out is said
 - [x] Rust only: a file opened or dropped while no conversation is open is refused with a message
 - [x] "Nothing to attach on the clipboard" for 2.5 s (composer.tsx:129, 147-151, 222)

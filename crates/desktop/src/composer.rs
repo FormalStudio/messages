@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use messages_core::clipboard::CopiedFiles;
 use messages_core::conversations::{conversation_guid, conversation_messages};
 use messages_core::format::{format_scheduled_for, parse_schedule_time};
 use messages_core::gifs::{Gif, KlipyClient, download_gif, favorite_gifs};
@@ -18,7 +17,6 @@ use nd::prelude::*;
 
 use crate::actions::*;
 use crate::bridge::{self, Bridge, Topic};
-use crate::paste::{self, Offer};
 use crate::ui;
 
 const GIF_CELL: f32 = 84.;
@@ -41,10 +39,7 @@ const EFFECTS: [(&str, &str); 13] = [
     ("celebration", "Celebration"),
 ];
 
-actions!(
-    composer,
-    [EditLast, Paste, PasteAttachments, ChooseFiles, ShowGifs, ShowEffects, ShowSendLater, AttachByPath]
-);
+actions!(composer, [EditLast, PasteAttachments, ChooseFiles, ShowGifs, ShowEffects, ShowSendLater, AttachByPath]);
 
 pub const CONTEXT: &str = "Composer";
 
@@ -54,16 +49,11 @@ const NEW_CHAT: &str = "new";
 /// How many attachments one message takes.
 const MAX_FILES: usize = 100;
 
-const CLIPBOARD_CHANGED: &str = "Not attached: the clipboard changed during the paste";
-
 pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("up", EditLast, Some(CONTEXT)),
         KeyBinding::new("secondary-shift-v", PasteAttachments, Some(CONTEXT)),
     ]);
-    // AppKit's field takes copied files itself.
-    #[cfg(not(target_os = "macos"))]
-    cx.bind_keys([KeyBinding::new("ctrl-v", Paste, Some(CONTEXT))]);
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -84,54 +74,16 @@ struct GifState {
     items: Vec<Gif>,
 }
 
-/// A paste that is not done.
-struct Pasting {
-    id: u64,
-    /// The conversation it was pasted in.
-    chat: String,
-    /// Whether only files and pictures were asked for.
-    attach: bool,
-    /// Stands in the draft for the files that are looked for.
-    chip: Option<SharedString>,
-    /// What was typed behind it before another conversation was opened.
-    left: Option<String>,
-}
-
-/// Says what of a batch of files was not attached.
-fn left_out(folders: usize, over: usize, copied: &CopiedFiles) -> Option<String> {
-    let count = |n: usize, one: &str, more: &str| match n {
+/// Says what of a batch was not attached.
+fn left_out(folders: usize, over: usize) -> Option<String> {
+    let count = |n: usize, one: &str| match n {
         0 => None,
         1 => Some(format!("1 {one}")),
-        n => Some(format!("{n} {more}")),
+        n => Some(format!("{n} {one}s")),
     };
-    let parts: Vec<String> = [
-        count(folders, "folder", "folders"),
-        count(copied.missing, "file that is gone", "files that are gone"),
-        count(copied.elsewhere, "file on another computer", "files on another computer"),
-        count(over, "file", "files").map(|files| format!("{files} over the {MAX_FILES} that go in one message")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    let over = count(over, "file").map(|files| format!("{files} over the {MAX_FILES} that go in one message"));
+    let parts: Vec<String> = count(folders, "folder").into_iter().chain(over).collect();
     (!parts.is_empty()).then(|| format!("Not attached: {}", parts.join(", ")))
-}
-
-/// Looks for the files on the clipboard, and with `attach` for a picture, kept in `dir`. None when
-/// the files are others than `text` names.
-async fn look(text: Option<String>, attach: bool, dir: PathBuf) -> std::io::Result<Option<CopiedFiles>> {
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        messages_core::clipboard::copied_files(text, attach.then_some(dir)).await
-    }
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        let _ = text;
-        if attach {
-            messages_core::clipboard::clipboard_attachments(dir).await.map(Some)
-        } else {
-            Ok(Some(CopiedFiles::default()))
-        }
-    }
 }
 
 pub struct Composer {
@@ -159,15 +111,8 @@ pub struct Composer {
     clipboard_notice: bool,
     gif: GifState,
     klipy: Option<Arc<KlipyClient>>,
-    pastes: Vec<Pasting>,
     /// The field takes focus once the conversation, reply or edit it is for changes.
     focus_for: Option<(String, Option<String>, Option<String>)>,
-}
-
-impl Drop for Composer {
-    fn drop(&mut self) {
-        self.pastes.iter().for_each(|pasting| drop(paste::typed(pasting.id)));
-    }
 }
 
 impl Composer {
@@ -193,7 +138,6 @@ impl Composer {
             clipboard_notice: false,
             gif: GifState::default(),
             klipy: None,
-            pastes: Vec::new(),
             focus_for: None,
         }
     }
@@ -245,9 +189,6 @@ impl Composer {
     /// Attachments stay with the conversation they were attached in, whichever of its chats
     /// `conversation` says that goes by now.
     fn switch_draft(&mut self, to: Option<String>, conversation: impl Fn(&str) -> String) {
-        for pasting in self.pastes.iter_mut().filter(|pasting| self.chat.as_ref() == Some(&pasting.chat)) {
-            pasting.left.get_or_insert_default().push_str(&paste::typed(pasting.id));
-        }
         let mut left = std::mem::take(&mut self.draft);
         left.text = SharedString::default();
         if let Some(chat) = std::mem::replace(&mut self.chat, to).filter(|_| !left.attachments.is_empty()) {
@@ -282,13 +223,13 @@ impl Composer {
         if matches!(event, ComposerEvent::Files(_)) && !cfg!(target_os = "macos") {
             return;
         }
-        if matches!(event, ComposerEvent::Files(_) | ComposerEvent::Images(_)) && !self.takes_files(cx) {
+        if let ComposerEvent::Files(_) | ComposerEvent::Images(_) = event {
+            if let Some(chat) = self.chat.clone() {
+                self.attach(&chat, event.clone(), cx);
+            }
             return;
         }
         self.draft.apply(event);
-        if let ComposerEvent::Images(_) = event {
-            self.save_pasted(cx);
-        }
         if let ComposerEvent::Edited(text) = event
             && let (Some(store), Some(chat)) = (bridge::store(cx), self.chat.clone().filter(|chat| chat != NEW_CHAT))
             && text.as_ref() != self.last_draft
@@ -319,30 +260,38 @@ impl Composer {
     /// Stages `paths` in the draft of `chat`, where they were asked for, which need not be the
     /// open one any more.
     pub fn stage_files_in(&mut self, chat: &str, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        self.stage(chat, CopiedFiles { files: paths, ..CopiedFiles::default() }, cx);
+        self.attach(chat, ComposerEvent::Files(paths), cx);
     }
 
-    /// Whether all of `copied` was attached. Says what was not.
-    fn stage(&mut self, chat: &str, mut copied: CopiedFiles, cx: &mut Context<Self>) -> bool {
-        let Some(store) = bridge::store(cx) else { return false };
-        if !self.takes_files(cx) {
-            return false;
-        }
+    /// The one way for files and pictures into a draft. Says what was left out.
+    fn attach(&mut self, chat: &str, mut event: ComposerEvent, cx: &mut Context<Self>) {
+        let Some(store) = bridge::store(cx).filter(|_| self.takes_files(cx)) else { return };
         let Some(draft) = self.draft_of(chat, cx) else {
             store.report("Not attached: the conversation is gone".to_owned());
-            return false;
+            return;
         };
-        let all = copied.files.len();
-        copied.files.retain(|path| !path.is_dir());
-        let folders = all - copied.files.len();
-        let over = copied.files.len().saturating_sub(MAX_FILES.saturating_sub(draft.attachments.len()));
-        copied.files.truncate(copied.files.len() - over);
-        let left_out = left_out(folders, over, &copied);
-        draft.apply(&ComposerEvent::Files(copied.files));
+        // What still waits for the picker or the clipboard comes through here itself.
+        let there = draft.attachments.iter().filter(|a| a.path.is_some() || a.bytes.is_some()).count();
+        let room = MAX_FILES.saturating_sub(there);
+        let (mut folders, mut over) = (0, 0);
+        match &mut event {
+            ComposerEvent::Files(paths) => {
+                let all = paths.len();
+                paths.retain(|path| !path.is_dir());
+                folders = all - paths.len();
+                over = paths.len().saturating_sub(room);
+                paths.truncate(room);
+            }
+            ComposerEvent::Images(images) => {
+                over = images.len().saturating_sub(room);
+                images.truncate(room);
+            }
+            _ => {}
+        }
+        draft.apply(&event);
+        self.save_pasted(cx);
+        left_out(folders, over).into_iter().for_each(|why| store.report(why));
         cx.notify();
-        let whole = left_out.is_none();
-        left_out.into_iter().for_each(|why| store.report(why));
-        whole
     }
 
     /// The draft of `chat`, None when there is no such conversation any more.
@@ -373,9 +322,9 @@ impl Composer {
         id
     }
 
-    /// Stages `copied` in place of what [`Self::await_files`] put in the draft of `chat`, unless
-    /// that was removed meanwhile. Whether that is all of it.
-    fn files_arrived(&mut self, id: &SharedString, chat: &str, copied: CopiedFiles, cx: &mut Context<Self>) -> bool {
+    /// Stages `paths` in place of what [`Self::await_files`] put in the draft of `chat`, unless
+    /// that was removed meanwhile.
+    fn files_arrived(&mut self, id: &SharedString, chat: &str, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let mut waiting = false;
         for draft in std::iter::once(&mut self.draft).chain(self.staged.values_mut()) {
             draft.attachments.retain(|attachment| {
@@ -384,13 +333,15 @@ impl Composer {
             });
         }
         cx.notify();
-        !waiting || copied.is_empty() || self.stage(chat, copied, cx)
+        if waiting && !paths.is_empty() {
+            self.stage_files_in(chat, paths, cx);
+        }
     }
 
     fn send(&mut self, cx: &mut Context<Self>) {
         let (Some(store), Some(chat)) = (bridge::store(cx), self.chat.clone()) else { return };
         let editing = store.state().editing.get(&chat).cloned();
-        if self.pasting() || (editing.is_none() && !self.all_saved()) {
+        if editing.is_none() && !self.all_saved() {
             return;
         }
         let refused = {
@@ -422,15 +373,7 @@ impl Composer {
 
     /// Whether all of the draft is there, every attachment with its file; until then it does not go.
     pub fn all_saved(&self) -> bool {
-        !self.pasting() && self.files_saved()
-    }
-
-    pub fn files_saved(&self) -> bool {
         self.draft.attachments.iter().all(|attachment| attachment.path.is_some())
-    }
-
-    fn pasting(&self) -> bool {
-        self.pastes.iter().any(|pasting| self.chat.as_ref() == Some(&pasting.chat))
     }
 
     /// Writes what was just pasted to the attachment cache, where it is sent from. The drafts
@@ -462,20 +405,7 @@ impl Composer {
 
     /// Lets `area`, which holds the field, attach what is pasted in it.
     pub fn takes_pasted<E: InteractiveElement>(area: E, cx: &mut Context<Self>) -> E {
-        paste::watch(cx);
-        let area = area
-            .key_context(CONTEXT)
-            .on_action(cx.listener(|this, _: &PasteAttachments, _, cx| this.paste_attachments(cx)));
-        #[cfg(not(target_os = "macos"))]
-        let area = area.on_action(cx.listener(|this, _: &Paste, _, cx| {
-            // A field in one of the panels pastes for itself.
-            if this.popover == Popover::None {
-                this.paste(false, cx);
-            } else {
-                cx.propagate();
-            }
-        }));
-        area
+        area.key_context(CONTEXT).on_action(cx.listener(|this, _: &PasteAttachments, _, cx| this.paste_attachments(cx)))
     }
 
     /// What goes above the field `id`: the attachments that cannot go yet, and that the clipboard
@@ -559,135 +489,31 @@ impl Composer {
     }
 
     fn paste_attachments(&mut self, cx: &mut Context<Self>) {
-        if self.takes_files(cx) {
-            self.paste(true, cx);
-        }
-    }
-
-    /// Pastes what is on the clipboard now: attaches its files or its picture, or else, unless only
-    /// those were asked for, puts its text in the field.
-    fn paste(&mut self, attach: bool, cx: &mut Context<Self>) {
-        let Some(chat) = self.chat.clone().filter(|_| !self.pasting()) else { return };
-        let id = paste::hold();
-        let chip = attach.then(|| self.await_files(cx));
-        self.pastes.push(Pasting { id, chat, attach, chip, left: None });
-        let weak = cx.weak_entity();
-        paste::read(cx, move |offer, cx| {
-            weak.update(cx, |this, cx| this.offered(id, offer, cx));
+        let Some(chat) = self.chat.clone().filter(|_| self.takes_files(cx)) else { return };
+        let id = self.await_files(cx);
+        let pasted = messages_core::clipboard::clipboard_attachments(self.dir.clone());
+        crate::rt::spawn_for(cx.weak_entity(), pasted, move |this, pasted, cx| {
+            this.files_arrived(&id, &chat, pasted.as_ref().cloned().unwrap_or_default(), cx);
+            match pasted {
+                Ok(paths) if paths.is_empty() => {
+                    this.clipboard_notice = true;
+                    let weak = cx.weak_entity();
+                    crate::rt::after(std::time::Duration::from_millis(2500), move |cx| {
+                        weak.update(cx, |this, cx| {
+                            this.clipboard_notice = false;
+                            cx.notify();
+                        });
+                    });
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    if let Some(store) = bridge::store(cx) {
+                        store.report(format!("Not attached: the image could not be saved ({error})"));
+                    }
+                }
+            }
+            cx.notify();
         });
-        cx.notify();
-    }
-
-    fn offered(&mut self, id: u64, offer: Offer, cx: &mut Context<Self>) {
-        let Some(at) = self.pastes.iter().position(|pasting| pasting.id == id) else { return };
-        let (chat, attach) = (self.pastes[at].chat.clone(), self.pastes[at].attach);
-        if !offer.files.is_empty() {
-            let copied = CopiedFiles { files: offer.files, ..CopiedFiles::default() };
-            return self.pasted(id, None, copied, cx);
-        }
-        if !offer.images.is_empty() {
-            if self.takes_files(cx)
-                && let Some(draft) = self.draft_of(&chat, cx)
-            {
-                draft.apply(&ComposerEvent::Images(offer.images));
-                self.save_pasted(cx);
-            }
-            return self.pasted(id, None, CopiedFiles::default(), cx);
-        }
-        if !attach && offer.text.is_some() && offer.names().is_none() {
-            return self.pasted(id, offer.text, CopiedFiles::default(), cx);
-        }
-        // nd reads no list of files on Linux, so another process does. That is a second read, of
-        // whatever is on the clipboard by then: it counts only when it is what was pasted.
-        if self.pastes[at].chip.is_none() {
-            self.pastes[at].chip = Some(match self.chat.as_ref() == Some(&chat) {
-                true => self.await_files(cx),
-                false => SharedString::default(),
-            });
-        }
-        let found = look(offer.names().cloned(), attach, self.dir.clone());
-        crate::rt::spawn_for(cx.weak_entity(), found, move |_, found, cx| {
-            let weak = cx.weak_entity();
-            paste::read(cx, move |again, cx| {
-                weak.update(cx, |this, cx| this.compared(id, offer, again, found, cx));
-            });
-        });
-    }
-
-    fn compared(
-        &mut self,
-        id: u64,
-        offer: Offer,
-        again: Offer,
-        found: std::io::Result<Option<CopiedFiles>>,
-        cx: &mut Context<Self>,
-    ) {
-        let attach = self.pastes.iter().any(|pasting| pasting.id == id && pasting.attach);
-        let copied = match found {
-            Ok(Some(copied)) if again == offer => copied,
-            Err(error) if again == offer => {
-                return self.not_pasted(id, format!("Not attached: {error}"), cx);
-            }
-            _ => return self.not_pasted(id, CLIPBOARD_CHANGED.to_owned(), cx),
-        };
-        if !copied.is_empty() {
-            return self.pasted(id, None, copied, cx);
-        }
-        if attach {
-            self.clipboard_notice = true;
-            let weak = cx.weak_entity();
-            crate::rt::after(std::time::Duration::from_millis(2500), move |cx| {
-                weak.update(cx, |this, cx| {
-                    this.clipboard_notice = false;
-                    cx.notify();
-                });
-            });
-        }
-        self.pasted(id, offer.text.filter(|_| !attach), copied, cx);
-    }
-
-    /// Ends the paste `id` with nothing, and keeps the message here: it was to have what was pasted.
-    fn not_pasted(&mut self, id: u64, why: String, cx: &mut Context<Self>) {
-        bridge::store(cx).into_iter().for_each(|store| store.report(why.clone()));
-        self.end_paste(id, None, CopiedFiles::default(), false, cx);
-    }
-
-    fn pasted(&mut self, id: u64, text: Option<String>, copied: CopiedFiles, cx: &mut Context<Self>) {
-        self.end_paste(id, text, copied, true, cx);
-    }
-
-    fn end_paste(&mut self, id: u64, text: Option<String>, copied: CopiedFiles, sends: bool, cx: &mut Context<Self>) {
-        let Some(at) = self.pastes.iter().position(|pasting| pasting.id == id) else { return };
-        let Pasting { chat, chip, left, .. } = self.pastes.remove(at);
-        let whole = match chip.filter(|chip| !chip.is_empty()) {
-            Some(chip) => self.files_arrived(&chip, &chat, copied, cx),
-            None => copied.is_empty() || self.stage(&chat, copied, cx),
-        };
-        match left {
-            Some(left) => self.append(&chat, &(text.unwrap_or_default() + &left), cx),
-            None => {
-                let weak = cx.weak_entity();
-                paste::give(cx, id, text, sends && whole, move |text, cx| {
-                    weak.update(cx, |this, cx| this.append(&chat, &text, cx));
-                });
-            }
-        }
-        cx.notify();
-    }
-
-    /// Puts `text` behind the draft of `chat`, whose field is not where the keys go.
-    fn append(&mut self, chat: &str, text: &str, cx: &mut Context<Self>) {
-        if text.is_empty() {
-            return;
-        }
-        if self.chat.as_deref() == Some(chat) {
-            let text = format!("{}{text}", self.draft.text);
-            return self.change(&ComposerEvent::Edited(text.into()), cx);
-        }
-        let Some(store) = bridge::store(cx) else { return };
-        let chat = conversation_guid(&store.state().grouping, chat).to_owned();
-        let draft = store.state().drafts.get(&chat).cloned().unwrap_or_default();
-        store.set_draft(&chat, &(draft + text));
     }
 
     fn schedule_at(&mut self, at: i64, cx: &mut Context<Self>) {
@@ -928,8 +754,7 @@ impl Composer {
         let dialog = OpenDialog::file().multiple().title("Attach Files");
         let weak = cx.weak_entity();
         window.open_dialog(cx, dialog, move |paths, cx| {
-            let chosen = CopiedFiles { files: paths.unwrap_or_default(), ..CopiedFiles::default() };
-            weak.update(cx, |this, cx| this.files_arrived(&id, &chat, chosen, cx));
+            weak.update(cx, |this, cx| this.files_arrived(&id, &chat, paths.unwrap_or_default(), cx));
         });
     }
 
@@ -938,7 +763,6 @@ impl Composer {
         store.state().capabilities.scheduled_messages
             && !self.draft.text.trim().is_empty()
             && self.draft.attachments.is_empty()
-            && !self.pasting()
     }
 
     /// What the "+" offers in the open conversation: GIFs, effects, send later.
@@ -1219,7 +1043,7 @@ impl Render for Composer {
         });
 
         let (above, ready) = self.above_field("composer", cx);
-        let held = !is_editing && !self.files_saved();
+        let held = !is_editing && !self.all_saved();
 
         if self.popover == Popover::Schedule && !self.can_schedule(&store) {
             self.popover = Popover::None;
@@ -1567,174 +1391,47 @@ pub(crate) mod tests {
         assert_eq!(fixture.draft(), (String::new(), 0));
     }
 
-    /// What `wl-paste` answers in a test: a script of its own, with these types and this list.
-    #[cfg(target_os = "linux")]
-    fn clipboard(dir: &Path, types: &str, list: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        let bin = dir.join("bin");
-        let _ = std::fs::create_dir(&bin);
-        std::fs::write(bin.join("types"), types).unwrap();
-        std::fs::write(bin.join("list"), list).unwrap();
-        let script = "#!/bin/sh\ncd \"${0%/*}\"\n[ \"$1\" = --list-types ] && exec cat types\n\
-                      grep -qxF \"$2\" types && exec cat list\n";
-        std::fs::write(bin.join("wl-paste"), script).unwrap();
-        std::fs::set_permissions(bin.join("wl-paste"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    #[cfg(target_os = "linux")]
-    fn named(files: &[PathBuf]) -> [String; 2] {
-        let list = |before: &str| files.iter().map(|file| format!("{before}{}\n", file.display())).collect::<String>();
-        [list(""), list("file://")]
-    }
-
-    #[cfg(target_os = "linux")]
-    fn files_in(dir: &Path, names: &[&str]) -> Vec<PathBuf> {
-        let files: Vec<PathBuf> = names.iter().map(|name| dir.join(name)).collect();
+    /// Whichever way they come, and in whichever order.
+    #[test]
+    fn a_message_takes_a_hundred_attachments_and_no_folder() {
+        let Some(dir) = alone("a_message_takes_a_hundred_attachments_and_no_folder") else { return };
+        let files: Vec<PathBuf> = (0..MAX_FILES + 2).map(|n| dir.join(format!("{n}.txt"))).collect();
         files.iter().for_each(|file| std::fs::write(file, b"text").unwrap());
-        files
-    }
-
-    fn text(text: &str) -> Offer {
-        Offer { text: Some(text.to_owned()), ..Offer::default() }
-    }
-
-    impl Fixture {
-        /// A paste in the open conversation that is still being read.
-        fn paste(&mut self) -> u64 {
-            self.with(|composer, _| {
-                let (id, chat) = (paste::hold(), composer.chat.clone().unwrap());
-                composer.pastes.push(Pasting { id, chat, attach: false, chip: None, left: None });
-                id
-            })
-        }
-
-        fn pasted(&mut self) {
-            self.until("the paste", |fixture| fixture.with(|composer, _| composer.pastes.is_empty()));
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_copy_made_during_a_paste_attaches_nothing() {
-        let Some(dir) = alone("a_copy_made_during_a_paste_attaches_nothing") else { return };
-        let files = files_in(&dir, &["one.txt", "two.txt"]);
-        let ([one, one_list], [_, two_list]) = (named(&files[..1]), named(&files[1..]));
+        let over = |n: &str| format!("Not attached: {n} over the 100 that go in one message");
+        let picture = PastedImage { bytes: Arc::from(&b"pixels"[..]), mime: "image/png".into() };
+        let images = |n: usize| ComposerEvent::Images(vec![picture.clone(); n]);
         let mut fixture = Fixture::new(&dir.join("images"));
-        fixture.store.set_draft(FIRST, "look at this");
-        fixture.with(|composer, cx| composer.sync(cx));
 
-        // Copied before the list was read, and after.
-        for list in [&two_list, &one_list] {
-            clipboard(&dir, "text/uri-list\ntext/plain\n", list);
-            fixture.store.clear_error();
-            let id = fixture.paste();
-            fixture.with(|composer, cx| {
-                composer.offered(id, text(&one), cx);
-                composer.send(cx);
-            });
-            fixture.pasted();
-            assert_eq!(fixture.error(), CLIPBOARD_CHANGED);
-            assert_eq!(fixture.draft(), ("look at this".to_owned(), 0));
-        }
-        let found = |files: &[PathBuf]| Ok(Some(CopiedFiles { files: files.to_vec(), ..CopiedFiles::default() }));
-        let id = fixture.paste();
-        fixture.with(|composer, cx| composer.compared(id, text(&one), text("other"), found(&files[..1]), cx));
-        assert_eq!(fixture.draft(), ("look at this".to_owned(), 0));
-        let id = fixture.paste();
-        fixture.with(|composer, cx| composer.compared(id, text(&one), text(&one), found(&files[..1]), cx));
-        assert_eq!(fixture.draft(), ("look at this".to_owned(), 1));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_draft_waits_for_copied_files_and_goes_with_them() {
-        let Some(dir) = alone("a_draft_waits_for_copied_files_and_goes_with_them") else { return };
-        let files = files_in(&dir, &["one.txt", "two.txt"]);
-        // GNOME's own list alone, which nd's clipboard does not see.
-        clipboard(&dir, "x-special/gnome-copied-files\n", &format!("cut\n{}", named(&files)[1]));
-        let mut fixture = Fixture::new(&dir.join("images"));
-        fixture.store.set_draft(FIRST, "look at this");
+        fixture.with(|composer, cx| composer.stage_files_in(FIRST, files.clone(), cx));
+        assert_eq!((fixture.draft().1, fixture.error()), (MAX_FILES, over("2 files")));
+        fixture.with(|composer, cx| composer.change(&images(1), cx));
+        assert_eq!((fixture.draft().1, fixture.error()), (MAX_FILES, over("1 file")));
+        fixture.store.clear_error();
         fixture.with(|composer, cx| {
-            composer.sync(cx);
-            composer.paste(false, cx);
+            let id = composer.await_files(cx);
+            composer.files_arrived(&id, FIRST, files[..1].to_vec(), cx);
+        });
+        assert_eq!((fixture.draft().1, fixture.error()), (MAX_FILES, over("1 file")));
+        fixture.with(|composer, cx| {
             composer.send(cx);
         });
-        assert_eq!(fixture.sent(FIRST, "look at this").0, 0);
-        fixture.pasted();
-        assert_eq!(fixture.draft(), ("look at this".to_owned(), 2));
-        fixture.with(|composer, cx| composer.send(cx));
-        assert_eq!(fixture.sent(FIRST, "look at this").0, 1);
-        assert_eq!(fixture.draft(), (String::new(), 0));
-        assert!(files.iter().all(|file| file.exists()), "a cut file was taken away");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn what_a_paste_leaves_out_is_said() {
-        let Some(dir) = alone("what_a_paste_leaves_out_is_said") else { return };
-        let names: Vec<String> = (0..MAX_FILES + 2).map(|n| format!("{n}.txt")).collect();
-        let files = files_in(&dir, &names.iter().map(String::as_str).collect::<Vec<_>>());
-        std::fs::create_dir(dir.join("folder")).unwrap();
-        let mut fixture = Fixture::new(&dir.join("images"));
-        let mut paste = |list: String| {
-            clipboard(&dir, "text/uri-list\n", &list);
-            fixture.with(|composer, cx| composer.paste(false, cx));
-            fixture.pasted();
-            (fixture.error(), fixture.draft().1)
+        let mine = |fixture: &Fixture| {
+            let state = fixture.store.state();
+            state.messages[FIRST].iter().filter(|row| row.temp_guid.is_some()).map(|row| row.attachments.len()).sum()
         };
-        let folder = &named(&[dir.join("folder"), dir.join("gone.txt")])[1];
-        let given = paste(format!("{folder}file://elsewhere/etc/hosts\n{}", named(&files[..1])[1]));
-        assert_eq!(given.0, "Not attached: 1 folder, 1 file that is gone, 1 file on another computer");
-        assert_eq!(given.1, 1);
-        let given = paste(named(&files[1..])[1].clone());
-        assert_eq!(given, ("Not attached: 2 files over the 100 that go in one message".to_owned(), MAX_FILES));
+        let sent: usize = mine(&fixture);
+        assert_eq!(sent, MAX_FILES);
 
-        // Dropped files go the same way.
-        fixture.with(|composer, cx| {
-            composer.draft.attachments.clear();
-            composer.stage_files_in(FIRST, vec![dir.join("folder"), files[0].clone()], cx);
-        });
-        assert_eq!((fixture.error(), fixture.draft().1), ("Not attached: 1 folder".to_owned(), 1));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_clipboard_that_does_not_answer_ends_the_paste() {
-        let Some(dir) = alone("a_clipboard_that_does_not_answer_ends_the_paste") else { return };
-        clipboard(&dir, "", "");
-        std::fs::write(dir.join("bin/wl-paste"), "#!/bin/sh\nexec sleep 60\n").unwrap();
-        let mut fixture = Fixture::new(&dir.join("images"));
-        fixture.with(|composer, cx| composer.paste(false, cx));
-        assert!(!fixture.with(|composer, _| composer.all_saved()));
-        fixture.pasted();
-        assert_eq!(fixture.error(), "Not attached: the clipboard did not answer");
-        assert_eq!(fixture.draft(), (String::new(), 0));
-
-        // Text that names files stays out of the message when it cannot be told what it is.
-        std::fs::write(dir.join("bin/wl-paste"), "#!/bin/sh\nexit 1\n").unwrap();
-        let id = fixture.paste();
-        fixture.with(|composer, cx| {
-            let found = crate::rt::handle().block_on(look(Some("/a/file.txt".into()), false, dir.clone()));
-            composer.compared(id, text("/a/file.txt"), text("/a/file.txt"), found, cx);
-        });
-        assert_eq!(fixture.error(), "Not attached: the clipboard did not give its files");
-        assert_eq!(fixture.draft(), (String::new(), 0));
-    }
-
-    #[test]
-    fn text_pasted_before_another_conversation_was_opened_is_in_its_own_draft() {
-        let Some(dir) = alone("text_pasted_before_another_conversation_was_opened_is_in_its_own_draft") else { return };
-        let mut fixture = Fixture::new(&dir);
+        // Another conversation's draft, and pictures that are still being saved.
         let other = fixture.other();
-        fixture.store.set_draft(FIRST, "see ");
-        fixture.with(|composer, cx| composer.sync(cx));
-        let id = fixture.paste();
+        fixture.with(|composer, cx| {
+            composer.change(&images(2), cx);
+            composer.stage_files_in(FIRST, files[..99].to_vec(), cx);
+            composer.stage_files_in(&other, vec![dir.clone(), files[0].clone()], cx);
+        });
+        assert_eq!((fixture.draft().1, fixture.error()), (MAX_FILES, "Not attached: 1 folder".to_owned()));
         fixture.open(&other);
-        fixture.with(|composer, cx| composer.offered(id, text("words"), cx));
-        fixture.pasted();
-        assert_eq!(fixture.draft(), (String::new(), 0));
-        fixture.open(FIRST);
-        assert_eq!(fixture.draft(), ("see words".to_owned(), 0));
+        assert_eq!(fixture.draft().1, 1);
     }
 
     /// File pickers that stay open until the test answers them.

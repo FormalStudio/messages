@@ -169,20 +169,12 @@ fn menu_item(host: &GpuiHost, window: WindowId, name: &str) -> Point {
 
 fn press(cx: &mut HeadlessAppContext, host: &GpuiHost, window: WindowId, keys: &'static str) {
     for key in keys.split(' ') {
-        hit(cx, host, window, key);
-        settle(cx, host);
-    }
-}
-
-/// `press` without waiting for what the keys do.
-fn hit(cx: &mut HeadlessAppContext, host: &GpuiHost, window: WindowId, keys: &'static str) {
-    for key in keys.split(' ') {
         let mut keystroke = nd_ui::Keystroke::parse(key).unwrap();
         if key.chars().count() == 1 {
             keystroke.key_char = Some(key.to_owned());
         }
         cx.update(|gcx| host.update(gcx, |app| app.synthesize(window, &SyntheticInput::Key(keystroke)).unwrap()));
-        draw(cx, host);
+        settle(cx, host);
     }
 }
 
@@ -369,34 +361,11 @@ fn a_drop_attaches_each_file_once() {
     }
 }
 
-/// Where the `wl-paste` of the `preset` run is, and the types and data it gives. Two presets can
-/// run at once, so each has its own.
-#[cfg(target_os = "linux")]
-fn wl_paste(preset: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("frame/bin").join(preset)
-}
-
-/// Ctrl+V of copied files attaches each once and leaves the text as it was, in a conversation and
-/// in a new message. Copied text, a path too, is pasted, and a picture attaches once.
-#[cfg(target_os = "linux")]
-fn copied_files_attach_and_copied_text_pastes() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let bin = wl_paste(&std::env::var("ND_PRESET").unwrap());
-    std::fs::create_dir_all(&bin).unwrap();
-    let script = bin.join("wl-paste");
-    // It answers once every key of a case is typed.
-    let [types, list, go] = ["types", "list", "go"].map(|name| bin.join(name));
-    let body = format!(
-        "#!/bin/sh\nwhile [ ! -e '{2}' ]; do sleep 0.02; done\n[ \"$1\" = --list-types ] && exec cat '{0}'\ngrep -qxF \"$2\" '{0}' && exec cat '{1}'\n",
-        types.display(),
-        list.display(),
-        go.display()
-    );
-    std::fs::write(&script, body).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let files: Vec<PathBuf> = ["one.txt", "two.txt", "three.txt"].map(|name| bin.join(name)).into();
-    files.iter().for_each(|file| std::fs::write(file, "text").unwrap());
+/// Ctrl+V of a picture attaches it once, in a conversation and in a new message. Copied text is
+/// pasted. AppKit's field takes its pastes itself.
+#[cfg(not(target_os = "macos"))]
+fn a_pasted_picture_attaches_once() {
+    use nd_gpui::gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat};
 
     let text = nd_gpui::gpui_platform::current_platform(true).text_system();
     let mut cx =
@@ -412,113 +381,34 @@ fn copied_files_attach_and_copied_text_pastes() {
     });
     let window = window.unwrap();
     settle(cx, host);
-    paste_cases(cx, host, window, "composer", [&types, &list, &go], &files);
-
-    // Return typed behind a paste sends what was pasted along.
-    let copied = nd_gpui::gpui::ClipboardItem::new_string(files[2].display().to_string());
-    cx.update(|gcx| gcx.write_to_clipboard(copied));
-    std::fs::write(&types, "text/uri-list\n").unwrap();
-    std::fs::write(&list, format!("file://{}\n", files[2].display())).unwrap();
-    std::fs::remove_file(&go).unwrap();
-    hit(cx, host, window, "h i ctrl-v enter");
-    std::fs::write(&go, "").unwrap();
-    let sent = || {
-        let store = host.read(messages::bridge::store).unwrap();
-        let state = store.state();
-        let mine: Vec<_> = state.messages[ALEX].iter().filter(|row| row.from_me).collect();
-        let files = mine.iter().flat_map(|row| &row.attachments).filter(|file| file.name == "three.txt");
-        (mine.iter().filter(|row| row.text == "hi").count(), files.count())
-    };
-    let start = std::time::Instant::now();
-    while sent() != (1, 1) {
-        assert!(start.elapsed().as_secs() < 15, "sent {:?}", sent());
-        draw(cx, host);
-    }
-    let at = centre(host, window, "new-chat").unwrap();
-    click(cx, host, window, at);
-    paste_cases(cx, host, window, "new-chat-composer", [&types, &list, &go], &files);
-}
-
-#[cfg(target_os = "linux")]
-fn paste_cases(
-    cx: &mut HeadlessAppContext,
-    host: &GpuiHost,
-    window: WindowId,
-    composer: &str,
-    [types, list, go]: [&std::path::Path; 3],
-    files: &[PathBuf],
-) {
-    use nd_gpui::gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat};
-
-    let paths = |n: usize| files[..n].iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join("\n");
-    let uris = |n: usize| files[..n].iter().map(|f| format!("file://{}\r\n", f.display())).collect::<String>();
-    let [field_id, chip, remove] = ["field", "chip.", "remove."].map(|part| format!("{composer}.{part}"));
-    let at = centre(host, window, &field_id).unwrap();
-    click(cx, host, window, at);
-    let now = || {
-        host.read(|app| {
-            let tree = app.semantic_window(window).unwrap();
-            let id = |n: &nd_ui::SemanticNode, id: &str| n.test_id.as_deref().is_some_and(|at| at.starts_with(id));
-            let field = tree.root.iter().find(|n| id(n, &field_id)).unwrap().value.clone().unwrap_or_default();
-            (field, tree.root.iter().filter(|n| id(n, &chip)).count())
-        })
-    };
-    let gtk = "text/uri-list\ntext/plain;charset=utf-8\n";
-    let gnome = "x-special/gnome-copied-files\n";
-    let string = |text: &str| Some(ClipboardItem::new_string(text.to_owned()));
-    // What nd's clipboard gives for files offered without text.
-    let nothing = || Some(ClipboardItem { entries: Vec::new() });
-    let picture = Image::from_bytes(ImageFormat::Png, b"pixels".to_vec());
-    let picture = Some(ClipboardItem { entries: vec![ClipboardEntry::Image(picture)] });
-    // What the field reads, what `wl-paste` lists and gives, the keys, the field and the chips after.
-    let cases = [
-        (string(&paths(1)), gtk, uris(1), "ctrl-v", "", 1),
-        (string(&paths(3)), gtk, uris(3), "ctrl-v", "", 3),
-        (string(&uris(3)), gtk, uris(3), "ctrl-v", "", 3),
-        (string(&paths(2)), gtk, uris(2), "h i ctrl-v y o", "hiyo", 2),
-        (string(&paths(2)), gtk, uris(2), "h i ctrl-a ctrl-v", "hi", 2),
-        (string("words"), "text/plain;charset=utf-8\n", String::new(), "ctrl-v", "words", 0),
-        (string("/etc/hosts"), "text/plain;charset=utf-8\n", String::new(), "ctrl-v", "/etc/hosts", 0),
-        (picture, "image/png\ntext/uri-list\n", uris(1), "ctrl-v", "", 1),
-        (nothing(), "text/uri-list\n", uris(2), "h i ctrl-v y o", "hiyo", 2),
-        (nothing(), gnome, format!("copy\n{}", uris(2)), "ctrl-v", "", 2),
-        (nothing(), gnome, format!("cut\n{}", uris(2)), "ctrl-v", "", 2),
-        (string(&paths(1)), gtk, uris(1).repeat(2), "ctrl-v", "", 1),
-        // Another copy was made behind the one that was pasted.
-        (string(&paths(1)), gtk, uris(2), "h i ctrl-v", "hi", 0),
-        (string(&paths(1)), gtk, uris(2), "h i ctrl-v enter", "hi", 0),
-        (string(&paths(1)), gtk, uris(1), "a b c ctrl-v backspace", "ab", 1),
-        (string("words"), "text/plain;charset=utf-8\n", String::new(), "a ctrl-v b", "awordsb", 0),
-    ];
-    for (n, (item, listed, given, keys, field, chips)) in cases.into_iter().enumerate() {
-        cx.update(|gcx| gcx.write_to_clipboard(item.unwrap()));
-        std::fs::write(types, listed).unwrap();
-        std::fs::write(list, given).unwrap();
-        let _ = std::fs::remove_file(go);
-        hit(cx, host, window, keys);
-        std::fs::write(go, "").unwrap();
-        // Long enough for a second attachment or a late text to show.
-        let end = std::time::Instant::now() + std::time::Duration::from_millis(1500);
-        while std::time::Instant::now() < end || now() != (field.to_owned(), chips) {
-            let late = end + std::time::Duration::from_secs(15);
-            let error = || host.read(messages::bridge::store).unwrap().state().error.clone();
-            let now = now();
-            assert!(std::time::Instant::now() < late, "{composer}, case {n}: {now:?} {:?}", error());
-            draw(cx, host);
-        }
-        press(cx, host, window, "ctrl-a backspace");
-        while now().1 > 0 {
-            let first = host.read(|app| {
-                let tree = app.semantic_window(window).unwrap();
-                let mut ids = tree.root.iter().filter_map(|n| n.test_id.clone());
-                ids.find(|id| id.starts_with(&remove)).unwrap()
-            });
-            let at = centre(host, window, &first).unwrap();
+    for composer in ["composer", "new-chat-composer"] {
+        if composer == "new-chat-composer" {
+            let at = centre(host, window, "new-chat").unwrap();
             click(cx, host, window, at);
         }
-        let at = centre(host, window, &field_id).unwrap();
+        let (field, chip) = (format!("{composer}.field"), format!("{composer}.chip."));
+        let at = centre(host, window, &field).unwrap();
         click(cx, host, window, at);
-        assert_eq!(now(), (String::new(), 0), "{composer}, after case {n}");
+        let now = || {
+            host.read(|app| {
+                let tree = app.semantic_window(window).unwrap();
+                let id = |n: &nd_ui::SemanticNode, id: &str| n.test_id.as_deref().is_some_and(|at| at.starts_with(id));
+                let text = tree.root.iter().find(|n| id(n, &field)).unwrap().value.clone().unwrap_or_default();
+                (text, tree.root.iter().filter(|n| id(n, &chip)).count())
+            })
+        };
+        cx.update(|gcx| gcx.write_to_clipboard(ClipboardItem::new_string("words".into())));
+        press(cx, host, window, "ctrl-v");
+        let picture = Image::from_bytes(ImageFormat::Png, b"pixels".to_vec());
+        cx.update(|gcx| gcx.write_to_clipboard(ClipboardItem { entries: vec![ClipboardEntry::Image(picture)] }));
+        press(cx, host, window, "ctrl-v");
+        // Long enough for a second one to show.
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        while std::time::Instant::now() < end || now() != ("words".to_owned(), 1) {
+            let late = end + std::time::Duration::from_secs(15);
+            assert!(std::time::Instant::now() < late, "{composer}: {:?}", now());
+            draw(cx, host);
+        }
     }
 }
 
@@ -1021,12 +911,7 @@ fn main() {
     let Some(preset) = Preset::forced() else {
         let presets = std::env::var("FRAME_PRESETS").unwrap_or_else(|_| "fluent,adwaita".to_owned());
         for name in presets.split(',').filter(|n| !n.is_empty()) {
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-            #[cfg(target_os = "linux")]
-            child
-                .env("WAYLAND_DISPLAY", "none")
-                .env("PATH", format!("{}:{}", wl_paste(name).display(), std::env::var("PATH").unwrap_or_default()));
-            let status = child
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .env("ND_PRESET", name)
                 .env("XDG_CONFIG_HOME", dir.join("config"))
                 .env("XDG_STATE_HOME", dir.join("state"))
@@ -1039,8 +924,8 @@ fn main() {
     a_click_after_scrolling_opens_what_it_is_on();
     #[cfg(not(target_os = "macos"))]
     a_drop_attaches_each_file_once();
-    #[cfg(target_os = "linux")]
-    copied_files_attach_and_copied_text_pastes();
+    #[cfg(not(target_os = "macos"))]
+    a_pasted_picture_attaches_once();
     react_and_reply();
     if preset == Preset::Adwaita {
         sidebar_selection();

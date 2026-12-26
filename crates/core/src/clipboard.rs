@@ -3,14 +3,10 @@
 //! Linux: wl-copy / wl-paste on Wayland, xclip on X11. macOS: osascript.
 //! Windows: PowerShell.
 
-#[cfg(all(unix, not(target_os = "macos")))]
-use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::Stdio;
-#[cfg(all(unix, not(target_os = "macos")))]
-use std::time::Duration;
 
 #[cfg(any(test, all(unix, not(target_os = "macos"))))]
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -20,117 +16,38 @@ use tokio::process::Command;
 use crate::config::attachments_dir;
 use crate::image::{picture_decoder, picture_to_png};
 
-/// How long the clipboard's owner gets, all of what is asked of it together.
-#[cfg(all(unix, not(target_os = "macos")))]
-const ANSWER_LIMIT: Duration = Duration::from_secs(3);
-/// More than a list of files is ever long, and more than a picture is ever big.
-#[cfg(all(unix, not(target_os = "macos")))]
-const LIST_LIMIT: u64 = 4 << 20;
-#[cfg(all(unix, not(target_os = "macos")))]
-const IMAGE_LIMIT: u64 = 256 << 20;
-
-/// The files on the clipboard.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct CopiedFiles {
-    /// Those that are there, each once.
-    pub files: Vec<PathBuf>,
-    pub missing: usize,
-    /// On another computer.
-    pub elsewhere: usize,
-}
-
-impl CopiedFiles {
-    /// Whether the clipboard named no file at all.
-    pub fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.missing == 0 && self.elsewhere == 0
-    }
-
-    fn found(named: Vec<PathBuf>, elsewhere: usize) -> Self {
-        let all = named.len();
-        let files: Vec<PathBuf> = named.into_iter().filter(|path| path.exists()).collect();
-        Self { missing: all - files.len(), files, elsewhere }
-    }
-}
-
-/// The paths a list of files names, each once, and how many of its entries are on another computer.
-/// `text/uri-list`, or what GNOME's file manager writes: that with `copy` or `cut` in front.
-#[cfg(any(test, all(unix, not(target_os = "macos"))))]
-fn parse_file_list(text: &str, host: &str) -> (Vec<PathBuf>, usize) {
-    let (mut named, mut elsewhere) = (Vec::new(), 0);
-    let mut seen = std::collections::HashSet::new();
-    for address in text.lines().filter_map(|line| line.trim().strip_prefix("file://")) {
-        match local_path(address, host) {
-            Some(path) if seen.insert(path.clone()) => named.push(path),
-            Some(_) => {}
-            None => elsewhere += 1,
-        }
-    }
-    (named, elsewhere)
-}
-
-/// The path in what follows `file://`, None when it is on a computer other than `host`, this one.
-#[cfg(any(test, all(unix, not(target_os = "macos"))))]
-fn local_path(address: &str, host: &str) -> Option<PathBuf> {
-    let (authority, path) = address.split_at(address.find('/')?);
-    let here = ["", "localhost", host].iter().any(|name| authority.eq_ignore_ascii_case(name));
-    let bytes: Vec<u8> = percent_encoding::percent_decode_str(path).collect();
-    #[cfg(unix)]
-    let path: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(bytes);
-    #[cfg(not(unix))]
-    let path = std::ffi::OsString::from(String::from_utf8(bytes).ok()?);
-    here.then(|| path.into())
-}
-
-/// Whether `text`, a path or a `file://` address in each line, names the same files as `list`.
-#[cfg(any(test, all(unix, not(target_os = "macos"))))]
-fn names_the_same(text: &str, list: &str, host: &str) -> bool {
-    // A file manager writes the bytes of a name that are no text as something else.
-    let key = |path: PathBuf| path.components().collect::<PathBuf>().to_string_lossy().into_owned();
-    let lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
-    let named: std::collections::HashSet<String> = lines
-        .filter_map(|line| match line.strip_prefix("file://") {
-            Some(address) => local_path(address, host),
-            None => Some(line.into()),
+/// `text/uri-list` to existing local paths; comments and non-file URIs dropped.
+pub fn parse_uri_list(text: &str) -> Vec<PathBuf> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter(|line| line.starts_with("file://"))
+        .filter_map(|line| {
+            percent_encoding::percent_decode_str(&line["file://".len()..])
+                .decode_utf8()
+                .ok()
+                .map(|s| PathBuf::from(s.into_owned()))
         })
-        .map(key)
-        .collect();
-    named == parse_file_list(list, host).0.into_iter().map(key).collect()
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn this_host() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/hostname").map(|name| name.trim().to_owned()).unwrap_or_default()
+        .filter(|path| path.exists())
+        .collect()
 }
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// What `program` prints, None when it says that the clipboard has no such thing.
 #[cfg(all(unix, not(target_os = "macos")))]
-async fn ask(program: &str, args: &[&str], limit: u64) -> io::Result<Option<Vec<u8>>> {
-    use tokio::io::AsyncReadExt;
-    let mut command = Command::new(program);
-    command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
-    let mut child = command.spawn().map_err(|error| match error.kind() {
-        io::ErrorKind::NotFound => io::Error::new(error.kind(), format!("{program} is not installed")),
-        kind => io::Error::new(kind, format!("{program}: {error}")),
-    })?;
-    let mut bytes = Vec::new();
-    if let Some(stdout) = child.stdout.take() {
-        stdout.take(limit + 1).read_to_end(&mut bytes).await?;
+async fn command_output(cmd: &str, args: &[&str]) -> Vec<u8> {
+    match Command::new(cmd).args(args).stdout(Stdio::piped()).stderr(Stdio::null()).output().await {
+        Ok(out) => out.stdout,
+        Err(_) => Vec::new(),
     }
-    if bytes.len() as u64 > limit {
-        return Err(io::Error::other("there is too much on the clipboard"));
-    }
-    Ok(child.wait().await?.success().then_some(bytes))
 }
 
-/// `answer`, unless the clipboard's owner takes too long for it.
 #[cfg(all(unix, not(target_os = "macos")))]
-async fn in_time<T>(answer: impl Future<Output = io::Result<T>>) -> io::Result<T> {
-    let late = |_| Err(io::Error::new(io::ErrorKind::TimedOut, "the clipboard did not answer"));
-    tokio::time::timeout(ANSWER_LIMIT, answer).await.unwrap_or_else(late)
+async fn command_lines(cmd: &str, args: &[&str]) -> Vec<String> {
+    let bytes = command_output(cmd, args).await;
+    String::from_utf8_lossy(&bytes).lines().map(|line| line.trim().to_owned()).collect()
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -150,50 +67,33 @@ async fn save_clipboard_image(dir: &Path, mime: &str, bytes: &[u8]) -> io::Resul
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-async fn linux_types(wayland: bool) -> io::Result<Vec<String>> {
-    let printed = if wayland {
-        ask("wl-paste", &["--list-types"], LIST_LIMIT).await?
-    } else {
-        ask("xclip", &["-selection", "clipboard", "-t", "TARGETS", "-o"], LIST_LIMIT).await?
-    };
-    let printed = printed.unwrap_or_default();
-    Ok(String::from_utf8_lossy(&printed).lines().map(|line| line.trim().to_owned()).collect())
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-async fn linux_read(wayland: bool, mime: &str, limit: u64) -> io::Result<Option<Vec<u8>>> {
-    if wayland {
-        ask("wl-paste", &["--type", mime], limit).await
-    } else {
-        ask("xclip", &["-selection", "clipboard", "-t", mime, "-o"], limit).await
-    }
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-const FILE_LISTS: [&str; 2] = ["text/uri-list", "x-special/gnome-copied-files"];
-
-/// The list of files on the clipboard, as its owner wrote it. Whatever is in the list was read at
-/// once: another process could be told of another copy.
-#[cfg(all(unix, not(target_os = "macos")))]
-async fn linux_file_list() -> io::Result<String> {
+async fn linux_clipboard_attachments(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-    for mime in FILE_LISTS {
-        let list = linux_read(wayland, mime, LIST_LIMIT).await?.unwrap_or_default();
-        let list = String::from_utf8_lossy(&list).into_owned();
-        if list.lines().any(|line| line.trim().starts_with("file://")) {
-            return Ok(list);
+    let types = if wayland {
+        command_lines("wl-paste", &["--list-types"]).await
+    } else {
+        command_lines("xclip", &["-selection", "clipboard", "-t", "TARGETS", "-o"]).await
+    };
+
+    if types.iter().any(|t| t == "text/uri-list") {
+        let bytes = if wayland {
+            command_output("wl-paste", &["--type", "text/uri-list"]).await
+        } else {
+            command_output("xclip", &["-selection", "clipboard", "-t", "text/uri-list", "-o"]).await
+        };
+        let paths = parse_uri_list(&String::from_utf8_lossy(&bytes));
+        if !paths.is_empty() {
+            return Ok(paths);
         }
     }
-    Ok(String::new())
-}
 
-#[cfg(all(unix, not(target_os = "macos")))]
-async fn linux_image(dir: &Path) -> io::Result<Option<PathBuf>> {
-    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-    let types = linux_types(wayland).await?;
-    let Some(image_type) = types.into_iter().find(|t| t.starts_with("image/")) else { return Ok(None) };
-    let bytes = linux_read(wayland, &image_type, IMAGE_LIMIT).await?.unwrap_or_default();
-    save_clipboard_image(dir, &image_type, &bytes).await.map(Some).map_err(unsaved)
+    let Some(image_type) = types.into_iter().find(|t| t.starts_with("image/")) else { return Ok(vec![]) };
+    let bytes = if wayland {
+        command_output("wl-paste", &["--type", &image_type]).await
+    } else {
+        command_output("xclip", &["-selection", "clipboard", "-t", &image_type, "-o"]).await
+    };
+    Ok(vec![save_clipboard_image(dir, &image_type, &bytes).await?])
 }
 
 #[cfg(target_os = "macos")]
@@ -268,49 +168,21 @@ fn pasted(printed: &str, made: io::Result<()>) -> io::Result<Vec<PathBuf>> {
         .collect())
 }
 
-fn unsaved(error: io::Error) -> io::Error {
-    io::Error::new(error.kind(), format!("the image could not be saved ({error})"))
-}
-
-/// What the clipboard holds: its files, or its image, saved in `dir`. Empty when it holds neither.
-#[cfg(any(windows, target_os = "macos"))]
-pub async fn clipboard_attachments(dir: PathBuf) -> io::Result<CopiedFiles> {
+/// Local paths of what the clipboard holds: its files, or its image, saved in `dir`. Empty when
+/// it holds neither, and an error when it holds an image that could not be saved.
+pub async fn clipboard_attachments(dir: PathBuf) -> io::Result<Vec<PathBuf>> {
     #[cfg(windows)]
-    let files = windows_clipboard_attachments(&dir).await;
+    {
+        windows_clipboard_attachments(&dir).await
+    }
     #[cfg(target_os = "macos")]
-    let files = mac_clipboard_attachments(&dir).await;
-    Ok(CopiedFiles { files: files.map_err(unsaved)?, ..CopiedFiles::default() })
-}
-
-/// The files a file manager copied, or, with somewhere to `keep` it, the image on the clipboard.
-/// None when the files are not those that `text` names, which was on the clipboard before. Empty
-/// when there is neither.
-#[cfg(all(unix, not(target_os = "macos")))]
-pub async fn copied_files(text: Option<String>, keep: Option<PathBuf>) -> io::Result<Option<CopiedFiles>> {
-    in_time(async {
-        let (list, host) = (linux_file_list().await?, this_host());
-        if !list.is_empty() {
-            if text.is_some_and(|text| !names_the_same(&text, &list, &host)) {
-                return Ok(None);
-            }
-            let (named, elsewhere) = parse_file_list(&list, &host);
-            let found = move || CopiedFiles::found(named, elsewhere);
-            return tokio::task::spawn_blocking(found).await.map(Some).map_err(io::Error::other);
-        }
-        let image = match keep {
-            Some(dir) => linux_image(&dir).await?,
-            None => None,
-        };
-        // Text that names files is pasted as text only when the clipboard says it has no files.
-        if image.is_none() && text.is_some() {
-            let types = linux_types(std::env::var_os("WAYLAND_DISPLAY").is_some()).await?;
-            if types.iter().all(|t| t.is_empty()) || types.iter().any(|t| FILE_LISTS.contains(&t.as_str())) {
-                return Err(io::Error::other("the clipboard did not give its files"));
-            }
-        }
-        Ok(Some(CopiedFiles { files: image.into_iter().collect(), ..CopiedFiles::default() }))
-    })
-    .await
+    {
+        mac_clipboard_attachments(&dir).await
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        linux_clipboard_attachments(&dir).await
+    }
 }
 
 /// Used where GPUI's clipboard is not reachable (the Windows toast path, tests).
@@ -516,99 +388,25 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/clipboard.rs")
     }
 
-    fn address(path: &Path) -> String {
-        format!("file://{}", utf8_percent_encode(&path.to_string_lossy(), ENCODE_URI_SAFE))
-    }
-
-    fn found(list: &str) -> CopiedFiles {
-        let (named, elsewhere) = parse_file_list(list, "desk");
-        CopiedFiles::found(named, elsewhere)
+    #[test]
+    fn decodes_file_uri_entries_that_exist() {
+        let full_path = existing_file();
+        let uri = format!("file://{}", utf8_percent_encode(&full_path.to_string_lossy(), ENCODE_URI_SAFE));
+        let text = format!("{uri}\n");
+        assert_eq!(parse_uri_list(&text), vec![full_path]);
     }
 
     #[test]
-    fn a_copied_file_is_attached_once_whichever_way_it_is_listed() {
-        let (file, uri) = (existing_file(), address(&existing_file()));
-        for list in [
-            format!("{uri}\r\n"),
-            format!("# a comment\n\nhttps://example.com/a.jpg\n{uri}\n"),
-            format!("copy\n{uri}"),
-            format!("cut\n{uri}"),
-            format!("{uri}\n{uri}\n{}\n", uri.replace("clipboard", "%63lipboard")),
-        ] {
-            assert_eq!(found(&list), CopiedFiles { files: vec![file.clone()], ..CopiedFiles::default() }, "{list}");
-            assert!(file.exists(), "a cut file stays");
-        }
-        let gone = found(&format!("file:///no/such/file-xyz.jpg\n{uri}\n"));
-        assert_eq!((gone.files, gone.missing, gone.elsewhere), (vec![file], 1, 0));
-        assert!(found("https://example.com/a.jpg\n").is_empty());
+    fn drops_entries_that_are_not_file_uris() {
+        assert!(parse_uri_list("https://example.com/a.jpg\n").is_empty());
     }
 
     #[test]
-    fn a_file_on_another_computer_is_not_the_one_here_with_its_name() {
-        let path = existing_file().display().to_string();
-        for here in ["", "localhost", "LOCALHOST", "desk", "Desk"] {
-            assert_eq!(found(&format!("file://{here}{path}\n")).files, [existing_file()], "{here:?}");
-        }
-        // The tests run in the folder of the crate, where `src/clipboard.rs` is.
-        for elsewhere in [format!("nas{path}"), "src/clipboard.rs".into(), "desk2/etc/hosts".into(), "src".into()] {
-            let list = found(&format!("file://{elsewhere}\n"));
-            assert_eq!((list.files, list.elsewhere), (vec![], 1), "{elsewhere}");
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_name_that_is_not_utf_8_is_found_and_written_down() {
-        use std::os::unix::ffi::OsStrExt;
-        let dir = crate::testing::temp_dir("name");
-        let file = dir.join(std::ffi::OsStr::from_bytes(b"caf\xe9 100%.txt"));
-        std::fs::write(&file, b"text").unwrap();
-        let list = format!("file://{}/caf%E9%20100%25.txt\n", dir.display());
-        assert_eq!(found(&list).files, std::slice::from_ref(&file));
-        assert!(names_the_same(&file.to_string_lossy(), &list, "desk"));
-
-        #[derive(serde::Serialize, serde::Deserialize)]
-        struct Kept(#[serde(with = "crate::path_text")] PathBuf);
-        for path in [file, "/plain/file.txt".into()] {
-            let kept: Kept = serde_json::from_str(&serde_json::to_string(&Kept(path.clone())).unwrap()).unwrap();
-            assert_eq!(kept.0, path);
-        }
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn the_text_and_the_list_of_one_copy_name_the_same_files() {
-        let list = "copy\nfile:///a/b%20c\nfile://desk/d/";
-        for (text, same) in [
-            ("/a/b c\n/d", true),
-            ("file:///d\r\nfile:///a/b%20c\r\n", true),
-            ("/a/b c", false),
-            ("/a/b c\n/d\n/e", false),
-            ("/d\n/a/other", false),
-        ] {
-            assert_eq!(names_the_same(text, list, "desk"), same, "{text:?}");
-        }
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    #[tokio::test(start_paused = true)]
-    async fn an_owner_that_does_not_answer_is_not_waited_for() {
-        let asked = std::time::Instant::now();
-        let late = in_time(ask("sleep", &["60"], LIST_LIMIT)).await.unwrap_err();
-        assert_eq!((late.kind(), late.to_string().as_str()), (io::ErrorKind::TimedOut, "the clipboard did not answer"));
-        assert!(asked.elapsed() < Duration::from_secs(30));
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    #[tokio::test]
-    async fn what_a_helper_says_is_told_from_one_that_cannot() {
-        assert_eq!(ask("echo", &["list"], LIST_LIMIT).await.unwrap().unwrap(), b"list\n");
-        assert_eq!(ask("false", &[], LIST_LIMIT).await.unwrap(), None);
-        assert_eq!(
-            ask("no-such-helper", &[], LIST_LIMIT).await.unwrap_err().to_string(),
-            "no-such-helper is not installed"
-        );
-        assert_eq!(ask("yes", &[], 1000).await.unwrap_err().to_string(), "there is too much on the clipboard");
+    fn drops_comments_and_blank_lines() {
+        let existing = existing_file();
+        let uri = format!("file://{}", utf8_percent_encode(&existing.to_string_lossy(), ENCODE_URI_SAFE));
+        let text = format!("# a comment\n\n{uri}\n");
+        assert_eq!(parse_uri_list(&text), vec![existing]);
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -657,6 +455,11 @@ mod tests {
         std::fs::write(&png, b"kept").unwrap();
         assert_eq!(png_for_in(&dir, &jpeg, "image/jpeg").await, Some(png.clone()));
         assert_eq!(std::fs::read(&png).unwrap(), b"kept");
+    }
+
+    #[test]
+    fn drops_file_uri_entries_whose_path_does_not_exist() {
+        assert!(parse_uri_list("file:///no/such/file-xyz.jpg\n").is_empty());
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]

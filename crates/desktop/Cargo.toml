@@ -21,10 +21,6 @@ nd = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "07935b93ec1
 nd-settings = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "07935b93ec1c26d68e78c06e1f9077b3347f97e0" }
 nd-ipc = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "07935b93ec1c26d68e78c06e1f9077b3347f97e0" }
 
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-nd-backend-gpui = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "07935b93ec1c26d68e78c06e1f9077b3347f97e0" }
-nd-gpui = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "07935b93ec1c26d68e78c06e1f9077b3347f97e0" }
-
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 rustix = { version = "1", features = ["fs", "process"] }

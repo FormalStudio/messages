@@ -12,7 +12,6 @@ pub mod message;
 pub mod migrate;
 pub mod new_chat;
 pub mod notify;
-mod paste;
 pub mod previews;
 pub mod reactions;
 pub mod root;
