@@ -24,6 +24,7 @@ pub mod media;
 pub mod model;
 pub mod notify;
 pub mod open;
+mod path_text;
 pub mod petrel;
 pub mod private;
 pub mod process;

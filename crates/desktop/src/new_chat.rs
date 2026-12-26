@@ -72,7 +72,11 @@ impl NewChat {
         }
     }
 
+    /// While the message is being sent the recipients are those it goes to.
     fn add(&mut self, address: String, name: Option<String>, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         if !self.recipients.iter().any(|r| r.address == address) {
             self.recipients.push(Recipient { address, name });
         }
@@ -163,29 +167,31 @@ impl NewChat {
         self.busy = true;
         self.error = None;
         cx.notify();
-        crate::rt::spawn_for(
-            cx.weak_entity(),
-            async move {
-                let chat = store.create_chat(&addresses, &text).await?;
-                files.iter().for_each(|file| store.send_attachment(&chat, file, None));
-                Ok::<_, String>(())
-            },
-            |this, result, cx| {
+        let weak = cx.weak_entity();
+        let starting = store.clone();
+        let started = async move { starting.create_chat(&addresses, &text, &files).await };
+        crate::rt::spawn(started, move |result, cx| {
+            let Some(this) = weak.upgrade() else {
+                result.err().into_iter().for_each(|unstarted| store.show_unstarted(&unstarted));
+                return;
+            };
+            this.update(cx, |this, cx| {
                 this.busy = false;
                 match result {
-                    Ok(()) => {
+                    Ok(_) => {
                         if let Some(root) = this.root.upgrade() {
                             root.update(cx, |root, cx| root.close_new_chat(cx));
                         }
                     }
-                    Err(error) => {
-                        tracing::warn!("new chat: {}", messages_core::private::scrub(&error));
-                        this.error = Some(error);
+                    Err(unstarted) => {
+                        tracing::warn!("new chat: {}", messages_core::private::scrub(&unstarted.error));
+                        store.drop_unstarted(&unstarted);
+                        this.error = Some(unstarted.error);
                     }
                 }
                 cx.notify();
-            },
-        );
+            });
+        });
     }
 }
 
@@ -204,7 +210,7 @@ impl Render for NewChat {
         let suggestions = self.suggestions(cx);
         let fallback = (suggestions.is_empty() && is_address(&self.query)).then(|| normalize(&self.query));
         let (above, draft) = self.composer.update(cx, |composer, cx| composer.above_field("new-chat-composer", cx));
-        let held = !self.composer.read(cx).all_saved();
+        let held = !self.composer.read(cx).files_saved();
         let field_area = v_flex().id("new-chat-composer-area");
         let field_area = if self.busy {
             field_area
@@ -222,9 +228,10 @@ impl Render for NewChat {
                 .child(text(label_text.clone()).text_color(theme.accent_container.fg))
                 .child(
                     icon_button(format!("remove-recipient-{index}"), Icon::X)
+                        .disabled(self.busy)
                         .tooltip(format!("Remove {label_text}"))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            if index < this.recipients.len() {
+                            if !this.busy && index < this.recipients.len() {
                                 this.recipients.remove(index);
                                 cx.notify();
                             }
@@ -288,7 +295,8 @@ impl Render for NewChat {
                             .key_context("NewChatTo")
                             .on_action(cx.listener(|this, _: &crate::actions::RemoveLastRecipient, _, cx| {
                                 // Backspace on an empty To: field takes the last recipient.
-                                if this.query.is_empty() && this.recipients.pop().is_some() {
+                                if this.busy {
+                                } else if this.query.is_empty() && this.recipients.pop().is_some() {
                                     cx.notify();
                                 } else {
                                     cx.propagate();
@@ -299,6 +307,7 @@ impl Render for NewChat {
                                     .text(self.query.clone())
                                     .placeholder("Name, phone number or email")
                                     .label("To")
+                                    .disabled(self.busy)
                                     .flex_1()
                                     .min_w(px(180.))
                                     .on_change(cx.listener(|this, e: &TextChanged, _, cx| {
@@ -403,6 +412,11 @@ mod tests {
             this.event(&ComposerEvent::Edited("hello".into()), cx);
             this.event(&ComposerEvent::Send, cx);
             assert!(this.busy);
+            // Who it goes to stays as it was sent.
+            this.add("+15555550124".into(), None, cx);
+            this.query = "+15555550125".into();
+            this.commit_query(cx);
+            assert_eq!(this.recipients.iter().map(|r| r.address.as_str()).collect::<Vec<_>>(), ["+15555550123"]);
         });
         crate::notify::event(&dropped, &mut app);
         assert_eq!(staged(&app), 2, "a file that would not go was attached");

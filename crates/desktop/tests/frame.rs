@@ -169,12 +169,20 @@ fn menu_item(host: &GpuiHost, window: WindowId, name: &str) -> Point {
 
 fn press(cx: &mut HeadlessAppContext, host: &GpuiHost, window: WindowId, keys: &'static str) {
     for key in keys.split(' ') {
+        hit(cx, host, window, key);
+        settle(cx, host);
+    }
+}
+
+/// `press` without waiting for what the keys do.
+fn hit(cx: &mut HeadlessAppContext, host: &GpuiHost, window: WindowId, keys: &'static str) {
+    for key in keys.split(' ') {
         let mut keystroke = nd_ui::Keystroke::parse(key).unwrap();
         if key.chars().count() == 1 {
             keystroke.key_char = Some(key.to_owned());
         }
         cx.update(|gcx| host.update(gcx, |app| app.synthesize(window, &SyntheticInput::Key(keystroke)).unwrap()));
-        settle(cx, host);
+        draw(cx, host);
     }
 }
 
@@ -377,11 +385,13 @@ fn copied_files_attach_and_copied_text_pastes() {
     let bin = wl_paste(&std::env::var("ND_PRESET").unwrap());
     std::fs::create_dir_all(&bin).unwrap();
     let script = bin.join("wl-paste");
-    let [types, list] = ["types", "list"].map(|name| bin.join(name));
+    // It answers once every key of a case is typed.
+    let [types, list, go] = ["types", "list", "go"].map(|name| bin.join(name));
     let body = format!(
-        "#!/bin/sh\nsleep 0.1\n[ \"$1\" = --list-types ] && exec cat '{}'\nexec cat '{}'\n",
+        "#!/bin/sh\nwhile [ ! -e '{2}' ]; do sleep 0.02; done\n[ \"$1\" = --list-types ] && exec cat '{0}'\ngrep -qxF \"$2\" '{0}' && exec cat '{1}'\n",
         types.display(),
-        list.display()
+        list.display(),
+        go.display()
     );
     std::fs::write(&script, body).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -402,10 +412,31 @@ fn copied_files_attach_and_copied_text_pastes() {
     });
     let window = window.unwrap();
     settle(cx, host);
-    paste_cases(cx, host, window, "composer", [&types, &list], &files);
+    paste_cases(cx, host, window, "composer", [&types, &list, &go], &files);
+
+    // Return typed behind a paste sends what was pasted along.
+    let copied = nd_gpui::gpui::ClipboardItem::new_string(files[2].display().to_string());
+    cx.update(|gcx| gcx.write_to_clipboard(copied));
+    std::fs::write(&types, "text/uri-list\n").unwrap();
+    std::fs::write(&list, format!("file://{}\n", files[2].display())).unwrap();
+    std::fs::remove_file(&go).unwrap();
+    hit(cx, host, window, "h i ctrl-v enter");
+    std::fs::write(&go, "").unwrap();
+    let sent = || {
+        let store = host.read(messages::bridge::store).unwrap();
+        let state = store.state();
+        let mine: Vec<_> = state.messages[ALEX].iter().filter(|row| row.from_me).collect();
+        let files = mine.iter().flat_map(|row| &row.attachments).filter(|file| file.name == "three.txt");
+        (mine.iter().filter(|row| row.text == "hi").count(), files.count())
+    };
+    let start = std::time::Instant::now();
+    while sent() != (1, 1) {
+        assert!(start.elapsed().as_secs() < 15, "sent {:?}", sent());
+        draw(cx, host);
+    }
     let at = centre(host, window, "new-chat").unwrap();
     click(cx, host, window, at);
-    paste_cases(cx, host, window, "new-chat-composer", [&types, &list], &files);
+    paste_cases(cx, host, window, "new-chat-composer", [&types, &list, &go], &files);
 }
 
 #[cfg(target_os = "linux")]
@@ -414,7 +445,7 @@ fn paste_cases(
     host: &GpuiHost,
     window: WindowId,
     composer: &str,
-    [types, list]: [&std::path::Path; 2],
+    [types, list, go]: [&std::path::Path; 3],
     files: &[PathBuf],
 ) {
     use nd_gpui::gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat};
@@ -433,7 +464,10 @@ fn paste_cases(
         })
     };
     let gtk = "text/uri-list\ntext/plain;charset=utf-8\n";
+    let gnome = "x-special/gnome-copied-files\n";
     let string = |text: &str| Some(ClipboardItem::new_string(text.to_owned()));
+    // What nd's clipboard gives for files offered without text.
+    let nothing = || Some(ClipboardItem { entries: Vec::new() });
     let picture = Image::from_bytes(ImageFormat::Png, b"pixels".to_vec());
     let picture = Some(ClipboardItem { entries: vec![ClipboardEntry::Image(picture)] });
     // What the field reads, what `wl-paste` lists and gives, the keys, the field and the chips after.
@@ -446,17 +480,30 @@ fn paste_cases(
         (string("words"), "text/plain;charset=utf-8\n", String::new(), "ctrl-v", "words", 0),
         (string("/etc/hosts"), "text/plain;charset=utf-8\n", String::new(), "ctrl-v", "/etc/hosts", 0),
         (picture, "image/png\ntext/uri-list\n", uris(1), "ctrl-v", "", 1),
+        (nothing(), "text/uri-list\n", uris(2), "h i ctrl-v y o", "hiyo", 2),
+        (nothing(), gnome, format!("copy\n{}", uris(2)), "ctrl-v", "", 2),
+        (nothing(), gnome, format!("cut\n{}", uris(2)), "ctrl-v", "", 2),
+        (string(&paths(1)), gtk, uris(1).repeat(2), "ctrl-v", "", 1),
+        // Another copy was made behind the one that was pasted.
+        (string(&paths(1)), gtk, uris(2), "h i ctrl-v", "hi", 0),
+        (string(&paths(1)), gtk, uris(2), "h i ctrl-v enter", "hi", 0),
+        (string(&paths(1)), gtk, uris(1), "a b c ctrl-v backspace", "ab", 1),
+        (string("words"), "text/plain;charset=utf-8\n", String::new(), "a ctrl-v b", "awordsb", 0),
     ];
     for (n, (item, listed, given, keys, field, chips)) in cases.into_iter().enumerate() {
         cx.update(|gcx| gcx.write_to_clipboard(item.unwrap()));
         std::fs::write(types, listed).unwrap();
         std::fs::write(list, given).unwrap();
-        press(cx, host, window, keys);
+        let _ = std::fs::remove_file(go);
+        hit(cx, host, window, keys);
+        std::fs::write(go, "").unwrap();
         // Long enough for a second attachment or a late text to show.
         let end = std::time::Instant::now() + std::time::Duration::from_millis(1500);
         while std::time::Instant::now() < end || now() != (field.to_owned(), chips) {
             let late = end + std::time::Duration::from_secs(15);
-            assert!(std::time::Instant::now() < late, "{composer}, case {n}: {:?}, not {:?}", now(), (field, chips));
+            let error = || host.read(messages::bridge::store).unwrap().state().error.clone();
+            let now = now();
+            assert!(std::time::Instant::now() < late, "{composer}, case {n}: {now:?} {:?}", error());
             draw(cx, host);
         }
         press(cx, host, window, "ctrl-a backspace");

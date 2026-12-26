@@ -175,6 +175,15 @@ HTTP, with a cache on disk).
 | Its chat is deleted here | refused, nothing is asked | same | same | same | `a_deleted_chat` |
 | Its chat is not on this Mac | stays listed | same | same | same | `a_chat_that_leaves_...`, s `a_chat_with_a_send_in_it_...` |
 
+A new conversation has no guid until the server answers, so its first text and its files wait
+under a placeholder (`unstarted;-;temp-…`) with the people they are for, on disk before the
+request: the text as `Unconfirmed`, the files as `Failed`, never left. The answer names the chat,
+and only then are the files moved there and queued, before its history is asked for. A launch that
+finds them under the placeholder lists them as a conversation of their own, or puts them, failed as
+they are, in the chat with exactly the same people (`find_started`; with a group only when there is
+one such). Try Again on the text starts the conversation again, and on a file only when the text
+certainly did not arrive (`retry_start`). The tests are in `mod starting`.
+
 Petrel keeps every send by our temp guid, so there a lost answer is not the end of it:
 `ask_outcomes` asks `GET /v1/sends/{id}` for each send that is attempted or not confirmed, when the
 connection is back and while it waits. Nothing is ever sent again for it. The tests are in

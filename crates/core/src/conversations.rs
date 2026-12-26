@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::contacts::{AddressMap, ContactIndex, canonical, is_international};
 use crate::findmy::normalize_address;
 use crate::model::{Chat, FocusStatus, Handle, Message};
-use crate::store::{AppState, Reach};
+use crate::store::{AppState, Reach, is_unstarted};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Grouping {
@@ -25,7 +25,8 @@ pub struct Grouping {
 pub fn group_chats(chats: &[Arc<Chat>], contacts: &ContactIndex) -> Grouping {
     let people: Vec<(&Chat, &str, String)> = chats
         .iter()
-        .filter(|chat| !chat.is_group && chat.participants.len() == 1)
+        // Sends go to the primary, which has to be one that a server knows.
+        .filter(|chat| !chat.is_group && chat.participants.len() == 1 && !is_unstarted(&chat.guid))
         .filter_map(|chat| {
             let address = chat.participants[0].address.as_str();
             Some((&**chat, address, canonical(address)?))

@@ -158,7 +158,7 @@ pub struct Attachment {
     #[serde(default, skip_serializing_if = "is_false")]
     pub measured: bool,
     pub is_sticker: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "crate::path_text::option")]
     pub local_path: Option<PathBuf>,
     pub hidden: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

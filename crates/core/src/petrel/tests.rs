@@ -733,7 +733,7 @@ async fn a_new_chat_is_there_once_its_first_message_is() {
     let petrel = petrel().await;
     let app = App::open(&petrel).await;
     petrel.world.lock().answers_lost = 1;
-    app.store.create_chat(&["b@example.com".into()], "hello").await.unwrap();
+    app.store.create_chat(&["b@example.com".into()], "hello", &[]).await.unwrap();
     let state = app.store.state();
     assert_eq!(state.selected_chat.as_deref(), Some("b@example.com"));
     assert_eq!(petrel.world.lock().count("POST chats"), 1);
