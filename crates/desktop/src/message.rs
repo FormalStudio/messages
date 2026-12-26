@@ -707,6 +707,11 @@ fn with_tail(block: AnyElement, side: BubbleSide, fill: Hsla) -> AnyElement {
     div().relative().pb(px(drop)).child(lobe).child(block).into_any_element()
 }
 
+/// The small text on a card's `raised_hover` fill, where secondary text is under 4.5:1 on libadwaita.
+fn card_text(theme: &Theme) -> Hsla {
+    theme.text.primary
+}
+
 fn attachment_tile(attachment: Option<&Attachment>, media: &Media, max_width: u32, theme: &Theme) -> Div {
     let (symbol, size, radius, weight) = match theme.preset {
         Preset::MacOs => (Icon::Download, 24., px(16.), FontWeight::SEMIBOLD),
@@ -714,16 +719,16 @@ fn attachment_tile(attachment: Option<&Attachment>, media: &Media, max_width: u3
         _ => (Icon::Paperclip, 18., theme.radius.lg, FontWeight::BOLD),
     };
     let (name, status, color) = match attachment {
-        None => ("Attachment", "Not downloaded yet".to_owned(), theme.text.secondary),
+        None => ("Attachment", "Not downloaded yet".to_owned(), card_text(theme)),
         Some(file) => {
             let (line, color) = if media.fetching.contains(&file.guid) {
-                ("Downloading\u{2026}".to_owned(), theme.text.secondary)
+                ("Downloading\u{2026}".to_owned(), card_text(theme))
             } else if media.failed.contains(&file.guid) {
                 ("Could not download".to_owned(), theme.text.danger)
             } else if let Some(error) = media.errors.get(&file.guid) {
                 (error.clone(), theme.text.danger)
             } else {
-                (format_bytes(file.bytes), theme.text.secondary)
+                (format_bytes(file.bytes), card_text(theme))
             };
             (file.name.as_str(), line, color)
         }
@@ -974,7 +979,7 @@ fn attachment_block(
             // Quick Look or the preview window shows it, or its name and size, beside a button that opens it.
             let open = ShowAttachment(reference);
             let status = if fetching {
-                Some(("Downloading\u{2026}".to_owned(), theme.text.secondary))
+                Some(("Downloading\u{2026}".to_owned(), card_text(theme)))
             } else {
                 media.errors.get(&attachment.guid).map(|e| (e.clone(), theme.text.danger))
             };
@@ -996,7 +1001,7 @@ fn attachment_block(
                         .child(
                             text(format_bytes(attachment.bytes))
                                 .text_size(theme.type_scale.caption)
-                                .text_color(theme.text.secondary),
+                                .text_color(card_text(theme)),
                         )
                         .when_some(status, |col, (line, color)| {
                             col.child(
@@ -1026,7 +1031,7 @@ fn placeholder(w: f32, h: f32, label_text: String, theme: &Theme) -> AnyElement 
         .items_center()
         .justify_center()
         .px_3()
-        .child(text(label_text).text_size(theme.type_scale.caption).text_color(theme.text.secondary))
+        .child(text(label_text).text_size(theme.type_scale.caption).text_color(card_text(theme)))
         .into_any_element()
 }
 
@@ -1107,7 +1112,7 @@ fn link_card(
                 .py_2()
                 .gap_0p5()
                 .child(text(title).font_weight(FontWeight::SEMIBOLD))
-                .child(text(site).text_size(theme.type_scale.caption).text_color(theme.text.secondary)),
+                .child(text(site).text_size(theme.type_scale.caption).text_color(card_text(theme))),
         )
         .into_any_element()
 }
