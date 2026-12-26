@@ -186,6 +186,9 @@ impl Composer {
                 self.send(cx);
                 return;
             }
+            // GPUI's window reports every drop, those on the field too, and `notify::event` stages
+            // them. AppKit reports what is dropped or pasted on the field to the field alone.
+            ComposerEvent::Files(_) if !cfg!(target_os = "macos") => return,
             _ => {}
         }
         self.change(event, cx);

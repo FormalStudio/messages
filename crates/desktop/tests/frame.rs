@@ -4,12 +4,17 @@
 //! macOS (Metal) and Linux (wgpu), where GPUI renders headless. nd reads `ND_PRESET` once per
 //! process, so each look runs in a child process of its own.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use messages_core::transport::ReactOptions;
 use nd_backend_gpui::{GpuiBackend, GpuiChrome, GpuiHost};
-use nd_gpui::gpui::{HeadlessAppContext, InputEvent, ScrollDelta, ScrollEvent, TouchPhase, point, px, size};
+use nd_gpui::gpui::{
+    ExternalPaths, FileDropEvent, HeadlessAppContext, InputEvent, Modifiers, PlatformInput, ScrollDelta, ScrollEvent,
+    TouchPhase, point, px, size,
+};
 use nd_theme::{OsTheme, Preset, Scheme, ThemeRegistry};
 use nd_ui::semantics::{MouseButton, PointerPhase, SyntheticInput};
 use nd_ui::{Point, Rect, WindowId};
@@ -132,9 +137,16 @@ fn right_click(cx: &mut HeadlessAppContext, host: &GpuiHost, window: WindowId, a
 }
 
 fn double_click(cx: &mut HeadlessAppContext, host: &GpuiHost, window: WindowId, at: Point) {
-    for _ in 0..2 {
-        click(cx, host, window, at);
-    }
+    // Both at once: frames in between can take longer than a double click may.
+    cx.update(|gcx| {
+        host.update(gcx, |app| {
+            for phase in [PointerPhase::Down, PointerPhase::Up, PointerPhase::Down, PointerPhase::Up] {
+                let input = SyntheticInput::Pointer { phase, at, button: MouseButton::Left, click_count: 1 };
+                app.synthesize(window, &input).expect("posted");
+            }
+        })
+    });
+    settle(cx, host);
 }
 
 fn open_menu(host: &GpuiHost, window: WindowId) -> Option<nd_ui::SemanticNode> {
@@ -251,6 +263,104 @@ fn preview(host: &GpuiHost, window: WindowId) -> Option<WindowId> {
     host.read(|app| app.window_ids().find(|id| *id != window))
 }
 
+/// The middle of `id` in the conversation, if the last frame drew the row it is in. The tree keeps
+/// the rows that left the view, with the bounds they had last.
+fn drawn(host: &GpuiHost, window: WindowId, id: &str) -> Option<Point> {
+    host.read(|app| {
+        let tree = app.semantic_window(window)?;
+        let thread = tree.root.iter().find(|n| n.test_id.as_deref() == Some("thread"))?;
+        let backend = host.backend();
+        let (_, rows) = backend.painted_rows(thread.id)?;
+        let (row, target) = thread
+            .children
+            .iter()
+            .find_map(|row| Some((row, row.iter().find(|n| n.test_id.as_deref() == Some(id))?)))?;
+        let at = backend.bounds(row.id)?;
+        // A row that left can have the bounds of one that shows, and then neither is told apart.
+        let alone = thread.children.iter().filter(|n| backend.bounds(n.id) == Some(at)).count() == 1;
+        let b = target.bounds.filter(|_| alone && rows.iter().any(|(_, painted)| *painted == at))?;
+        Some(Point { x: b.origin.x + b.size.width / 2., y: b.origin.y + b.size.height / 2. })
+    })
+}
+
+/// Files let go over the window attach once each, on the composer's field as on the conversation.
+/// AppKit gives the field its drops itself, which GPUI headless does not show.
+#[cfg(not(target_os = "macos"))]
+fn a_drop_attaches_each_file_once() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("dropped");
+    std::fs::create_dir_all(&dir).unwrap();
+    let files: Vec<PathBuf> = ["one.txt", "two.txt", "three.txt"].map(|name| dir.join(name)).into();
+    files.iter().for_each(|file| std::fs::write(file, "text").unwrap());
+    for (target, count, held) in ["composer.field", "thread"]
+        .into_iter()
+        .flat_map(|target| [(target, 1, false), (target, 3, false), (target, 1, true), (target, 3, true)])
+    {
+        let text = nd_gpui::gpui_platform::current_platform(true).text_system();
+        let mut cx =
+            HeadlessAppContext::with_platform(text, Arc::new(()), nd_gpui::gpui_platform::current_headless_renderer);
+        let cx = &mut cx;
+        let mut window = None;
+        // What nd's runtime passes on as `SystemEvent::FileDrop`.
+        let dropped = Rc::new(RefCell::new(Vec::new()));
+        let host = &cx.update(|cx| {
+            GpuiHost::builder().quit_when_empty(false).start(cx, |app| {
+                let backend = app.backend_as::<GpuiBackend>().unwrap().clone();
+                let drops = dropped.clone();
+                backend.on_file_drop(move |window, paths, at| drops.borrow_mut().push((window, paths, at)));
+                app.set_global(nd::components::Chrome(GpuiChrome::new(backend)));
+                window = Some(messages::open_demo_with(app, (960., 620.), Some(ALEX)).id());
+            })
+        });
+        let window = window.unwrap();
+        settle(cx, host);
+        let at = centre(host, window, target).expect(target);
+        let (position, modifiers) = (point(px(at.x), px(at.y)), Modifiers::default());
+        let paths = ExternalPaths(files[..count].to_vec().into());
+        // Wayland names the files at once, or only after they were let go.
+        let events = if held {
+            vec![
+                FileDropEvent::Awaited(Some((position, modifiers))),
+                FileDropEvent::Held { position, modifiers },
+                FileDropEvent::Arrived(Some(paths)),
+            ]
+        } else {
+            vec![
+                FileDropEvent::Entered { position, paths },
+                FileDropEvent::Pending { position },
+                FileDropEvent::Submit { position },
+            ]
+        };
+        for event in events {
+            cx.update(|gcx| {
+                host.window_handle(window)
+                    .unwrap()
+                    .update(gcx, |_, window, cx| window.dispatch_event(PlatformInput::FileDrop(event), cx))
+                    .unwrap();
+            });
+            draw(cx, host);
+        }
+        settle(cx, host);
+        for (window, paths, position) in dropped.take() {
+            let event = nd::system::SystemEvent::FileDrop { window, paths, position: Some(position) };
+            cx.update(|gcx| host.update(gcx, |app| messages::notify::event(&event, app)));
+        }
+        settle(cx, host);
+        let mut names = host.read(|app| {
+            let tree = app.semantic_window(window).unwrap();
+            let chips =
+                tree.root.iter().filter(|n| n.test_id.as_deref().is_some_and(|id| id.starts_with("composer.chip.")));
+            chips
+                .flat_map(|chip| chip.iter().map(|n| n.name.clone()))
+                .filter(|n| n.ends_with(".txt"))
+                .collect::<Vec<_>>()
+        });
+        names.sort();
+        let mut wanted: Vec<_> = files[..count].iter().map(|f| f.file_name().unwrap().to_str().unwrap()).collect();
+        wanted.sort();
+        assert_eq!(names, wanted, "{count} on {target}, named late: {held}");
+    }
+}
+
 /// After a conversation was scrolled, a click on a picture or a document in it opens that one's
 /// preview: the rows that left the view, above and below, take none of it.
 fn a_click_after_scrolling_opens_what_it_is_on() {
@@ -284,7 +394,7 @@ fn a_click_after_scrolling_opens_what_it_is_on() {
                 ("att-demo-att-3", "IMG_0911.HEIC"),
                 ("att-demo-file-1", "Booking confirmation.pdf"),
             ] {
-                let Some(at) = centre(host, window, id).filter(|at| (top..bottom).contains(&at.y)) else { continue };
+                let Some(at) = drawn(host, window, id).filter(|at| (top..bottom).contains(&at.y)) else { continue };
                 *hit.entry(id).or_insert(0) += 1;
                 click(cx, host, window, at);
                 for _ in 0..20 {
@@ -692,14 +802,18 @@ fn sidebar_selection() {
     assert_ne!(*end.get_pixel(x, between), ink);
     assert_eq!(*end.get_pixel(x, family.y as u32 * scale), ink);
 
-    let incoming = messages_core::Message {
-        guid: "demo-reorder".into(),
-        chat_guid: FAMILY.into(),
-        text: "On the way".into(),
-        date: messages::ui::now_ms(),
-        ..Default::default()
+    // Through the demo's server, or its next chat list would put the conversation back.
+    store.send(FAMILY, "On the way", None);
+    let sent = || {
+        let state = store.state();
+        let last = state.messages[FAMILY].last().unwrap();
+        last.text == "On the way" && last.guid.starts_with("demo-msg-")
     };
-    store.apply_message(incoming, messages_core::store::Arrival::Socket);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !sent() {
+        assert!(std::time::Instant::now() < deadline, "the message is not sent");
+        draw(&mut cx, &host);
+    }
     deliver(&mut cx, messages_core::StoreEvent::ChatList);
     let moved = centre(&host, window, "chat-chat240119384759").unwrap();
     assert_eq!(moved.y, alex.y);
@@ -757,6 +871,8 @@ fn main() {
         return;
     };
     a_click_after_scrolling_opens_what_it_is_on();
+    #[cfg(not(target_os = "macos"))]
+    a_drop_attaches_each_file_once();
     react_and_reply();
     if preset == Preset::Adwaita {
         sidebar_selection();

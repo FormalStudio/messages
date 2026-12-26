@@ -30,7 +30,7 @@ pub fn install(cx: &mut App) {
     nd::system::on_event(&nd::system::system(), event);
 }
 
-pub(crate) fn event(event: &SystemEvent, cx: &mut App) {
+pub fn event(event: &SystemEvent, cx: &mut App) {
     match event {
         SystemEvent::NotificationClicked { data, .. } => {
             let chat = data.as_ref().and_then(|d| d.get("chat")).and_then(|c| c.as_str()).map(str::to_owned);
