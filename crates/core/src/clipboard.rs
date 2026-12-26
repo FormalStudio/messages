@@ -67,32 +67,42 @@ async fn save_clipboard_image(dir: &Path, mime: &str, bytes: &[u8]) -> io::Resul
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-async fn linux_clipboard_attachments(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-    let types = if wayland {
+async fn linux_types(wayland: bool) -> Vec<String> {
+    if wayland {
         command_lines("wl-paste", &["--list-types"]).await
     } else {
         command_lines("xclip", &["-selection", "clipboard", "-t", "TARGETS", "-o"]).await
-    };
+    }
+}
 
-    if types.iter().any(|t| t == "text/uri-list") {
-        let bytes = if wayland {
-            command_output("wl-paste", &["--type", "text/uri-list"]).await
-        } else {
-            command_output("xclip", &["-selection", "clipboard", "-t", "text/uri-list", "-o"]).await
-        };
-        let paths = parse_uri_list(&String::from_utf8_lossy(&bytes));
-        if !paths.is_empty() {
-            return Ok(paths);
-        }
+#[cfg(all(unix, not(target_os = "macos")))]
+async fn linux_read(wayland: bool, mime: &str) -> Vec<u8> {
+    if wayland {
+        command_output("wl-paste", &["--type", mime]).await
+    } else {
+        command_output("xclip", &["-selection", "clipboard", "-t", mime, "-o"]).await
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+async fn linux_files(wayland: bool, types: &[String]) -> Vec<PathBuf> {
+    if !types.iter().any(|t| t == "text/uri-list") {
+        return vec![];
+    }
+    parse_uri_list(&String::from_utf8_lossy(&linux_read(wayland, "text/uri-list").await))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+async fn linux_clipboard_attachments(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let types = linux_types(wayland).await;
+    let paths = linux_files(wayland, &types).await;
+    if !paths.is_empty() {
+        return Ok(paths);
     }
 
     let Some(image_type) = types.into_iter().find(|t| t.starts_with("image/")) else { return Ok(vec![]) };
-    let bytes = if wayland {
-        command_output("wl-paste", &["--type", &image_type]).await
-    } else {
-        command_output("xclip", &["-selection", "clipboard", "-t", &image_type, "-o"]).await
-    };
+    let bytes = linux_read(wayland, &image_type).await;
     Ok(vec![save_clipboard_image(dir, &image_type, &bytes).await?])
 }
 
@@ -182,6 +192,28 @@ pub async fn clipboard_attachments(dir: PathBuf) -> io::Result<Vec<PathBuf>> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         linux_clipboard_attachments(&dir).await
+    }
+}
+
+/// The files a file manager copied. None when there is a picture and no text beside them: a text
+/// field takes that picture itself.
+#[cfg(not(target_os = "macos"))]
+pub async fn copied_files() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        let script = "Add-Type -AssemblyName System.Windows.Forms\n[Windows.Forms.Clipboard]::GetFileDropList()";
+        let printed = crate::windows::powershell(script, &std::collections::HashMap::new()).await;
+        pasted(&printed.unwrap_or_default(), Ok(())).unwrap_or_default()
+    }
+    #[cfg(not(windows))]
+    {
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let types = linux_types(wayland).await;
+        let text = |t: &String| t.starts_with("text/plain") || t == "UTF8_STRING";
+        if types.iter().any(|t| t.starts_with("image/")) && !types.iter().any(text) {
+            return vec![];
+        }
+        linux_files(wayland, &types).await
     }
 }
 

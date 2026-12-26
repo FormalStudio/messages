@@ -4,6 +4,8 @@
 //! calls `set_draft`, which wakes nothing but the draft's own watchers.
 
 use std::collections::HashMap;
+#[cfg(not(target_os = "macos"))]
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -38,7 +40,10 @@ const EFFECTS: [(&str, &str); 13] = [
     ("celebration", "Celebration"),
 ];
 
-actions!(composer, [EditLast, PasteAttachments, ChooseFiles, ShowGifs, ShowEffects, ShowSendLater, AttachByPath]);
+actions!(
+    composer,
+    [EditLast, Paste, PasteAttachments, ChooseFiles, ShowGifs, ShowEffects, ShowSendLater, AttachByPath]
+);
 
 pub const CONTEXT: &str = "Composer";
 
@@ -47,6 +52,9 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("up", EditLast, Some(CONTEXT)),
         KeyBinding::new("secondary-shift-v", PasteAttachments, Some(CONTEXT)),
     ]);
+    // AppKit's field takes copied files itself. GPUI's pastes the text beside them, their paths.
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([KeyBinding::new("ctrl-v", Paste, Some(CONTEXT))]);
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -65,6 +73,47 @@ struct GifState {
     epoch: u64,
     loading: bool,
     items: Vec<Gif>,
+}
+
+/// The text the field pastes for files that were attached, on its way out of the draft of `chat`.
+#[cfg(not(target_os = "macos"))]
+struct PastedPaths {
+    chat: String,
+    /// The draft in front of the paste.
+    before: String,
+    paths: String,
+}
+
+/// Whether `text` can be what a file manager puts beside the files it copied: a path or a file URI
+/// in each line.
+#[cfg(not(target_os = "macos"))]
+fn names_files(text: &str) -> bool {
+    let named = |line: &str| line.starts_with("file://") || Path::new(line).is_absolute();
+    !text.trim().is_empty() && text.lines().map(str::trim).filter(|line| !line.is_empty()).all(named)
+}
+
+/// `text` as it is without the `paths` that were pasted into `before`, or `None` when they are not
+/// in it yet.
+#[cfg(not(target_os = "macos"))]
+fn without_paths(text: &str, before: &str, paths: &str) -> Option<String> {
+    let had = before.matches(paths).count();
+    if text.matches(paths).count() <= had {
+        return None;
+    }
+    // Nothing else changed: what the paste replaced comes back too.
+    let alone = |(at, _): (usize, &str)| {
+        let (front, back) = (&text[..at], &text[at + paths.len()..]);
+        front.len() + back.len() <= before.len() && before.starts_with(front) && before.ends_with(back)
+    };
+    if text.match_indices(paths).any(alone) {
+        return Some(before.to_owned());
+    }
+    let mut left = text.to_owned();
+    while left.matches(paths).count() > had {
+        let at = left.rfind(paths)?;
+        left.replace_range(at..at + paths.len(), "");
+    }
+    Some(left)
 }
 
 pub struct Composer {
@@ -92,6 +141,8 @@ pub struct Composer {
     clipboard_notice: bool,
     gif: GifState,
     klipy: Option<Arc<KlipyClient>>,
+    #[cfg(not(target_os = "macos"))]
+    pasted_paths: Option<PastedPaths>,
     /// The field takes focus once the conversation, reply or edit it is for changes.
     focus_for: Option<(String, Option<String>, Option<String>)>,
 }
@@ -119,6 +170,8 @@ impl Composer {
             clipboard_notice: false,
             gif: GifState::default(),
             klipy: None,
+            #[cfg(not(target_os = "macos"))]
+            pasted_paths: None,
             focus_for: None,
         }
     }
@@ -208,6 +261,10 @@ impl Composer {
         {
             self.last_draft = text.to_string();
             store.set_draft(&chat, text);
+        }
+        #[cfg(not(target_os = "macos"))]
+        if let ComposerEvent::Edited(_) = event {
+            self.take_paths_out(cx);
         }
         cx.notify();
     }
@@ -401,6 +458,59 @@ impl Composer {
         let Some(target) = target else { return false };
         store.set_editing(&chat, Some(&target));
         true
+    }
+
+    /// Attaches the files on the clipboard, if any, beside the field's own paste of its text. The
+    /// field keeps what is typed behind a paste behind it, so it is left to paste everything, and
+    /// the paths of attached files are taken out again.
+    #[cfg(not(target_os = "macos"))]
+    fn paste_files(&mut self, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat.clone().filter(|_| self.popover == Popover::None) else { return };
+        if bridge::store(cx).is_some_and(|store| !store.state().capabilities.send_files) {
+            return;
+        }
+        let before = self.draft.text.to_string();
+        let weak = cx.weak_entity();
+        nd::clipboard::read_text(cx, move |text, cx| {
+            if text.as_deref().is_some_and(|text| !names_files(text)) {
+                return;
+            }
+            weak.update(cx, |this, cx| {
+                // Held until the files are known, or Return would send the paths.
+                let id = text.is_some().then(|| this.await_files(cx));
+                let files = messages_core::clipboard::copied_files();
+                crate::rt::spawn_for(cx.weak_entity(), files, move |this, files, cx| {
+                    if let Some(paths) = text.filter(|_| !files.is_empty()) {
+                        this.pasted_paths = Some(PastedPaths { chat: chat.clone(), before, paths });
+                        this.take_paths_out(cx);
+                    }
+                    match id {
+                        Some(id) => this.files_arrived(&id, &chat, files, cx),
+                        None if !files.is_empty() => this.stage_files_in(&chat, files, cx),
+                        None => {}
+                    }
+                });
+            });
+        });
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn take_paths_out(&mut self, cx: &mut Context<Self>) {
+        let Some(pasted) = self.pasted_paths.take() else { return };
+        let open = self.chat.as_ref() == Some(&pasted.chat);
+        let store = bridge::store(cx);
+        let text = if open {
+            self.draft.text.to_string()
+        } else {
+            store.as_ref().and_then(|store| store.state().drafts.get(&pasted.chat).cloned()).unwrap_or_default()
+        };
+        match without_paths(&text, &pasted.before, &pasted.paths) {
+            Some(text) if open => self.change(&ComposerEvent::Edited(text.into()), cx),
+            Some(text) => store.into_iter().for_each(|store| store.set_draft(&pasted.chat, &text)),
+            // The field pastes them later.
+            None if open => self.pasted_paths = Some(pasted),
+            None => {}
+        }
     }
 
     fn paste_attachments(&mut self, cx: &mut Context<Self>) {
@@ -986,6 +1096,14 @@ impl Render for Composer {
                     cx.propagate();
                 }
             }))
+            .map(|area| {
+                #[cfg(not(target_os = "macos"))]
+                let area = area.on_action(cx.listener(|this, _: &Paste, _, cx| {
+                    this.paste_files(cx);
+                    cx.propagate();
+                }));
+                area
+            })
             .on_action(cx.listener(|this, _: &PasteAttachments, _, cx| this.paste_attachments(cx)))
             .on_action(cx.listener(|this, _: &ChooseFiles, window, cx| this.choose_files(window, cx)))
             .on_action(cx.listener(|this, _: &ShowGifs, _, cx| this.open_panel(Popover::Gif, cx)))

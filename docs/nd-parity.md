@@ -98,7 +98,7 @@ The GPUI build stays the default until they close.
 ## Composer
 - [x] Draft per conversation, Return sends, grows to eight lines, pasted and dropped files stage (nd `composer`; t3 send)
 - [x] Reply and edit banners, Escape clears them, Up edits my last message (code)
-- [x] Attach through the native file picker; Cmd/Ctrl+Shift+V pastes files from the clipboard (code)
+- [x] Attach through the native file picker; Ctrl+V and Cmd/Ctrl+Shift+V paste files from the clipboard (code)
 - [x] GIF picker with search, favorites and trending (code; needs a Klipy key)
 - [x] Effect picker, scheduled sends list, send-later options and typed time (code)
 - [x] Autofocus on chat, reply or edit change (code)

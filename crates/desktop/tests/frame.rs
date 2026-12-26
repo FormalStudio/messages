@@ -361,6 +361,103 @@ fn a_drop_attaches_each_file_once() {
     }
 }
 
+/// Where the `wl-paste` of the `preset` run is, and the types and data it gives. Two presets can
+/// run at once, so each has its own.
+#[cfg(target_os = "linux")]
+fn wl_paste(preset: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("frame/bin").join(preset)
+}
+
+/// Ctrl+V of copied files attaches each once and leaves the text as it was. Copied text, a path
+/// too, is pasted, and a picture attaches once.
+#[cfg(target_os = "linux")]
+fn copied_files_attach_and_copied_text_pastes() {
+    use nd_gpui::gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat};
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = wl_paste(&std::env::var("ND_PRESET").unwrap());
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = bin.join("wl-paste");
+    let [types, list] = ["types", "list"].map(|name| bin.join(name));
+    let body = format!(
+        "#!/bin/sh\nsleep 0.1\n[ \"$1\" = --list-types ] && exec cat '{}'\nexec cat '{}'\n",
+        types.display(),
+        list.display()
+    );
+    std::fs::write(&script, body).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let files: Vec<PathBuf> = ["one.txt", "two.txt", "three.txt"].map(|name| bin.join(name)).into();
+    files.iter().for_each(|file| std::fs::write(file, "text").unwrap());
+    let paths = |n: usize| files[..n].iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join("\n");
+    let uris = |n: usize| files[..n].iter().map(|f| format!("file://{}\r\n", f.display())).collect::<String>();
+
+    let text = nd_gpui::gpui_platform::current_platform(true).text_system();
+    let mut cx =
+        HeadlessAppContext::with_platform(text, Arc::new(()), nd_gpui::gpui_platform::current_headless_renderer);
+    let cx = &mut cx;
+    let mut window = None;
+    let host = &cx.update(|cx| {
+        GpuiHost::builder().quit_when_empty(false).start(cx, |app| {
+            let backend = app.backend_as::<GpuiBackend>().unwrap().clone();
+            app.set_global(nd::components::Chrome(GpuiChrome::new(backend)));
+            window = Some(messages::open_demo_with(app, (960., 620.), Some(ALEX)).id());
+        })
+    });
+    let window = window.unwrap();
+    settle(cx, host);
+    let at = centre(host, window, "composer.field").unwrap();
+    click(cx, host, window, at);
+    let now = || {
+        host.read(|app| {
+            let tree = app.semantic_window(window).unwrap();
+            let id = |n: &nd_ui::SemanticNode, id: &str| n.test_id.as_deref().is_some_and(|at| at.starts_with(id));
+            let field = tree.root.iter().find(|n| id(n, "composer.field")).unwrap().value.clone().unwrap_or_default();
+            (field, tree.root.iter().filter(|n| id(n, "composer.chip.")).count())
+        })
+    };
+    let gtk = "text/uri-list\ntext/plain;charset=utf-8\n";
+    let string = |text: &str| Some(ClipboardItem::new_string(text.to_owned()));
+    let picture = Image::from_bytes(ImageFormat::Png, b"pixels".to_vec());
+    let picture = Some(ClipboardItem { entries: vec![ClipboardEntry::Image(picture)] });
+    // What the field reads, what `wl-paste` lists and gives, the keys, the field and the chips after.
+    let cases = [
+        (string(&paths(1)), gtk, uris(1), "ctrl-v", "", 1),
+        (string(&paths(3)), gtk, uris(3), "ctrl-v", "", 3),
+        (string(&uris(3)), gtk, uris(3), "ctrl-v", "", 3),
+        (string(&paths(2)), gtk, uris(2), "h i ctrl-v y o", "hiyo", 2),
+        (string(&paths(2)), gtk, uris(2), "h i ctrl-a ctrl-v", "hi", 2),
+        (string("words"), "text/plain;charset=utf-8\n", String::new(), "ctrl-v", "words", 0),
+        (string("/etc/hosts"), "text/plain;charset=utf-8\n", String::new(), "ctrl-v", "/etc/hosts", 0),
+        (picture, "image/png\ntext/uri-list\n", uris(1), "ctrl-v", "", 1),
+    ];
+    for (n, (item, listed, given, keys, field, chips)) in cases.into_iter().enumerate() {
+        cx.update(|gcx| gcx.write_to_clipboard(item.unwrap()));
+        std::fs::write(&types, listed).unwrap();
+        std::fs::write(&list, given).unwrap();
+        press(cx, host, window, keys);
+        // Long enough for a second attachment or a late text to show.
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        while std::time::Instant::now() < end || now() != (field.to_owned(), chips) {
+            let late = end + std::time::Duration::from_secs(15);
+            assert!(std::time::Instant::now() < late, "case {n}: {:?}, not {:?}", now(), (field, chips));
+            draw(cx, host);
+        }
+        press(cx, host, window, "ctrl-a backspace");
+        while now().1 > 0 {
+            let remove = host.read(|app| {
+                let tree = app.semantic_window(window).unwrap();
+                let mut ids = tree.root.iter().filter_map(|n| n.test_id.clone());
+                ids.find(|id| id.starts_with("composer.remove.")).unwrap()
+            });
+            let at = centre(host, window, &remove).unwrap();
+            click(cx, host, window, at);
+        }
+        let at = centre(host, window, "composer.field").unwrap();
+        click(cx, host, window, at);
+        assert_eq!(now(), (String::new(), 0), "after case {n}");
+    }
+}
+
 /// After a conversation was scrolled, a click on a picture or a document in it opens that one's
 /// preview: the rows that left the view, above and below, take none of it.
 fn a_click_after_scrolling_opens_what_it_is_on() {
@@ -860,7 +957,12 @@ fn main() {
     let Some(preset) = Preset::forced() else {
         let presets = std::env::var("FRAME_PRESETS").unwrap_or_else(|_| "fluent,adwaita".to_owned());
         for name in presets.split(',').filter(|n| !n.is_empty()) {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            #[cfg(target_os = "linux")]
+            child
+                .env("WAYLAND_DISPLAY", "none")
+                .env("PATH", format!("{}:{}", wl_paste(name).display(), std::env::var("PATH").unwrap_or_default()));
+            let status = child
                 .env("ND_PRESET", name)
                 .env("XDG_CONFIG_HOME", dir.join("config"))
                 .env("XDG_STATE_HOME", dir.join("state"))
@@ -873,6 +975,8 @@ fn main() {
     a_click_after_scrolling_opens_what_it_is_on();
     #[cfg(not(target_os = "macos"))]
     a_drop_attaches_each_file_once();
+    #[cfg(target_os = "linux")]
+    copied_files_attach_and_copied_text_pastes();
     react_and_reply();
     if preset == Preset::Adwaita {
         sidebar_selection();
