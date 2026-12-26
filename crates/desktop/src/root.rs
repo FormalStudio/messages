@@ -9,12 +9,14 @@ use messages_core::conversations::{conversation_chats, conversation_guid, conver
 use messages_core::model::takes_reaction;
 use messages_core::petrel;
 use messages_core::private::{link, scrub};
+use messages_core::store::Session;
 use messages_core::transport::{ConnectionStatus, ReactOptions, TransportKind};
 use messages_core::{Capabilities, Message, MessagesStore, StoreOptions, can_answer, chat_title, reaction_part};
 use nd::prelude::*;
 
 use crate::actions::*;
 use crate::bridge::{Bridge, ConfigHandle, StoreHandle, Topic};
+use crate::composer::Carried;
 use crate::reactions;
 use crate::rows::can_edit;
 use crate::ui::Look;
@@ -105,13 +107,18 @@ pub struct Root {
     info_open: bool,
     focus_search: bool,
     pub(crate) new_chat: Option<Entity<new_chat::NewChat>>,
+    /// The new message that was sent and did not start a conversation yet, or has files left, on
+    /// screen or not. It is what New Message shows until that is over, or it is cancelled.
+    pub(crate) unstarted: Option<Entity<new_chat::NewChat>>,
+    /// New messages that are not on screen while there is another, the oldest first.
+    pub(crate) waiting: Vec<Entity<new_chat::NewChat>>,
     switcher: switcher::Switcher,
     toast: Option<(String, SharedString)>,
     toast_epoch: u64,
     sidebar: Entity<sidebar::Sidebar>,
     header: Entity<header::Header>,
     thread: Entity<thread::Thread>,
-    composer: Entity<composer::Composer>,
+    pub(crate) composer: Entity<composer::Composer>,
     details: Entity<details::Details>,
     connect: Entity<connect::Connect>,
     /// The conversation that shows, and whether the new message screen covers it.
@@ -145,6 +152,8 @@ impl Root {
             info_open: false,
             focus_search: false,
             new_chat: None,
+            waiting: Vec::new(),
+            unstarted: None,
             switcher: switcher::Switcher::default(),
             toast: None,
             toast_epoch: 0,
@@ -286,8 +295,69 @@ impl Root {
             return self.report(why, cx);
         }
         self.set_info(false, cx);
+        if self.unstarted.is_none() && !self.waiting.is_empty() {
+            self.unstarted = Some(self.waiting.remove(0));
+        }
         let root = cx.weak_entity();
-        self.new_chat = Some(cx.new(|cx| new_chat::NewChat::new(root, cx)));
+        self.new_chat = self.unstarted.clone().or_else(|| Some(cx.new(|cx| new_chat::NewChat::new(root, cx))));
+        cx.notify();
+    }
+
+    /// Throws the new message away, unless it is on its way.
+    pub fn cancel_new_chat(&mut self, cx: &mut Context<Self>) {
+        let written = self.unstarted.as_ref().or(self.new_chat.as_ref());
+        if written.is_some_and(|new_chat| new_chat.read(cx).busy) {
+            return;
+        }
+        self.unstarted = None;
+        self.close_new_chat(cx);
+    }
+
+    /// Puts `files` in the conversation `chat`, and gives back those it does not take.
+    pub fn hand_over(
+        &mut self,
+        chat: &str,
+        to: Vec<new_chat::Recipient>,
+        session: Session,
+        files: Vec<Carried>,
+        cx: &mut Context<Self>,
+    ) -> Vec<Carried> {
+        self.composer.update(cx, |composer, cx| composer.take_over(chat, to, session, files, cx))
+    }
+
+    /// Files that waited in a conversation of another account or server are a new message of their
+    /// own again: what is being written is for others.
+    fn take_back(&mut self, cx: &mut Context<Self>) {
+        let stranded = self.composer.update(cx, |composer, cx| composer.stranded(cx));
+        if stranded.is_empty() {
+            return;
+        }
+        let root = cx.weak_entity();
+        for (to, files) in stranded {
+            self.waiting.push(cx.new(|cx| new_chat::NewChat::recovered(root.clone(), to, files, cx)));
+        }
+        self.report(format!("{} The files have not been sent. They are in New Message.", new_chat::moved(cx)), cx);
+    }
+
+    /// Shows the new message that has waited longest. The one on screen waits in its place.
+    pub fn show_waiting(&mut self, cx: &mut Context<Self>) {
+        let shown = self.unstarted.as_ref().or(self.new_chat.as_ref());
+        if self.waiting.is_empty() || shown.is_some_and(|shown| shown.read(cx).busy) {
+            return;
+        }
+        let next = self.waiting.remove(0);
+        let shown = shown.filter(|shown| !shown.read(cx).is_empty(cx)).cloned();
+        self.waiting.extend(shown);
+        self.unstarted = Some(next.clone());
+        self.new_chat = Some(next);
+        cx.notify();
+    }
+
+    /// `started` has its conversation. A message that was begun since stays.
+    pub fn finish_new_chat(&mut self, started: &Entity<new_chat::NewChat>, cx: &mut Context<Self>) {
+        self.unstarted.take_if(|unstarted| unstarted == started);
+        self.waiting.retain(|waiting| waiting != started);
+        self.new_chat.take_if(|shown| shown == started);
         cx.notify();
     }
 
@@ -325,7 +395,7 @@ impl Root {
     /// Files dropped on the window or picked: staged in the composer of the open chat.
     pub fn attach_files(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
         if let Some(new_chat) = &self.new_chat {
-            new_chat.update(cx, |new_chat, cx| new_chat.refuse_attachments(cx));
+            new_chat.update(cx, |new_chat, cx| new_chat.attach_files(paths, cx));
             return;
         }
         let Some(chat) = self.selected() else {
@@ -429,7 +499,7 @@ impl Root {
         });
     }
 
-    fn clear_toast(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn clear_toast(&mut self, cx: &mut Context<Self>) {
         if let Some(store) = self.store() {
             store.clear_error();
         }
@@ -879,6 +949,7 @@ fn empty_state(status: ConnectionStatus, reason: Option<String>, look: Look) -> 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::trace::once(&crate::trace::FIRST_RENDER, "first render");
+        self.take_back(cx);
         self.sync_toast(cx);
         crate::notify::sync_tray(cx);
         let (status, reason, has_chats, demo) = match self.store() {
@@ -978,7 +1049,19 @@ impl Render for Root {
             empty_state(status, reason, look)
         };
 
-        let toasts = self.toast.as_ref().map(|(_, text)| toast("error", text.clone()).timeout(TOAST_FOR));
+        // A toast lies over the bottom of the window, where the files of a message have their buttons.
+        let problem = self.toast.as_ref().map(|(_, text)| text.clone());
+        let beside_files = match &self.new_chat {
+            Some(new_chat) => new_chat.read(cx).has_files(cx),
+            None => self.composer.read(cx).shows_handed(cx),
+        };
+        let (problem, toasts) = if beside_files { (problem, None) } else { (None, problem) };
+        if let Some(new_chat) = self.new_chat.clone() {
+            let others = self.waiting.len();
+            new_chat.update(cx, |new_chat, cx| new_chat.set_around(problem.clone(), others, cx));
+        }
+        self.composer.update(cx, |composer, cx| composer.set_problem(problem, cx));
+        let toasts = toasts.map(|text| toast("error", text).timeout(TOAST_FOR));
         let switcher = self.switcher.element(self.store(), cx);
         let bar = match look {
             Look::Mac => {
@@ -1042,11 +1125,14 @@ impl Render for Root {
                             .leading(primary_menu())
                     };
                 }
-                if self.new_chat.is_some() {
+                if let Some(new_chat) = &self.new_chat {
                     bar = bar.centered_item(label("New Message").font_weight(FontWeight::BOLD));
-                    if !compact {
-                        bar = bar.item(button("new-chat-cancel", "Cancel").on_click(|_, _, cx| {
-                            with_root(cx, |root, cx| root.close_new_chat(cx));
+                    // Back leaves one that was never sent, and keeps one that was.
+                    if !compact || self.unstarted.is_some() {
+                        let new_chat = new_chat.read(cx);
+                        let cancel = button("new-chat-cancel", new_chat.cancel_label()).disabled(new_chat.busy);
+                        bar = bar.item(cancel.on_click(|_, _, cx| {
+                            with_root(cx, |root, cx| root.cancel_new_chat(cx));
                         }));
                     }
                 }

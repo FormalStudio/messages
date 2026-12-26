@@ -9,11 +9,11 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use messages_core::transport::ReactOptions;
+use messages_core::transport::{ConnectionStatus, ReactOptions};
 use nd_backend_gpui::{GpuiBackend, GpuiChrome, GpuiHost};
 use nd_gpui::gpui::{
-    ExternalPaths, FileDropEvent, HeadlessAppContext, InputEvent, Modifiers, PlatformInput, ScrollDelta, ScrollEvent,
-    TouchPhase, point, px, size,
+    ExternalPaths, FileDropEvent, HeadlessAppContext, InputEvent, KeyDownEvent, KeyUpEvent, Modifiers, PlatformInput,
+    ScrollDelta, ScrollEvent, TouchPhase, point, px, size,
 };
 use nd_theme::{OsTheme, Preset, Scheme, ThemeRegistry};
 use nd_ui::semantics::{MouseButton, PointerPhase, SyntheticInput};
@@ -137,6 +137,11 @@ fn right_click(cx: &mut HeadlessAppContext, host: &GpuiHost, window: WindowId, a
 }
 
 fn double_click(cx: &mut HeadlessAppContext, host: &GpuiHost, window: WindowId, at: Point) {
+    post_double_click(cx, host, window, at);
+    settle(cx, host);
+}
+
+fn post_double_click(cx: &mut HeadlessAppContext, host: &GpuiHost, window: WindowId, at: Point) {
     // Both at once: frames in between can take longer than a double click may.
     cx.update(|gcx| {
         host.update(gcx, |app| {
@@ -146,7 +151,6 @@ fn double_click(cx: &mut HeadlessAppContext, host: &GpuiHost, window: WindowId, 
             }
         })
     });
-    settle(cx, host);
 }
 
 fn open_menu(host: &GpuiHost, window: WindowId) -> Option<nd_ui::SemanticNode> {
@@ -176,6 +180,18 @@ fn press(cx: &mut HeadlessAppContext, host: &GpuiHost, window: WindowId, keys: &
         cx.update(|gcx| host.update(gcx, |app| app.synthesize(window, &SyntheticInput::Key(keystroke)).unwrap()));
         settle(cx, host);
     }
+}
+
+/// Return held down: its repeats come faster than frames may.
+fn hold_return(cx: &mut HeadlessAppContext, host: &GpuiHost, window: WindowId) {
+    cx.update(|gcx| {
+        host.update(gcx, |app| {
+            for _ in 0..3 {
+                let enter = nd_ui::Keystroke::parse("enter").unwrap();
+                app.synthesize(window, &SyntheticInput::Key(enter)).expect("posted");
+            }
+        })
+    });
 }
 
 /// Two fingers on the trackpad, moved to the right by `dx` at `at`; they stay down.
@@ -361,6 +377,488 @@ fn a_drop_attaches_each_file_once() {
     }
 }
 
+/// Ctrl+V of a picture attaches it once, in a conversation and in a new message. Copied text is
+/// pasted. AppKit's field takes its pastes itself.
+#[cfg(not(target_os = "macos"))]
+fn a_pasted_picture_attaches_once() {
+    use nd_gpui::gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat};
+
+    let text = nd_gpui::gpui_platform::current_platform(true).text_system();
+    let mut cx =
+        HeadlessAppContext::with_platform(text, Arc::new(()), nd_gpui::gpui_platform::current_headless_renderer);
+    let cx = &mut cx;
+    let mut window = None;
+    let host = &cx.update(|cx| {
+        GpuiHost::builder().quit_when_empty(false).start(cx, |app| {
+            let backend = app.backend_as::<GpuiBackend>().unwrap().clone();
+            app.set_global(nd::components::Chrome(GpuiChrome::new(backend)));
+            window = Some(messages::open_demo_with(app, (960., 620.), Some(ALEX)).id());
+        })
+    });
+    let window = window.unwrap();
+    settle(cx, host);
+    for composer in ["composer", "new-chat-composer"] {
+        if composer == "new-chat-composer" {
+            let at = centre(host, window, "new-chat").unwrap();
+            click(cx, host, window, at);
+        }
+        let (field, chip) = (format!("{composer}.field"), format!("{composer}.chip."));
+        let at = centre(host, window, &field).unwrap();
+        click(cx, host, window, at);
+        let now = || {
+            host.read(|app| {
+                let tree = app.semantic_window(window).unwrap();
+                let id = |n: &nd_ui::SemanticNode, id: &str| n.test_id.as_deref().is_some_and(|at| at.starts_with(id));
+                let text = tree.root.iter().find(|n| id(n, &field)).unwrap().value.clone().unwrap_or_default();
+                (text, tree.root.iter().filter(|n| id(n, &chip)).count())
+            })
+        };
+        cx.update(|gcx| gcx.write_to_clipboard(ClipboardItem::new_string("words".into())));
+        press(cx, host, window, "ctrl-v");
+        let picture = Image::from_bytes(ImageFormat::Png, b"pixels".to_vec());
+        cx.update(|gcx| gcx.write_to_clipboard(ClipboardItem { entries: vec![ClipboardEntry::Image(picture)] }));
+        press(cx, host, window, "ctrl-v");
+        // Long enough for a second one to show.
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        while std::time::Instant::now() < end || now() != ("words".to_owned(), 1) {
+            let late = end + std::time::Duration::from_secs(15);
+            assert!(std::time::Instant::now() < late, "{composer}: {:?}", now());
+            draw(cx, host);
+        }
+    }
+}
+
+/// What was meant for New Message and reaches the conversation that took its place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Late {
+    /// The second half of a double click.
+    Click,
+    /// The same, and Return, that waited in line behind a frame that took long.
+    QueuedClick,
+    QueuedReturn,
+    /// Return that is still down, by its repeats.
+    Held,
+}
+
+/// With as many files as it takes, a new message keeps its field and Send in the window, and so
+/// does the conversation that gets them. There nothing but their own button sends them, which
+/// stands where New Message had nothing to click.
+fn a_new_message_stays_in_reach() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("many");
+    std::fs::create_dir_all(&dir).unwrap();
+    let files: Vec<PathBuf> = (0..102).map(|n| dir.join(format!("a-file-with-a-long-name-{n:03}.txt"))).collect();
+    files.iter().for_each(|file| std::fs::write(file, "text").unwrap());
+    let sizes = [(960., 620.), (400., 700.)];
+    let sizes = sizes.into_iter().take(if Preset::current() == Preset::Adwaita { 2 } else { 1 });
+    let late = [(Late::Click, 100, 3), (Late::QueuedClick, 1, 3), (Late::QueuedReturn, 2, 1), (Late::Held, 2, 1)];
+    for ((width, height), (late, files_now, lines)) in sizes.flat_map(|size| late.map(|late| (size, late))) {
+        // The emoji button is where Send was, and GPUI headless has no Character Viewer.
+        if late == Late::QueuedClick && cfg!(target_os = "macos") {
+            continue;
+        }
+        let text = nd_gpui::gpui_platform::current_platform(true).text_system();
+        let mut cx =
+            HeadlessAppContext::with_platform(text, Arc::new(()), nd_gpui::gpui_platform::current_headless_renderer);
+        let cx = &mut cx;
+        let mut window = None;
+        let host = &cx.update(|cx| {
+            GpuiHost::builder().quit_when_empty(false).start(cx, |app| {
+                let backend = app.backend_as::<GpuiBackend>().unwrap().clone();
+                app.set_global(nd::components::Chrome(GpuiChrome::new(backend)));
+                window = Some(messages::open_demo_with(app, (width, height), None).id());
+            })
+        });
+        let window = window.unwrap();
+        settle(cx, host);
+        let count = |prefix: &str| {
+            host.read(|app| {
+                let tree = app.semantic_window(window).unwrap();
+                let ours = |n: &&nd_ui::SemanticNode| n.test_id.as_deref().is_some_and(|id| id.starts_with(prefix));
+                tree.root.iter().filter(ours).count()
+            })
+        };
+        let wait = |cx: &mut HeadlessAppContext, what: &str, done: &dyn Fn() -> bool| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while !done() {
+                assert!(std::time::Instant::now() < end, "{width}: {what}");
+                draw(cx, host);
+            }
+        };
+        let inside = |id: &str| {
+            let at = bounds(host, window, id).expect(id);
+            assert!(at.origin.y >= 0. && at.origin.y + at.size.height <= height, "{width}: {id} at {at:?}");
+        };
+        let save = |cx: &mut HeadlessAppContext, name: &str| {
+            let native = host.window_handle(window).unwrap();
+            let image = cx.capture_screenshot(native).unwrap();
+            let name = format!("{name}-{width}-{:?}.png", Preset::current());
+            image.save(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("frame").join(name)).unwrap();
+        };
+        if width > 900. {
+            for id in ["new-chat", "new-chat-cancel"] {
+                let at = centre(host, window, id).expect(id);
+                click(cx, host, window, at);
+            }
+            assert_eq!(count("new-chat-to"), 0);
+        }
+        for id in ["new-chat", "new-chat-to"] {
+            let at = centre(host, window, id).expect(id);
+            click(cx, host, window, at);
+        }
+        press(cx, host, window, "1 5 5 5 5 5 5 0 1 2 3 enter");
+        assert!(bounds(host, window, "recipient-0").is_some());
+        let opened = if files_now == 100 { files.clone() } else { files[..files_now].to_vec() };
+        let opened = nd::system::SystemEvent::OpenFiles(opened);
+        cx.update(|gcx| host.update(gcx, |app| messages::notify::event(&opened, app)));
+        settle(cx, host);
+        assert_eq!(count("new-chat-composer.chip."), files_now);
+        inside("new-chat-composer.files");
+        inside("new-chat-composer.field");
+        // Nothing to press for files alone.
+        assert_eq!(count("new-chat-composer.send"), 0);
+        let field = centre(host, window, "new-chat-composer.field").unwrap();
+        click(cx, host, window, field);
+        let line = bounds(host, window, "new-chat-composer.field").unwrap().size.height;
+        press(cx, host, window, if lines == 3 { "h i shift-enter h i shift-enter h i" } else { "h i" });
+        settle(cx, host);
+        let grown = bounds(host, window, "new-chat-composer.field").unwrap().size.height;
+        assert_eq!(lines == 3, grown > line + 20., "{width}: {line} to {grown}");
+        inside("new-chat-composer.field");
+        inside("new-chat-composer.send");
+        let later = bounds(host, window, "new-chat-files-later").expect("what becomes of the files");
+        assert!(later.origin.x + later.size.width <= width, "{width}: {later:?}");
+        if files_now == 100 {
+            save(cx, "new-files");
+        }
+
+        let clickable = host.read(|app| {
+            let tree = app.semantic_window(window).unwrap();
+            let shown = bounds(host, window, "new-chat-composer.files").unwrap();
+            let there = |node: &&nd_ui::SemanticNode| {
+                let id = node.test_id.as_deref().unwrap_or_default();
+                let control = node.kind == "Button" || id == "new-chat-to" || id.ends_with(".field");
+                let scrolled = id.contains(".remove.")
+                    && node.bounds.is_none_or(|at| {
+                        at.origin.y + at.size.height <= shown.origin.y
+                            || at.origin.y >= shown.origin.y + shown.size.height
+                    });
+                control && !scrolled
+            };
+            let nodes = tree.root.iter().filter(there);
+            let drawn = |id: &str, mut at: Rect| {
+                if id.contains(".remove.") {
+                    let end = (at.origin.y + at.size.height).min(shown.origin.y + shown.size.height);
+                    at.origin.y = at.origin.y.max(shown.origin.y);
+                    at.size.height = end - at.origin.y;
+                }
+                at
+            };
+            let nodes = nodes.filter_map(|node| Some((node.test_id.clone()?, node.bounds?)));
+            nodes.map(|(id, at)| (id.clone(), drawn(&id, at))).collect::<Vec<_>>()
+        });
+        for id in ["new-chat-to", "new-chat-composer.field", "new-chat-composer.send"] {
+            assert!(clickable.iter().any(|(at, _)| at == id), "{id} in {clickable:?}");
+        }
+        assert!(clickable.iter().any(|(id, _)| id.starts_with("new-chat-composer.remove.")));
+        let store = host.read(|app| messages::bridge::store(app).unwrap());
+        let uploads = || {
+            let state = store.state();
+            let files = state.messages.values().flatten().flat_map(|message| &message.attachments);
+            files.filter(|file| file.guid.starts_with("demo-upload-")).count()
+        };
+        let before = uploads();
+        let send = centre(host, window, "new-chat-composer.send").unwrap();
+        let pointer = |cx: &mut HeadlessAppContext| {
+            cx.update(|gcx| {
+                host.update(gcx, |app| {
+                    for phase in [PointerPhase::Down, PointerPhase::Up] {
+                        let input =
+                            SyntheticInput::Pointer { phase, at: send, button: MouseButton::Left, click_count: 1 };
+                        app.synthesize(window, &input).expect("posted");
+                    }
+                })
+            });
+        };
+        let there = || count("composer.handed.chip.") == files_now && count("new-chat-composer.field") == 0;
+        if late == Late::Click {
+            post_double_click(cx, host, window, send);
+        } else {
+            pointer(cx);
+        }
+        if matches!(late, Late::QueuedClick | Late::QueuedReturn) {
+            // The app has the conversation up, and GPUI has not drawn it.
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while !there() {
+                assert!(std::time::Instant::now() < end, "{width} {late:?}: the conversation");
+                cx.update(|gcx| host.update(gcx, nd::system::run_pending));
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if late == Late::QueuedClick {
+                pointer(cx)
+            } else {
+                hold_return(cx, host, window)
+            }
+            for stall in [50, 850] {
+                std::thread::sleep(std::time::Duration::from_millis(stall));
+                cx.update(|gcx| host.update(gcx, nd::system::run_pending));
+            }
+        }
+        wait(cx, "the conversation", &there);
+        if late == Late::Held {
+            for _ in 0..3 {
+                let repeat = PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke: nd_ui::Keystroke::parse("enter").unwrap(),
+                    is_held: true,
+                    prefer_character_input: false,
+                });
+                cx.update(|gcx| {
+                    let native = host.window_handle(window).unwrap();
+                    native.update(gcx, |_, window, cx| window.dispatch_event(repeat, cx)).unwrap();
+                });
+                settle(cx, host);
+            }
+        }
+        settle(cx, host);
+        let waiting = |cx: &mut HeadlessAppContext| {
+            settle(cx, host);
+            assert_eq!((count("composer.handed.chip."), uploads()), (files_now, before), "{width} {late:?}");
+            assert_eq!(store.pending_sends(), 0, "{width} {late:?}");
+        };
+        waiting(cx);
+        inside("composer.field");
+        inside("composer.handed");
+        if files_now == 100 {
+            save(cx, "handed-files");
+        }
+        // The whole row takes the place of the files, whose own controls are at the same chips.
+        for id in ["composer.handed.send", "composer.handed.discard", "composer.handed"] {
+            inside(id);
+            let ours = bounds(host, window, id).unwrap();
+            let apart = |at: &Rect| {
+                at.origin.x + at.size.width <= ours.origin.x
+                    || ours.origin.x + ours.size.width <= at.origin.x
+                    || at.origin.y + at.size.height <= ours.origin.y
+                    || ours.origin.y + ours.size.height <= at.origin.y
+            };
+            let files = |at: &str| id == "composer.handed" && at.starts_with("new-chat-composer.remove.");
+            let under: Vec<_> = clickable.iter().filter(|(at, place)| !files(at) && !apart(place)).collect();
+            assert!(under.is_empty(), "{width} {late:?}: {id} at {ours:?} is over {under:?}");
+        }
+        // The click landed on the emoji button.
+        if late == Late::QueuedClick {
+            press(cx, host, window, "escape");
+            let field = centre(host, window, "composer.field").unwrap();
+            click(cx, host, window, field);
+        }
+        // The field has the focus, and Return sends what is typed in it.
+        press(cx, host, window, "enter y o enter");
+        let texts = || store.state().messages.values().flatten().filter(|row| row.from_me && row.text == "yo").count();
+        wait(cx, "the text", &|| texts() == 1 && store.pending_sends() == 0);
+        waiting(cx);
+        if late == Late::Click {
+            // An error stands over nothing of the row, and the row stays where it is.
+            let row = bounds(host, window, "composer.handed");
+            let mut events = store.events();
+            store.report("Not attached: the disk is full".into());
+            while let Ok(event) = events.try_recv() {
+                cx.update(|gcx| host.update(gcx, |app| messages::bridge::Bridge::deliver(app, Ok(event))));
+            }
+            settle(cx, host);
+            save(cx, "handed-error");
+            let problem = bounds(host, window, "problem").expect("the error");
+            let field = bounds(host, window, "composer.field").unwrap();
+            assert!(problem.origin.y + problem.size.height <= field.origin.y, "{width}: {problem:?} {field:?}");
+            assert_eq!(bounds(host, window, "composer.handed"), row, "{width}");
+            let at = centre(host, window, "composer.handed.send").unwrap();
+            click(cx, host, window, at);
+        } else {
+            let focused = || {
+                host.read(|app| {
+                    let tree = app.semantic_window(window).unwrap();
+                    let node = tree.root.iter().find(|node| node.test_id.as_deref() == Some("composer.handed.send"));
+                    node.is_some_and(|node| node.focused)
+                })
+            };
+            for _ in 0..40 {
+                if !focused() {
+                    press(cx, host, window, "shift-tab");
+                }
+            }
+            assert!(focused(), "{width} {late:?}: no way there by keyboard");
+            press(cx, host, window, "enter");
+        }
+        assert_eq!(count("composer.handed"), 0);
+        wait(cx, "the files", &|| uploads() + store.pending_sends() >= before + files_now);
+    }
+}
+
+/// Input that was made for what was on screen before, and meets controls that were not.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Early {
+    /// A click in the field of a second new message, of text alone, where the conversation has Send Files.
+    SendFiles,
+    /// Return that went down in the field, repeats on Send Files and is let go there.
+    Repeat,
+    /// Return for a new message, into a conversation with a draft of its own.
+    Draft,
+    /// A click in the field, where the conversation has a chip's remove button.
+    Remove,
+}
+
+fn input_from_before_does_nothing(early: Early) {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("early");
+    std::fs::create_dir_all(&dir).unwrap();
+    let files: Vec<PathBuf> = (0..10).map(|n| dir.join(format!("a-file-with-a-long-name-{n:03}.txt"))).collect();
+    files.iter().for_each(|file| std::fs::write(file, "text").unwrap());
+    let text = nd_gpui::gpui_platform::current_platform(true).text_system();
+    let mut cx =
+        HeadlessAppContext::with_platform(text, Arc::new(()), nd_gpui::gpui_platform::current_headless_renderer);
+    let cx = &mut cx;
+    let mut window = None;
+    let host = &cx.update(|cx| {
+        GpuiHost::builder().quit_when_empty(false).start(cx, |app| {
+            let backend = app.backend_as::<GpuiBackend>().unwrap().clone();
+            app.set_global(nd::components::Chrome(GpuiChrome::new(backend)));
+            window = Some(messages::open_demo_with(app, (960., 620.), None).id());
+        })
+    });
+    let window = window.unwrap();
+    settle(cx, host);
+    let store = host.read(|app| messages::bridge::store(app).unwrap());
+    let placed = |prefix: &str| {
+        host.read(|app| {
+            let tree = app.semantic_window(window).unwrap();
+            let ours = tree.root.iter().filter(|node| node.test_id.as_deref().is_some_and(|id| id.starts_with(prefix)));
+            ours.map(|node| node.bounds).collect::<Vec<_>>()
+        })
+    };
+    let count = |prefix: &str| placed(prefix).len();
+    let open_files = |cx: &mut HeadlessAppContext, files: &[PathBuf]| {
+        let opened = nd::system::SystemEvent::OpenFiles(files.to_vec());
+        cx.update(|gcx| host.update(gcx, |app| messages::notify::event(&opened, app)));
+        settle(cx, host);
+    };
+    let write = |cx: &mut HeadlessAppContext, files: &[PathBuf]| {
+        for id in ["new-chat", "new-chat-to"] {
+            let at = centre(host, window, id).expect(id);
+            click(cx, host, window, at);
+        }
+        press(cx, host, window, "1 5 5 5 5 5 5 0 1 2 3 enter");
+        if !files.is_empty() {
+            open_files(cx, files);
+        }
+        let field = centre(host, window, "new-chat-composer.field").unwrap();
+        click(cx, host, window, field);
+        press(cx, host, window, "h i");
+    };
+    let tap = |cx: &mut HeadlessAppContext, at: Point| {
+        cx.update(|gcx| {
+            host.update(gcx, |app| {
+                for phase in [PointerPhase::Down, PointerPhase::Up] {
+                    let input = SyntheticInput::Pointer { phase, at, button: MouseButton::Left, click_count: 1 };
+                    app.synthesize(window, &input).expect("posted");
+                }
+            })
+        });
+    };
+    let send = |cx: &mut HeadlessAppContext| tap(cx, centre(host, window, "new-chat-composer.send").unwrap());
+    let there = || count("new-chat-composer.field") == 0 && count("composer.field") == 1;
+    let start = std::time::Instant::now();
+    let in_time = || assert!(start.elapsed() < std::time::Duration::from_secs(60), "{early:?}: the conversation");
+
+    let first = if early == Early::Remove { 8 } else { 2 };
+    write(cx, &files[..first]);
+    send(cx);
+    while !there() {
+        in_time();
+        draw(cx, host);
+    }
+    settle(cx, host);
+    assert_eq!(count("composer.handed.chip."), first);
+    let send_files = centre(host, window, "composer.handed.send").unwrap();
+    let removes = placed("composer.handed.remove.");
+    let uploads = || {
+        let state = store.state();
+        let files = state.messages.values().flatten().flat_map(|message| &message.attachments);
+        files.filter(|file| file.guid.starts_with("demo-upload-")).count() + store.pending_sends()
+    };
+    let before = uploads();
+
+    if early == Early::Repeat {
+        let key = || nd_ui::Keystroke::parse("enter").unwrap();
+        let dispatch = |cx: &mut HeadlessAppContext, input: PlatformInput| {
+            cx.update(|gcx| {
+                let native = host.window_handle(window).unwrap();
+                native.update(gcx, |_, window, cx| window.dispatch_event(input, cx)).unwrap();
+            });
+            settle(cx, host);
+        };
+        let down =
+            |is_held| PlatformInput::KeyDown(KeyDownEvent { keystroke: key(), is_held, prefer_character_input: false });
+        let focused = || {
+            host.read(|app| {
+                let tree = app.semantic_window(window).unwrap();
+                tree.root.iter().any(|node| node.test_id.as_deref() == Some("composer.handed.send") && node.focused)
+            })
+        };
+        dispatch(cx, down(false));
+        for _ in 0..40 {
+            if !focused() {
+                press(cx, host, window, "shift-tab");
+            }
+        }
+        assert!(focused());
+        dispatch(cx, down(true));
+        dispatch(cx, PlatformInput::KeyUp(KeyUpEvent { keystroke: key() }));
+        assert_eq!((count("composer.handed.chip."), uploads()), (first, before), "{early:?}");
+        return;
+    }
+    if early == Early::Draft {
+        open_files(cx, &files[9..]);
+        assert_eq!(count("composer.chip."), 1);
+        press(cx, host, window, "d r a f t");
+    }
+    let more = if early == Early::SendFiles { 0 } else { 1 };
+    write(cx, &files[first..first + more]);
+    let field = bounds(host, window, "new-chat-composer.field").unwrap();
+    let in_field = |at: &Point| {
+        (field.origin.x..field.origin.x + field.size.width).contains(&at.x)
+            && (field.origin.y..field.origin.y + field.size.height).contains(&at.y)
+    };
+    let middle = |at: Rect| Point { x: at.origin.x + at.size.width / 2., y: at.origin.y + at.size.height / 2. };
+    let target = match early {
+        Early::Remove => removes.into_iter().flatten().map(middle).find(in_field),
+        _ => Some(send_files).filter(in_field),
+    };
+    assert!(early == Early::Draft || target.is_some(), "{early:?}: nothing to hit in {field:?}");
+    send(cx);
+    // The app has the conversation up, and GPUI has not drawn it.
+    while !there() {
+        in_time();
+        cx.update(|gcx| host.update(gcx, nd::system::run_pending));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    match target.filter(|_| early != Early::Draft) {
+        Some(at) => tap(cx, at),
+        None => cx.update(|gcx| {
+            host.update(gcx, |app| {
+                app.synthesize(window, &SyntheticInput::Key(nd_ui::Keystroke::parse("enter").unwrap())).unwrap()
+            })
+        }),
+    }
+    for stall in [50, 850] {
+        std::thread::sleep(std::time::Duration::from_millis(stall));
+        cx.update(|gcx| host.update(gcx, nd::system::run_pending));
+    }
+    settle(cx, host);
+    let kept = (count("composer.handed.chip."), count("composer.chip."), uploads());
+    assert_eq!(kept, (first + more, usize::from(early == Early::Draft), before), "{early:?}");
+}
+
+/// Ignored until nd has the rule that input acts only on what was on screen when it was made (`press-age`).
+/// `FRAME_IGNORED=1` runs them alone, each in a process of its own.
+const IGNORED: [Early; 4] = [Early::SendFiles, Early::Repeat, Early::Draft, Early::Remove];
+
 /// After a conversation was scrolled, a click on a picture or a document in it opens that one's
 /// preview: the rows that left the view, above and below, take none of it.
 fn a_click_after_scrolling_opens_what_it_is_on() {
@@ -396,7 +894,12 @@ fn a_click_after_scrolling_opens_what_it_is_on() {
             ] {
                 let Some(at) = drawn(host, window, id).filter(|at| (top..bottom).contains(&at.y)) else { continue };
                 *hit.entry(id).or_insert(0) += 1;
-                click(cx, host, window, at);
+                // On a Mac a picture opens on a double click.
+                if cfg!(target_os = "macos") && name.ends_with(".HEIC") {
+                    double_click(cx, host, window, at);
+                } else {
+                    click(cx, host, window, at);
+                }
                 for _ in 0..20 {
                     if preview(host, window).is_some() {
                         break;
@@ -622,6 +1125,9 @@ fn react_and_reply() {
     for _ in 0..4 {
         two_fingers(cx, host, window, bubble, (20., -40.), TouchPhase::Moved);
     }
+    // Without a fling: nd's GPUI list (`sync_list`, `ListState::scroll_to_end`) keeps one that still
+    // glides when its rows are replaced, so the next conversation would not open at its newest message.
+    hold();
     two_fingers(cx, host, window, bubble, (0., 0.), TouchPhase::Ended);
     assert_eq!(replying(), None, "a scroll that drifts sideways stays a scroll");
 
@@ -870,9 +1376,25 @@ fn main() {
         }
         return;
     };
+    if let Ok(name) = std::env::var("FRAME_EARLY") {
+        return input_from_before_does_nothing(IGNORED.into_iter().find(|early| format!("{early:?}") == name).unwrap());
+    }
+    if std::env::var_os("FRAME_IGNORED").is_some() {
+        let failed = IGNORED.into_iter().filter(|early| {
+            let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+            !run.env("FRAME_EARLY", format!("{early:?}")).status().unwrap().success()
+        });
+        let failed: Vec<_> = failed.collect();
+        assert!(failed.is_empty(), "{failed:?}");
+        return;
+    }
+    println!("ignored until nd has `press-age`: {IGNORED:?}");
     a_click_after_scrolling_opens_what_it_is_on();
     #[cfg(not(target_os = "macos"))]
     a_drop_attaches_each_file_once();
+    #[cfg(not(target_os = "macos"))]
+    a_pasted_picture_attaches_once();
+    a_new_message_stays_in_reach();
     react_and_reply();
     if preset == Preset::Adwaita {
         sidebar_selection();
@@ -921,12 +1443,21 @@ fn main() {
             let mut resolved = None;
             match scene {
                 Scene::Pending => {
-                    let mut photo = host.read(|app| {
-                        let store = messages::bridge::store(app).unwrap();
-                        let state = store.state();
-                        let row = state.messages[FAMILY].iter().find(|m| !m.attachments.is_empty()).unwrap();
-                        (**row).clone()
-                    });
+                    // Going online reads the open thread again, which would bring the photo back.
+                    let store = host.read(|app| messages::bridge::store(app).unwrap());
+                    let end = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                    let mut online = None;
+                    while online.is_none_or(|at| store.state().last_sync_at < at) {
+                        assert!(std::time::Instant::now() < end, "the demo did not catch up");
+                        if online.is_none() && store.state().status == ConnectionStatus::Online {
+                            online = Some(messages::ui::now_ms());
+                        }
+                        // Does nothing while that pass runs.
+                        messages::rt::handle().block_on(store.reconcile());
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    let mut photo =
+                        (**store.state().messages[FAMILY].iter().find(|m| !m.attachments.is_empty()).unwrap()).clone();
                     photo.text.clear();
                     let mut pending = photo.clone();
                     pending.attachments.clear();

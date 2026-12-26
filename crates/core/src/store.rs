@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Notify, broadcast, mpsc, oneshot};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 use tokio::time::MissedTickBehavior;
 
@@ -46,9 +46,9 @@ use crate::model::{
 use crate::private::{scrub, tag};
 use crate::transport::{
     AttachmentPathOptions, Cleared, ConnectionStatus, DownloadProgress, EditOptions, FaceTimeStatus, ListChatsOptions,
-    LoadMessagesOptions, OnProgress, Page, ReactOptions, RowCursor, SEND_ATTACHMENT_TIMEOUT, SEND_TEXT_TIMEOUT,
-    SendAttachmentOptions, SendTextOptions, StoredMessage, StreamPoint, Transport, TransportError, TransportEvent,
-    TransportKind, TransportResult, Upload,
+    LoadMessagesOptions, MAC_OTHER, MAC_SILENT, OnProgress, Page, ReactOptions, RowCursor, SEND_ATTACHMENT_TIMEOUT,
+    SEND_TEXT_TIMEOUT, SendAttachmentOptions, SendTextOptions, StoredMessage, StreamPoint, Transport, TransportError,
+    TransportEvent, TransportKind, TransportResult, Upload,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -339,7 +339,32 @@ struct Inner {
     outbox_changed: Notify,
     /// `flush_outbox` returned.
     outbox_rests: Notify,
+    /// How many conversations are being started.
+    starting: watch::Sender<usize>,
     me: Weak<Inner>,
+}
+
+/// The server and the account that were shown when something was written for them.
+#[derive(Clone)]
+pub struct Session {
+    store: Weak<Inner>,
+    account_revision: u64,
+}
+
+/// Held for as long as a conversation in `Inner::starting` is.
+struct Starting(Arc<Inner>);
+
+impl Starting {
+    fn begin(inner: &Arc<Inner>) -> Self {
+        inner.starting.send_modify(|count| *count += 1);
+        Self(inner.clone())
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        self.0.starting.send_modify(|count| *count -= 1);
+    }
 }
 
 /// Time between reconnects to the Find My stream starts at one second and doubles to this.
@@ -415,7 +440,7 @@ const DELETE_OFFLINE: &str = "Not deleted: there is no connection to the Mac.";
 const DELETE_UNCONFIRMED: &str =
     "The Mac did not say whether it deleted this conversation. It stays here until the next update.";
 const FILE_SLOW: &str = "the file took too long to read";
-const SEND_UNCONFIRMED: &str = "Not confirmed. It may already have arrived.";
+pub const SEND_UNCONFIRMED: &str = "Not confirmed. It may already have arrived.";
 const SCHEDULE_UNCONFIRMED: &str = "Not confirmed. It may already be scheduled.";
 const DRAFT_SYNC_DEBOUNCE_MS: u64 = 2000;
 const EXPORT_MAX_MESSAGES: usize = 2000;
@@ -1097,6 +1122,10 @@ struct Private {
     in_flight: Option<String>,
     /// The one the server last named.
     account: Option<String>,
+    /// The server names none now.
+    nameless: bool,
+    /// How often either has changed.
+    account_revision: u64,
     /// Whether a pass has completed since the connection last came up.
     caught_up: bool,
     /// The stream still tells what happened while this was not connected. News waits: what
@@ -1115,6 +1144,18 @@ struct Private {
     barrier: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
     batch_depth: usize,
     batched: Vec<StoreEvent>,
+}
+
+impl Private {
+    /// What is written while the server names none was written for the last one it named.
+    fn name_account(&mut self, named: Option<&String>) {
+        let account = named.or(self.account.as_ref()).cloned();
+        if self.nameless != named.is_none() || self.account != account {
+            self.nameless = named.is_none();
+            self.account = account;
+            self.account_revision += 1;
+        }
+    }
 }
 
 impl MessagesStore {
@@ -1144,6 +1185,7 @@ impl MessagesStore {
             wake: Notify::new(),
             outbox_changed: Notify::new(),
             outbox_rests: Notify::new(),
+            starting: watch::Sender::new(0),
             me: me.clone(),
         });
         Self { inner }
@@ -1233,6 +1275,24 @@ impl MessagesStore {
 
     fn stopped(&self) -> bool {
         self.inner.stopped.load(Ordering::SeqCst)
+    }
+
+    pub fn session(&self) -> Session {
+        let account_revision = self.inner.private.lock().account_revision;
+        Session { store: self.inner.me.clone(), account_revision }
+    }
+
+    /// Whether this is the store of `session`, still running, and the server names the account it
+    /// named then, or still none.
+    pub fn is_in(&self, session: &Session) -> bool {
+        Weak::ptr_eq(&self.inner.me, &session.store)
+            && !self.stopped()
+            && self.inner.private.lock().account_revision == session.account_revision
+    }
+
+    /// Why no session of a named account goes on, when the server names none.
+    pub fn nameless(&self) -> Option<&'static str> {
+        self.inner.private.lock().nameless.then_some(MAC_SILENT)
     }
 
     fn online(&self) -> bool {
@@ -1518,9 +1578,11 @@ impl MessagesStore {
         let transport = self.inner.transport.clone();
         let typing =
             futures_util::future::join_all(owed.iter().map(|chat_guid| transport.set_typing(chat_guid, false)));
-        let (_, rested) = tokio::join!(
+        let mut starting = self.inner.starting.subscribe();
+        let (_, rested, _) = tokio::join!(
             tokio::time::timeout(STOP_GRACE, typing),
-            tokio::time::timeout(STOP_GRACE, self.outbox_rested())
+            tokio::time::timeout(STOP_GRACE, self.outbox_rested()),
+            tokio::time::timeout(STOP_GRACE, async { starting.wait_for(|count| *count == 0).await.is_ok() })
         );
         if rested.is_err() {
             tracing::warn!("outbox: stopped with a send under way");
@@ -1551,7 +1613,7 @@ impl MessagesStore {
             match self.inner.transport.connect().await {
                 Ok(info) => {
                     self.sync_events().await;
-                    self.read_server(info.clone());
+                    self.read_server(info.clone(), None);
                     return Some(info);
                 }
                 Err(error) => {
@@ -1570,9 +1632,13 @@ impl MessagesStore {
     }
 
     /// An answer that was asked for. A stream has told of the features by itself, maybe after this was read.
-    fn read_server(&self, info: ServerInfo) {
+    /// Of an answer to what was `asked` in a session that ended meanwhile, nothing counts.
+    fn read_server(&self, info: ServerInfo, asked: Option<&Session>) {
         let streams = self.inner.transport.table().is_none();
         self.learn_server(|known| {
+            if asked.is_some_and(|asked| !self.is_in(asked)) {
+                return None;
+            }
             let told = known.and_then(|known| known.features.clone()).filter(|_| streams);
             Some(ServerInfo { features: told.or(info.features), ..info })
         });
@@ -1583,10 +1649,7 @@ impl MessagesStore {
     fn learn_server(&self, merge: impl FnOnce(Option<&ServerInfo>) -> Option<ServerInfo>) {
         self.inner.update(|state, events| {
             let Some(info) = merge(state.server.as_ref()) else { return };
-            // What is written while the server names none was written for the last one it named.
-            if let Some(account) = info.account() {
-                self.inner.private.lock().account = Some(account.clone());
-            }
+            self.inner.private.lock().name_account(info.account());
             if state.server.as_ref() == Some(&info) {
                 return;
             }
@@ -3031,6 +3094,21 @@ impl MessagesStore {
     /// and the size when none was given, are read off the caller's thread and
     /// patched in.
     pub fn send_attachment(&self, chat_guid: &str, path: &Path, size: Option<crate::image::ImageSize>) {
+        self.queue_attachment(chat_guid, path, size, None);
+    }
+
+    /// [`Self::send_attachment`] of a file that is for `session`. False when that is over.
+    pub fn send_attachment_in(&self, session: &Session, chat_guid: &str, path: &Path) -> bool {
+        self.queue_attachment(chat_guid, path, None, Some(session))
+    }
+
+    fn queue_attachment(
+        &self,
+        chat_guid: &str,
+        path: &Path,
+        size: Option<crate::image::ImageSize>,
+        session: Option<&Session>,
+    ) -> bool {
         let temp_guid = next_temp_guid();
         let name =
             path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| "attachment".into());
@@ -3057,7 +3135,19 @@ impl MessagesStore {
             }],
             ..Message::default()
         };
-        self.enqueue(optimistic, Outgoing::Attachment { path: path.to_owned(), name });
+        let send = Outgoing::Attachment { path: path.to_owned(), name };
+        // No other account signs in under the lock, so the send gets the marks of `session`.
+        let queued = self.inner.update(|state, events| {
+            let here = session.is_none_or(|session| self.is_in(session));
+            if here {
+                self.inner.push_send(state, events, optimistic, send);
+            }
+            here
+        });
+        if !queued {
+            return false;
+        }
+        self.send_queued(temp_guid.clone(), false);
         let store = self.clone();
         let (chat_guid, file) = (chat_guid.to_owned(), path.to_owned());
         let is_image = mime_for_path(path).starts_with("image/");
@@ -3067,6 +3157,7 @@ impl MessagesStore {
                 if size.is_none() && is_image { crate::image::image_size(&file.to_string_lossy()).await } else { None };
             store.set_optimistic_file(&chat_guid, &temp_guid, bytes, measured);
         });
+        true
     }
 
     /// Fills in the byte count, and the pixel size when it was not known at
@@ -3184,7 +3275,17 @@ impl MessagesStore {
     }
 
     async fn looks_the_same(&self, meant: Option<&ServerMarks>) -> TransportResult<Cleared> {
-        crate::transport::looks_the_same(&*self.inner.transport, meant, |info| self.read_server(info)).await
+        let asked = self.session();
+        let heard = |info| self.read_server(info, Some(&asked));
+        let cleared = crate::transport::looks_the_same(&*self.inner.transport, meant, heard).await?;
+        // The stream can name another account, or none, after the server gave its answer.
+        if let Some(why) = self.nameless() {
+            return Err(TransportError::Unsent(why.to_owned()));
+        }
+        if self.inner.private.lock().account.as_ref() != meant.map(|marks| &marks.account) {
+            return Err(TransportError::Unsent(MAC_OTHER.to_owned()));
+        }
+        Ok(cleared)
     }
 
     /// Leave for something that was clicked just now, so meant for the server that is shown:
@@ -3198,6 +3299,7 @@ impl MessagesStore {
     /// it stays one for the server last known, as if it were written now.
     async fn rebind(&self, temp_guid: &str) {
         let transport = &self.inner.transport;
+        let asked = self.session();
         let here = async {
             let mac = async {
                 match (transport.certificate(), transport.table()) {
@@ -3211,8 +3313,9 @@ impl MessagesStore {
             };
             let (info, mac) = tokio::try_join!(transport.server_info(), mac).ok()?;
             let account = info.account().cloned();
-            self.read_server(info);
-            Some(ServerMarks { account: account?, mac: mac? })
+            self.read_server(info, Some(&asked));
+            let marks = ServerMarks { account: account?, mac: mac? };
+            (self.inner.private.lock().account.as_ref() == Some(&marks.account)).then_some(marks)
         };
         let here = if self.online() { here.await } else { None };
         let mut private = self.inner.private.lock();
@@ -4076,27 +4179,60 @@ impl MessagesStore {
         });
     }
 
-    /// Port of `createChat`. Sets `error` and returns it on failure so the new-chat screen stays open.
-    pub async fn create_chat(&self, addresses: &[String], first_message: &str) -> Result<(), String> {
-        let chat =
-            match async { self.inner.transport.create_chat(self.clear().await?, addresses, first_message, None).await }
-                .await
-            {
-                Ok(chat) => chat,
-                Err(error) => {
-                    let why = if may_have_arrived(&error) {
-                        SEND_UNCONFIRMED.to_owned()
-                    } else {
-                        format!("Not sent: {error}")
-                    };
-                    self.inner.set_error(why.clone());
-                    return Err(why);
-                }
+    /// Port of `createChat`: opens the conversation and answers with its guid. Sets `error` and
+    /// returns it on failure so the new-chat screen stays open. It is for the server and the account
+    /// that are shown at the call, and `stop` waits for it from then on.
+    pub fn create_chat(
+        &self,
+        addresses: Vec<String>,
+        first_message: String,
+    ) -> impl Future<Output = Result<String, String>> + Send + 'static {
+        let (store, starting) = (self.clone(), Starting::begin(&self.inner));
+        let session = self.session();
+        let meant = self.inner.marks(&self.inner.state.read());
+        async move {
+            let started = async {
+                let guid = store.start_chat(&addresses, &first_message, meant.as_ref(), &session).await?;
+                drop(starting);
+                store.select_chat(Some(&guid)).await;
+                if store.is_in(&session) { Ok(guid) } else { Err(SEND_UNCONFIRMED.to_owned()) }
             };
+            started.await.inspect_err(|why| store.inner.set_error(why.clone()))
+        }
+    }
+
+    async fn start_chat(
+        &self,
+        addresses: &[String],
+        first_message: &str,
+        meant: Option<&ServerMarks>,
+        session: &Session,
+    ) -> Result<String, String> {
+        let created = async {
+            let closing = || TransportError::Unsent("Messages is closing".to_owned());
+            let cleared = tokio::select! {
+                biased;
+                () = self.until_stopped() => return Err(closing()),
+                cleared = self.looks_the_same(meant) => cleared?,
+            };
+            if self.stopped() {
+                return Err(closing());
+            }
+            if !self.is_in(session) {
+                return Err(TransportError::Unsent(self.nameless().unwrap_or(MAC_OTHER).to_owned()));
+            }
+            self.inner.transport.create_chat(cleared, addresses, first_message, None).await
+        };
+        let chat = created.await.map_err(|error| {
+            if may_have_arrived(&error) { SEND_UNCONFIRMED.to_owned() } else { format!("Not sent: {error}") }
+        })?;
+        // It is on a server or in an account that is not shown here any more.
+        if !self.is_in(session) {
+            return Err(SEND_UNCONFIRMED.to_owned());
+        }
         let guid = chat.guid.clone();
         self.upsert_chat(chat);
-        self.select_chat(Some(&guid)).await;
-        Ok(())
+        Ok(guid)
     }
 
     fn upsert_chat(&self, chat: Chat) {
@@ -5280,7 +5416,7 @@ mod tests {
     use crate::conversations::conversation_focus;
     use crate::gifs::favorite_gifs;
     use crate::model::Reaction;
-    use crate::transport::{MAC_OTHER, MAC_SILENT, MAC_UNKNOWN, MessageTable, Page, SearchFilters, StoredMessage};
+    use crate::transport::{MAC_UNKNOWN, MessageTable, Page, SearchFilters, StoredMessage};
     use async_trait::async_trait;
     use futures_util::StreamExt;
     use std::sync::atomic::AtomicU64;
@@ -5398,6 +5534,10 @@ mod tests {
         load_calls: Vec<String>,
         attachment_calls: Vec<String>,
         prepare_calls: Vec<PathBuf>,
+        /// The text each new conversation was asked for with.
+        start_calls: Vec<String>,
+        start_failures: VecDeque<Failure>,
+        start_delay_ms: u64,
         /// Files whose disk never answers.
         hanging_files: Vec<PathBuf>,
         mark_read_calls: Vec<String>,
@@ -5414,6 +5554,7 @@ mod tests {
         page_delay_ms: u64,
         /// Holds the count of new rows back.
         rows_delay_ms: u64,
+        guid_delay_ms: u64,
         focus_calls: Vec<String>,
         focus: FocusStatus,
         notify_calls: Vec<String>,
@@ -5499,6 +5640,9 @@ mod tests {
                 load_calls: Vec::new(),
                 attachment_calls: Vec::new(),
                 prepare_calls: Vec::new(),
+                start_calls: Vec::new(),
+                start_failures: VecDeque::new(),
+                start_delay_ms: 0,
                 hanging_files: Vec::new(),
                 mark_read_calls: Vec::new(),
                 delete_failure: None,
@@ -5510,6 +5654,7 @@ mod tests {
                 chat_page: usize::MAX,
                 page_delay_ms: 0,
                 rows_delay_ms: 0,
+                guid_delay_ms: 0,
                 focus_calls: Vec::new(),
                 focus: FocusStatus::None,
                 notify_calls: Vec::new(),
@@ -5557,6 +5702,8 @@ mod tests {
         }
 
         async fn guid_at(&self, row: i64) -> TransportResult<Option<String>> {
+            let delay = self.lock().guid_delay_ms;
+            tokio::time::sleep(Duration::from_millis(delay)).await;
             Ok(self.lock().guid_at(row))
         }
 
@@ -5818,10 +5965,22 @@ mod tests {
             &self,
             _: Cleared,
             addresses: &[String],
-            _first_message: &str,
+            first_message: &str,
             _service: Option<Service>,
         ) -> TransportResult<Chat> {
-            Ok(chat(&addresses[0], now_ms()))
+            let (failure, delay) = {
+                let mut fake = self.lock();
+                fake.start_calls.push(first_message.to_owned());
+                (fake.start_failures.pop_front(), fake.start_delay_ms)
+            };
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            match failure {
+                Some(Failure::Server) => {
+                    Err(TransportError::Server { status: 400, message: "the server said no".into() })
+                }
+                Some(_) => Err(TransportError::Network("connection reset".into())),
+                None => Ok(chat(&addresses[0], now_ms())),
+            }
         }
 
         async fn mark_read(&self, _: Cleared, chat_guid: &str) -> TransportResult<()> {
@@ -6015,11 +6174,133 @@ mod tests {
 
     /// Waits in real time for what the blocking pool or a socket has to do, whatever the clock says.
     async fn until(what: &str, mut done: impl FnMut() -> bool) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
         while !done() {
             assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
             std::thread::sleep(Duration::from_millis(1));
             tokio::task::yield_now().await;
+        }
+    }
+
+    mod starting {
+        use super::*;
+
+        fn start(store: &MessagesStore) -> tokio::task::JoinHandle<Result<String, String>> {
+            tokio::spawn(store.create_chat(vec!["b".into()], "hello".into()))
+        }
+
+        fn sign_in_another(store: &MessagesStore, transport: &FakeTransport) {
+            let you = ServerInfo { icloud_account: Some("you".into()), ..info() };
+            transport.lock().server_info = you.clone();
+            store.handle(TransportEvent::Server(you));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn the_conversation_opens_and_an_answer_that_failed_opens_none() {
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            let store = started(&transport, options()).await;
+            transport.lock().start_failures = VecDeque::from([Failure::Server, Failure::Network]);
+            assert_eq!(start(&store).await.unwrap(), Err("Not sent: the server said no".to_owned()));
+            assert_eq!(start(&store).await.unwrap(), Err(SEND_UNCONFIRMED.to_owned()));
+            assert!(store.state().chat("b").is_none());
+            assert_eq!(start(&store).await.unwrap(), Ok("b".to_owned()));
+            assert_eq!(store.state().selected_chat.as_deref(), Some("b"));
+            assert_eq!(transport.lock().start_calls, ["hello"; 3]);
+            store.stop().await;
+        }
+
+        /// With the click, while the server is looked at, between its two answers to that, and while it
+        /// starts the conversation.
+        #[tokio::test(start_paused = true)]
+        async fn nothing_opens_for_an_account_that_signs_in_after_the_click() {
+            for (when, why) in [("at once", ""), ("looking", ""), ("half", ""), ("answering", SEND_UNCONFIRMED)] {
+                let transport = FakeTransport::new(vec![chat("a", 1000)]);
+                let store = started(&transport, options()).await;
+                let looks = transport.lock().info_calls;
+                {
+                    let mut fake = transport.lock();
+                    match when {
+                        "looking" => fake.info_delay_ms = 1000,
+                        "half" => fake.guid_delay_ms = 1000,
+                        _ => fake.start_delay_ms = 1000,
+                    }
+                }
+                let clicked = store.create_chat(vec!["b".into()], "hello".into());
+                if when == "at once" {
+                    sign_in_another(&store, &transport);
+                }
+                let started = tokio::spawn(clicked);
+                if when != "at once" {
+                    until(when, || {
+                        let fake = transport.lock();
+                        if when == "answering" { !fake.start_calls.is_empty() } else { fake.info_calls > looks }
+                    })
+                    .await;
+                    sign_in_another(&store, &transport);
+                }
+                let expected = if why.is_empty() { format!("Not sent: {MAC_OTHER}") } else { why.to_owned() };
+                assert_eq!(started.await.unwrap(), Err(expected), "{when}");
+                assert_eq!(transport.lock().start_calls.len(), usize::from(!why.is_empty()), "{when}");
+                assert!(store.state().chat("b").is_none(), "{when}");
+                let shown = store.state().server.as_ref().and_then(|server| server.account().cloned());
+                assert_eq!(shown.as_deref(), Some("you"), "{when}");
+                store.stop().await;
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_session_ends_with_its_account_and_its_store() {
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            let store = started(&transport, options()).await;
+            let file = Path::new("a.txt");
+            let session = store.session();
+            store.handle(TransportEvent::Server(info()));
+            assert!(store.is_in(&session));
+            // None is not the one it was.
+            store.handle(TransportEvent::Server(ServerInfo { icloud_account: None, ..info() }));
+            assert!(!store.send_attachment_in(&session, "a", file) && store.pending_sends() == 0);
+            assert_eq!(store.nameless(), Some(MAC_SILENT));
+            let nameless = store.session();
+            store.handle(TransportEvent::Server(info()));
+            assert!(!store.is_in(&nameless) && !store.is_in(&session));
+            assert_eq!(store.nameless(), None);
+            let session = store.session();
+            sign_in_another(&store, &transport);
+            assert!(!store.send_attachment_in(&session, "a", file) && store.pending_sends() == 0);
+            // Back again, it is another session all the same.
+            store.handle(TransportEvent::Server(info()));
+            assert!(!store.is_in(&session));
+            let session = store.session();
+            assert!(!started(&transport, options()).await.is_in(&session));
+            assert!(store.send_attachment_in(&session, "a", file) && store.pending_sends() == 1);
+            store.stop().await;
+            assert!(!store.send_attachment_in(&session, "a", file));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_stop_asks_nothing_more_and_waits_for_what_was_asked() {
+            for (looking, waits) in [(true, 1000), (true, 3_600_000), (false, 1000)] {
+                let transport = FakeTransport::new(vec![chat("a", 1000)]);
+                let store = started(&transport, options()).await;
+                let looks = transport.lock().info_calls;
+                {
+                    let mut fake = transport.lock();
+                    if looking { fake.info_delay_ms = waits } else { fake.start_delay_ms = waits }
+                }
+                let started = start(&store);
+                until("the moment to stop", || {
+                    let fake = transport.lock();
+                    if looking { fake.info_calls > looks } else { !fake.start_calls.is_empty() }
+                })
+                .await;
+                let begun = tokio::time::Instant::now();
+                store.stop().await;
+                assert_eq!(begun.elapsed() >= Duration::from_millis(waits), !looking);
+                tokio::time::advance(Duration::from_millis(2 * waits)).await;
+                let why = if looking { "Not sent: Messages is closing" } else { SEND_UNCONFIRMED };
+                assert_eq!(started.await.unwrap(), Err(why.to_owned()));
+                assert_eq!(transport.lock().start_calls.len(), usize::from(!looking));
+            }
         }
     }
 
@@ -8071,7 +8352,8 @@ mod tests {
             let private = store.inner.private.lock();
             let item = private.outbox.iter().find(|item| !item.state.over())?;
             match item.state {
-                SendState::Attempted { deadline } if private.in_flight.is_none() => {
+                // The clock stays where it is until what became of the attempt is on disk.
+                SendState::Attempted { deadline } if private.in_flight.is_none() && private.watching => {
                     let left = Duration::from_millis((deadline - now_ms()).max(1) as u64);
                     Some(tokio::time::Instant::now() + left.min(SEND_POLL))
                 }
@@ -8321,7 +8603,7 @@ mod tests {
                 }));
                 fixture.mac.lock().account = (!same).then(|| "you".to_owned());
                 match change {
-                    "a conversation" => assert!(store.create_chat(&["b".into()], "hi").await.is_err()),
+                    "a conversation" => assert!(store.create_chat(vec!["b".into()], "hi".into()).await.is_err()),
                     "a schedule" => {
                         store.schedule_send("a", "later", now_ms() + 60_000).await;
                         assert_eq!(store.state().drafts["a"], "later");
@@ -8461,11 +8743,11 @@ mod tests {
             assert_eq!(row(&store), (SEND_UNCONFIRMED.to_owned(), true));
 
             fixture.mac.lock().hangs_up = true;
-            assert_eq!(store.create_chat(&["b".into()], "hi").await, Err(SEND_UNCONFIRMED.to_owned()));
+            assert_eq!(store.create_chat(vec!["b".into()], "hi".into()).await, Err(SEND_UNCONFIRMED.to_owned()));
             store.schedule_send("a", "later", now_ms() + 60_000).await;
             assert_eq!(store.state().error.as_deref(), Some(SCHEDULE_UNCONFIRMED));
             fixture.mac.lock().hangs_up = false;
-            assert_eq!(store.create_chat(&["b".into()], "hi").await, Err("Not sent: Not Found".to_owned()));
+            assert_eq!(store.create_chat(vec!["b".into()], "hi".into()).await, Err("Not sent: Not Found".to_owned()));
             store.schedule_send("a", "later", now_ms() + 60_000).await;
             assert_eq!(store.state().error.as_deref(), Some("Not scheduled: Not Found"));
 

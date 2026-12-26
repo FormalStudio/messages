@@ -17,6 +17,7 @@ use messages_core::{
 use nd::components::media::{BUBBLE, bubble_corners};
 use nd::core::WindowId;
 use nd::prelude::*;
+use nd::theme::color::{contrast, over};
 use nd::theme::{FillRole, Preset};
 
 use crate::actions::*;
@@ -712,6 +713,12 @@ fn card_text(theme: &Theme) -> Hsla {
     theme.text.primary
 }
 
+/// An error on the same fill, where the red of macOS is under 4.5:1.
+fn card_danger(theme: &Theme) -> Hsla {
+    let fill = over(theme.surface.raised_hover, theme.surface.base);
+    if contrast(theme.text.danger, fill) < 4.5 { theme.text.primary } else { theme.text.danger }
+}
+
 fn attachment_tile(attachment: Option<&Attachment>, media: &Media, max_width: u32, theme: &Theme) -> Div {
     let (symbol, size, radius, weight) = match theme.preset {
         Preset::MacOs => (Icon::Download, 24., px(16.), FontWeight::SEMIBOLD),
@@ -724,9 +731,9 @@ fn attachment_tile(attachment: Option<&Attachment>, media: &Media, max_width: u3
             let (line, color) = if media.fetching.contains(&file.guid) {
                 ("Downloading\u{2026}".to_owned(), card_text(theme))
             } else if media.failed.contains(&file.guid) {
-                ("Could not download".to_owned(), theme.text.danger)
+                ("Could not download".to_owned(), card_danger(theme))
             } else if let Some(error) = media.errors.get(&file.guid) {
-                (error.clone(), theme.text.danger)
+                (error.clone(), card_danger(theme))
             } else {
                 (format_bytes(file.bytes), card_text(theme))
             };
@@ -981,7 +988,7 @@ fn attachment_block(
             let status = if fetching {
                 Some(("Downloading\u{2026}".to_owned(), card_text(theme)))
             } else {
-                media.errors.get(&attachment.guid).map(|e| (e.clone(), theme.text.danger))
+                media.errors.get(&attachment.guid).map(|e| (e.clone(), card_danger(theme)))
             };
             let block = h_flex()
                 .id(id)

@@ -25,6 +25,12 @@ pub mod trace;
 pub mod ui;
 pub mod viewer;
 
+/// Core's scripted Petrel, for tests that need a server.
+#[cfg(test)]
+#[path = "../../core/src/petrel/fake.rs"]
+#[allow(dead_code)]
+mod fake;
+
 use nd::prelude::*;
 
 pub const DEFAULT_SIZE: (f32, f32) = (1120., 760.);

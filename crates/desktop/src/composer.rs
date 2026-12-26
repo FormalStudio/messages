@@ -6,20 +6,24 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
+use messages_core::clipboard::{Pasted, Written};
 use messages_core::conversations::{conversation_guid, conversation_messages};
 use messages_core::format::{format_scheduled_for, parse_schedule_time};
 use messages_core::gifs::{Gif, KlipyClient, download_gif, favorite_gifs};
-use messages_core::{Message, Service};
-use nd::components::media::COMPOSER_ROW;
+use messages_core::store::Session;
+use messages_core::{Message, MessagesStore, Service};
+use nd::components::media::{ATTACHMENT_THUMB, COMPOSER_ROW};
 use nd::prelude::*;
 
 use crate::actions::*;
 use crate::bridge::{self, Bridge, Topic};
+use crate::new_chat::Recipient;
 use crate::ui;
 
 const GIF_CELL: f32 = 84.;
-const GIF_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(300);
+const GIF_DEBOUNCE: Duration = Duration::from_millis(300);
 
 /// The iOS expressive-send effects: bundle id, then label.
 const EFFECTS: [(&str, &str); 13] = [
@@ -41,6 +45,36 @@ const EFFECTS: [(&str, &str); 13] = [
 actions!(composer, [EditLast, PasteAttachments, ChooseFiles, ShowGifs, ShowEffects, ShowSendLater, AttachByPath]);
 
 pub const CONTEXT: &str = "Composer";
+
+/// Stands for the conversation that a new message has yet to start. The store keeps no draft of it.
+const NEW_CHAT: &str = "new";
+
+/// How many attachments one message takes.
+const MAX_FILES: usize = 100;
+/// Three rows of attachments, and enough of the fourth to see that there is one.
+const FILES_HEIGHT: f32 = 144.;
+/// The line under the files of New Message, and the buttons that take its place in the conversation.
+pub const UNDER_FILES: f32 = 34.;
+/// More attachments than this scroll, for the field to stay where it is.
+const FEW_FILES: usize = 8;
+const HANDED: &str = "composer.handed";
+
+/// A file of New Message, on its way to a conversation or back.
+pub struct Carried {
+    file: Attachment,
+    /// What was written to disk for New Message goes with this, unless it is sent.
+    written: Option<Written>,
+}
+
+/// The files that New Message had for `chat`. Only their own button sends them, and only in the
+/// session that the conversation was started in: Return or a click on Send can have been meant
+/// for New Message, however late it comes.
+struct Handed {
+    chat: String,
+    to: Vec<Recipient>,
+    session: Session,
+    files: Vec<Carried>,
+}
 
 pub fn init(cx: &mut App) {
     cx.bind_keys([
@@ -65,6 +99,84 @@ struct GifState {
     epoch: u64,
     loading: bool,
     items: Vec<Gif>,
+}
+
+/// Says what of a batch was not attached.
+fn left_out(folders: usize, over: usize) -> Option<String> {
+    let count = |n: usize, one: &str| match n {
+        0 => None,
+        1 => Some(format!("1 {one}")),
+        n => Some(format!("{n} {one}s")),
+    };
+    let over = count(over, "file").map(|files| format!("{files} over the {MAX_FILES} that go in one message"));
+    let parts: Vec<String> = count(folders, "folder").into_iter().chain(over).collect();
+    (!parts.is_empty()).then(|| format!("Not attached: {}", parts.join(", ")))
+}
+
+/// How many more attachments `draft` takes. What still waits for the picker or the clipboard is
+/// counted once it comes.
+fn room(draft: &Draft) -> usize {
+    MAX_FILES.saturating_sub(draft.attachments.iter().filter(|a| a.path.is_some() || a.bytes.is_some()).count())
+}
+
+/// Attachments of the field `field` in rows that scroll: a hundred of them leave it where it is.
+pub fn files_area(field: &str, chips: Vec<AnyElement>) -> AnyElement {
+    v_flex()
+        .id(format!("{field}.files"))
+        .max_h(px(FILES_HEIGHT))
+        .overflow_y_scroll()
+        .child(h_flex().flex_wrap().gap_2().children(chips))
+        .into_any_element()
+}
+
+/// What a toast would say, in a line above the field.
+pub fn problem_line(problem: SharedString) -> AnyElement {
+    h_flex()
+        .px_4()
+        .pt_2()
+        .gap_2()
+        .items_center()
+        .child(v_flex().flex_1().min_w_0().child(label(problem).id("problem").tone(LabelTone::Danger).wraps()))
+        .child(
+            icon_button("problem.dismiss", Icon::X)
+                .tooltip("Dismiss")
+                .on_click(|_: &ClickEvent, _, cx| crate::root::with_root(cx, |root, cx| root.clear_toast(cx))),
+        )
+        .into_any_element()
+}
+
+/// As nd draws an attachment of the field `field`.
+pub fn file_chip(
+    field: &str,
+    file: Attachment,
+    fixed: bool,
+    remove: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let id = file.id;
+    let thumb = match file.preview {
+        Some(source) => image(source)
+            .id(format!("{field}.thumb.{id}"))
+            .alt(file.name.clone())
+            .size(px(ATTACHMENT_THUMB))
+            .flex_none()
+            .rounded_md()
+            .into_any_element(),
+        None => label("\u{1f4ce}").text_style(TextStyle::Title3).flex_none().into_any_element(),
+    };
+    h_flex()
+        .id(format!("{field}.chip.{id}"))
+        .gap_1()
+        .max_w(px(220.))
+        .items_center()
+        .child(thumb)
+        .child(label(file.name.clone()).text_style(TextStyle::Caption1).tone(LabelTone::Secondary).min_w_0())
+        .child(
+            icon_button(format!("{field}.remove.{id}"), Icon::X)
+                .disabled(fixed)
+                .tooltip(format!("Remove {}", file.name))
+                .on_click(remove),
+        )
+        .into_any_element()
 }
 
 pub struct Composer {
@@ -94,6 +206,10 @@ pub struct Composer {
     klipy: Option<Arc<KlipyClient>>,
     /// The field takes focus once the conversation, reply or edit it is for changes.
     focus_for: Option<(String, Option<String>, Option<String>)>,
+    /// What was written for the draft of a new message.
+    written: Vec<Written>,
+    handed: Vec<Handed>,
+    problem: Option<SharedString>,
 }
 
 impl Composer {
@@ -120,12 +236,22 @@ impl Composer {
             gif: GifState::default(),
             klipy: None,
             focus_for: None,
+            written: Vec::new(),
+            handed: Vec::new(),
+            problem: None,
         }
+    }
+
+    /// Holds the draft of a new message, for whoever shows it.
+    pub fn for_new_chat(cx: &mut Context<Self>) -> Self {
+        let mut composer = Self::new(cx);
+        composer.chat = Some(NEW_CHAT.to_owned());
+        composer
     }
 
     /// Follows the selected conversation and loads drafts the store changed (a send clears
     /// one, starting an edit fills it).
-    fn sync(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync(&mut self, cx: &mut Context<Self>) {
         let Some(store) = bridge::store(cx) else { return };
         let (primary, draft) = {
             let state = store.state();
@@ -186,24 +312,27 @@ impl Composer {
                 self.send(cx);
                 return;
             }
-            // GPUI's window reports every drop, those on the field too, and `notify::event` stages
-            // them. AppKit reports what is dropped or pasted on the field to the field alone.
-            ComposerEvent::Files(_) if !cfg!(target_os = "macos") => return,
             _ => {}
         }
         self.change(event, cx);
     }
 
-    fn change(&mut self, event: &ComposerEvent, cx: &mut Context<Self>) {
-        if matches!(event, ComposerEvent::Files(_) | ComposerEvent::Images(_)) && !self.takes_files(cx) {
+    pub fn change(&mut self, event: &ComposerEvent, cx: &mut Context<Self>) {
+        // GPUI's window reports every drop, those on the field too, and `notify::event` stages
+        // them. AppKit reports what is dropped or pasted on the field to the field alone.
+        if matches!(event, ComposerEvent::Files(_)) && !cfg!(target_os = "macos") {
+            return;
+        }
+        if let ComposerEvent::Files(_) | ComposerEvent::Images(_) = event {
+            if let Some(chat) = self.chat.clone() {
+                self.attach(&chat, event.clone(), cx);
+            }
             return;
         }
         self.draft.apply(event);
-        if let ComposerEvent::Images(_) = event {
-            self.save_pasted(cx);
-        }
+        self.drop_unused();
         if let ComposerEvent::Edited(text) = event
-            && let (Some(store), Some(chat)) = (bridge::store(cx), self.chat.clone())
+            && let (Some(store), Some(chat)) = (bridge::store(cx), self.chat.clone().filter(|chat| chat != NEW_CHAT))
             && text.as_ref() != self.last_draft
         {
             self.last_draft = text.to_string();
@@ -224,35 +353,232 @@ impl Composer {
         takes
     }
 
-    fn stage_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        self.draft.apply(&ComposerEvent::Files(paths));
-        cx.notify();
+    /// Stages `paths` in the new message.
+    pub fn stage_in_new_chat(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.stage_files_in(NEW_CHAT, paths, cx);
     }
 
     /// Stages `paths` in the draft of `chat`, where they were asked for, which need not be the
     /// open one any more.
     pub fn stage_files_in(&mut self, chat: &str, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let Some(store) = bridge::store(cx) else { return };
+        self.attach(chat, ComposerEvent::Files(paths), cx);
+    }
+
+    /// The one way for files and pictures into a draft. Says what was left out.
+    fn attach(&mut self, chat: &str, mut event: ComposerEvent, cx: &mut Context<Self>) {
+        let Some(store) = bridge::store(cx).filter(|_| self.takes_files(cx)) else { return };
+        let Some(draft) = self.draft_of(chat, cx) else {
+            store.report("Not attached: the conversation is gone".to_owned());
+            return;
+        };
+        let room = room(draft);
+        let (mut folders, mut over) = (0, 0);
+        match &mut event {
+            ComposerEvent::Files(paths) => {
+                let all = paths.len();
+                paths.retain(|path| !path.is_dir());
+                folders = all - paths.len();
+                over = paths.len().saturating_sub(room);
+                paths.truncate(room);
+            }
+            ComposerEvent::Images(images) => {
+                over = images.len().saturating_sub(room);
+                images.truncate(room);
+            }
+            _ => {}
+        }
+        draft.apply(&event);
+        self.save_pasted(cx);
+        left_out(folders, over).into_iter().for_each(|why| store.report(why));
+        cx.notify();
+    }
+
+    /// The files of a new message, for the conversation it started.
+    pub fn take_files(&mut self) -> Vec<Carried> {
+        let files = std::mem::take(&mut self.draft.attachments).into_iter();
+        let mut written = std::mem::take(&mut self.written);
+        files
+            .map(|file| {
+                let ours = written.iter().position(|written| file.path.as_deref() == Some(written.path()));
+                Carried { file, written: ours.map(|at| written.swap_remove(at)) }
+            })
+            .collect()
+    }
+
+    /// Puts files that have no conversation in the new message.
+    pub fn put_back(&mut self, files: Vec<Carried>, cx: &mut Context<Self>) {
+        for Carried { file, written } in files {
+            let id = self.next_id();
+            self.draft.attachments.push(Attachment { id, ..file });
+            self.written.extend(written);
+        }
+        cx.notify();
+    }
+
+    /// Shows what New Message had for `chat` there, in a row of its own, and gives back what it
+    /// does not take. The field takes the focus, also when `chat` was open before.
+    pub fn take_over(
+        &mut self,
+        chat: &str,
+        to: Vec<Recipient>,
+        session: Session,
+        mut files: Vec<Carried>,
+        cx: &mut Context<Self>,
+    ) -> Vec<Carried> {
+        let Some(store) = bridge::store(cx).filter(|store| store.is_in(&session)) else { return files };
+        let state = store.state();
+        let chat = conversation_guid(&state.grouping, chat).to_owned();
+        if state.chat(&chat).is_none() {
+            return files;
+        }
+        drop(state);
+        let at = self.handed_in(&store, &chat).unwrap_or_else(|| {
+            self.handed.push(Handed { chat: chat.clone(), to, session, files: Vec::new() });
+            self.handed.len() - 1
+        });
+        let room = MAX_FILES.saturating_sub(self.handed[at].files.len());
+        let left = files.split_off(room.min(files.len()));
+        for Carried { file, written } in files {
+            let id = self.next_id();
+            self.handed[at].files.push(Carried { file: Attachment { id, ..file }, written });
+        }
+        if self.chat.as_ref() == Some(&chat) {
+            self.focus_for = None;
+        }
+        cx.notify();
+        left
+    }
+
+    /// The files whose session is over, with whom they are for, per conversation. Those of a
+    /// conversation that was deleted go with it.
+    pub fn stranded(&mut self, cx: &mut Context<Self>) -> Vec<(Vec<Recipient>, Vec<Carried>)> {
+        let store = bridge::store(cx);
+        let over = |handed: &mut Handed| !store.as_ref().is_some_and(|store| store.is_in(&handed.session));
+        let stranded: Vec<_> = self.handed.extract_if(.., over).map(|handed| (handed.to, handed.files)).collect();
+        let before = self.handed.len();
+        if let Some(store) = &store {
+            let state = store.state();
+            self.handed.retain(|handed| state.chat(conversation_guid(&state.grouping, &handed.chat)).is_some());
+        }
+        if !stranded.is_empty() || self.handed.len() < before {
+            cx.notify();
+        }
+        stranded
+    }
+
+    /// Whether the open conversation shows its row.
+    pub fn shows_handed(&self, cx: &App) -> bool {
+        bridge::store(cx).zip(self.chat.as_deref()).is_some_and(|(store, chat)| self.handed_in(&store, chat).is_some())
+    }
+
+    /// An error that is shown above the field: a toast would cover the files under it.
+    pub fn set_problem(&mut self, problem: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.problem != problem {
+            self.problem = problem;
+            cx.notify();
+        }
+    }
+
+    /// The row of `chat`, as long as its files may go there.
+    fn handed_in(&self, store: &MessagesStore, chat: &str) -> Option<usize> {
+        let state = store.state();
+        let shown = |guid: &str| conversation_guid(&state.grouping, guid) == chat;
+        self.handed.iter().position(|handed| store.is_in(&handed.session) && shown(&handed.chat))
+    }
+
+    fn send_handed(&mut self, cx: &mut Context<Self>) {
+        let (Some(store), Some(chat)) = (bridge::store(cx), self.chat.clone()) else { return };
         if !self.takes_files(cx) {
             return;
         }
+        let Some(at) = self.handed_in(&store, &chat) else { return };
+        let Handed { session, files, .. } = &mut self.handed[at];
+        // One that does not go waits for `stranded`: the session ended with this click.
+        for Carried { written, .. } in files.extract_if(.., |carried| {
+            carried.file.path.as_ref().is_some_and(|path| store.send_attachment_in(session, &chat, path))
+        }) {
+            written.map(Written::keep);
+        }
+        self.handed.retain(|handed| !handed.files.is_empty());
+        cx.notify();
+    }
+
+    /// `None` is all of them.
+    fn discard_handed(&mut self, id: Option<&SharedString>, cx: &mut Context<Self>) {
+        let (Some(store), Some(chat)) = (bridge::store(cx), self.chat.clone()) else { return };
+        let Some(at) = self.handed_in(&store, &chat) else { return };
+        self.handed[at].files.retain(|carried| id.is_some_and(|id| &carried.file.id != id));
+        self.handed.retain(|handed| !handed.files.is_empty());
+        cx.notify();
+    }
+
+    fn handed_row(&self, store: &MessagesStore, chat: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let files = &self.handed[self.handed_in(store, chat)?].files;
+        let chips = files.iter().map(|Carried { file, .. }| {
+            let id = file.id.clone();
+            let remove = cx.listener(move |this, _: &ClickEvent, _, cx| this.discard_handed(Some(&id), cx));
+            file_chip(HANDED, file.clone(), false, remove)
+        });
+        let chips = files_area(HANDED, chips.collect());
+        let (send, count) = match files.len() {
+            1 => ("Send File", "1 file from New Message".to_owned()),
+            count => ("Send Files", format!("{count} files from New Message")),
+        };
+        let actions = h_flex()
+            .h(px(UNDER_FILES))
+            .gap_2()
+            .items_center()
+            .child(
+                button(format!("{HANDED}.send"), send)
+                    .focusable()
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.send_handed(cx))),
+            )
+            .child(
+                button(format!("{HANDED}.discard"), "Discard")
+                    .focusable()
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.discard_handed(None, cx))),
+            )
+            .child(label(count).text_style(TextStyle::Caption1).secondary().min_w_0());
+        Some(v_flex().id(HANDED).px_4().pb_2().gap_2().child(chips).child(actions).into_any_element())
+    }
+
+    /// The draft of `chat`, None when there is no such conversation any more.
+    fn draft_of(&mut self, chat: &str, cx: &mut Context<Self>) -> Option<&mut Draft> {
+        let store = bridge::store(cx)?;
         let conversation = |chat: &str| conversation_guid(&store.state().grouping, chat).to_owned();
         let chat = conversation(chat);
         if self.chat.as_deref().map(conversation).as_ref() == Some(&chat) {
-            self.stage_files(paths, cx);
-        } else if store.state().chat(&chat).is_some() {
-            let mut draft = self.take_staged(&chat, conversation).unwrap_or_default();
-            draft.apply(&ComposerEvent::Files(paths));
-            self.staged.insert(chat, draft);
+            return Some(&mut self.draft);
+        }
+        store.state().chat(&chat)?;
+        let draft = self.take_staged(&chat, conversation).unwrap_or_default();
+        Some(self.staged.entry(chat).or_insert(draft))
+    }
+
+    fn next_id(&mut self) -> SharedString {
+        self.pasted += 1;
+        format!("pasted-{}", self.pasted).into()
+    }
+
+    /// Removes what was written for a new message and is not in it.
+    fn drop_unused(&mut self) {
+        let files = &self.draft.attachments;
+        self.written.retain(|written| files.iter().any(|file| file.path.as_deref() == Some(written.path())));
+    }
+
+    /// `written` stays for as long as a new message has it. Elsewhere nothing removes it.
+    fn hold(&mut self, written: Written) {
+        if self.chat.as_deref() == Some(NEW_CHAT) {
+            self.written.push(written);
+            self.drop_unused();
         } else {
-            store.report("Not attached: the conversation is gone".to_owned());
+            written.keep();
         }
     }
 
     /// Holds the draft for files that were asked for and are not known yet.
     fn await_files(&mut self, cx: &mut Context<Self>) -> SharedString {
-        self.pasted += 1;
-        let id = SharedString::from(format!("pasted-{}", self.pasted));
+        let id = self.next_id();
         self.draft.attachments.push(Attachment {
             id: id.clone(),
             name: "Attachment".into(),
@@ -274,13 +600,13 @@ impl Composer {
                 &attachment.id != id
             });
         }
+        cx.notify();
         if waiting && !paths.is_empty() {
             self.stage_files_in(chat, paths, cx);
         }
-        cx.notify();
     }
 
-    fn send(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn send(&mut self, cx: &mut Context<Self>) {
         let (Some(store), Some(chat)) = (bridge::store(cx), self.chat.clone()) else { return };
         let editing = store.state().editing.get(&chat).cloned();
         if editing.is_none() && !self.all_saved() {
@@ -311,8 +637,8 @@ impl Composer {
         cx.notify();
     }
 
-    /// Whether every attachment of the draft has its file; until then it does not go.
-    fn all_saved(&self) -> bool {
+    /// Whether all of the draft is there, every attachment with its file; until then it does not go.
+    pub fn all_saved(&self) -> bool {
         self.draft.attachments.iter().all(|attachment| attachment.path.is_some())
     }
 
@@ -320,18 +646,24 @@ impl Composer {
     /// number their attachments each for themselves, so these get an id that finds them whichever
     /// draft is open by then.
     fn save_pasted(&mut self, cx: &mut Context<Self>) {
-        for attachment in self.draft.attachments.iter_mut().filter(|a| a.path.is_none() && !a.id.starts_with("pasted-"))
-        {
+        let drafts = std::iter::once(&mut self.draft).chain(self.staged.values_mut());
+        let pasted = drafts.flat_map(|draft| &mut draft.attachments);
+        for attachment in pasted.filter(|a| a.path.is_none() && !a.id.starts_with("pasted-")) {
             let Some(bytes) = attachment.bytes.clone() else { continue };
             self.pasted += 1;
             let id = SharedString::from(format!("pasted-{}", self.pasted));
             attachment.id = id.clone();
-            let path = self.dir.join(format!("{id}-{}-{}", ui::now_ms(), attachment.name));
-            crate::rt::spawn_for(cx.weak_entity(), save_image(path, bytes), move |this, saved, cx| {
+            let (dir, stem) = (self.dir.clone(), format!("{id}-{}", ui::now_ms()));
+            let end = format!("-{}", attachment.name);
+            let saved = async move { Written::save(&dir, &stem, &end, &bytes).await };
+            crate::rt::spawn_for(cx.weak_entity(), saved, move |this, saved, cx| {
                 let drafts = std::iter::once(&mut this.draft).chain(this.staged.values_mut());
                 let attachment = drafts.flat_map(|draft| &mut draft.attachments).find(|attachment| attachment.id == id);
                 match (attachment, saved) {
-                    (Some(attachment), Ok(path)) => attachment.path = Some(path),
+                    (Some(attachment), Ok(written)) => {
+                        attachment.path = Some(written.path().to_owned());
+                        this.hold(written);
+                    }
                     (Some(_), Err(error)) => {
                         this.unsaved.insert(id, format!("Could not be saved ({error})"));
                     }
@@ -342,8 +674,53 @@ impl Composer {
         }
     }
 
+    /// Lets `area`, which holds the field, attach what is pasted in it.
+    pub fn takes_pasted<E: InteractiveElement>(area: E, cx: &mut Context<Self>) -> E {
+        area.key_context(CONTEXT).on_action(cx.listener(|this, _: &PasteAttachments, _, cx| this.paste_attachments(cx)))
+    }
+
+    /// What goes above the field `id`: the attachments that cannot go yet, and that the clipboard
+    /// had none. nd shows the ones that can go, which are in the draft that is returned.
+    fn above_field(&self, id: &str, cx: &mut Context<Self>) -> (Vec<AnyElement>, Draft) {
+        let notice = self.nothing_pasted(cx);
+        let chips = self.unsaved_chips(id, cx);
+        let mut ready = self.draft.clone();
+        ready.attachments.retain(|attachment| attachment.path.is_some());
+        // nd shows Send for the ones it has, so it keeps one.
+        let many = if ready.attachments.len() > FEW_FILES { ready.attachments.len() - 1 } else { 0 };
+        let remove = |file: &Attachment| {
+            let id = file.id.clone();
+            cx.listener(move |this, _: &ClickEvent, _, cx| this.change(&ComposerEvent::Remove(id.clone()), cx))
+        };
+        let scrolling = ready.attachments.drain(..many).map(|file| {
+            let remove = remove(&file);
+            file_chip(id, file, false, remove)
+        });
+        let chips: Vec<AnyElement> = scrolling.chain(chips).collect();
+        let area = (!chips.is_empty()).then(|| {
+            let chips = if many > 0 {
+                files_area(id, chips)
+            } else {
+                h_flex().flex_wrap().gap_2().children(chips).into_any_element()
+            };
+            div().px(px(11.)).pt(px(11.)).child(chips).into_any_element()
+        });
+        (notice.into_iter().chain(area).collect(), ready)
+    }
+
+    pub fn nothing_pasted(&self, cx: &App) -> Option<AnyElement> {
+        let theme = cx.theme();
+        self.clipboard_notice.then(|| {
+            text("Nothing to attach on the clipboard")
+                .text_size(theme.type_scale.caption)
+                .text_color(theme.text.tertiary)
+                .px_4()
+                .into_any_element()
+        })
+    }
+
     /// The attachments without a file yet, or that will not get one.
-    fn unsaved_chips(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub fn unsaved_chips(&self, field: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = cx.theme().clone();
         let unsaved = self.draft.attachments.iter().filter(|attachment| attachment.path.is_none());
         unsaved
@@ -351,7 +728,7 @@ impl Composer {
                 let id = attachment.id.clone();
                 let error = self.unsaved.get(&id).cloned();
                 h_flex()
-                    .id(format!("composer.chip.{id}"))
+                    .id(format!("{field}.chip.{id}"))
                     .gap_1()
                     .items_center()
                     .child(match &error {
@@ -368,7 +745,7 @@ impl Composer {
                             .map(|error| text(error).text_size(theme.type_scale.caption).text_color(theme.text.danger)),
                     )
                     .child(
-                        icon_button(format!("composer.remove.{id}"), Icon::X)
+                        icon_button(format!("{field}.remove.{id}"), Icon::X)
                             .tooltip(format!("Remove {}", attachment.name))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.unsaved.remove(&id);
@@ -408,12 +785,17 @@ impl Composer {
         let id = self.await_files(cx);
         let pasted = messages_core::clipboard::clipboard_attachments(self.dir.clone());
         crate::rt::spawn_for(cx.weak_entity(), pasted, move |this, pasted, cx| {
+            let (pasted, written) = match pasted {
+                Ok(Pasted { files, written }) => (Ok(files), written),
+                Err(error) => (Err(error), None),
+            };
             this.files_arrived(&id, &chat, pasted.as_ref().cloned().unwrap_or_default(), cx);
+            written.into_iter().for_each(|written| this.hold(written));
             match pasted {
                 Ok(paths) if paths.is_empty() => {
                     this.clipboard_notice = true;
                     let weak = cx.weak_entity();
-                    crate::rt::after(std::time::Duration::from_millis(2500), move |cx| {
+                    crate::rt::after(Duration::from_millis(2500), move |cx| {
                         weak.update(cx, |this, cx| {
                             this.clipboard_notice = false;
                             cx.notify();
@@ -778,7 +1160,9 @@ impl Composer {
         self.path_text = SharedString::default();
         self.path_error = None;
         self.popover = Popover::None;
-        self.stage_files(vec![path], cx);
+        if let Some(chat) = self.chat.clone() {
+            self.stage_files_in(&chat, vec![path], cx);
+        }
     }
 
     fn path_popover(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -860,14 +1244,6 @@ fn deliver(store: &messages_core::MessagesStore, chat: &str, out: Outgoing, effe
     for path in out.attachments.into_iter().filter_map(|attachment| attachment.path) {
         store.send_attachment(chat, &path, None);
     }
-}
-
-async fn save_image(path: PathBuf, bytes: Arc<[u8]>) -> std::io::Result<PathBuf> {
-    if let Some(dir) = path.parent() {
-        tokio::fs::create_dir_all(dir).await?;
-    }
-    tokio::fs::write(&path, &*bytes).await?;
-    Ok(path)
 }
 
 /// The reply banner's line for a message.
@@ -955,11 +1331,9 @@ impl Render for Composer {
             })
         });
 
-        // nd shows the attachments that can go, and these the ones that cannot.
-        let chips = self.unsaved_chips(cx);
-        let mut ready = self.draft.clone();
-        ready.attachments.retain(|attachment| attachment.path.is_some());
-        let held = !is_editing && !chips.is_empty();
+        let handed = self.handed_row(&store, &chat, cx);
+        let (above, ready) = self.above_field("composer", cx);
+        let held = !is_editing && !self.all_saved();
 
         if self.popover == Popover::Schedule && !self.can_schedule(&store) {
             self.popover = Popover::None;
@@ -976,17 +1350,14 @@ impl Render for Composer {
         // area to point at.
         let extras = div().id("composer-apps").w(px(1.)).h(px(COMPOSER_ROW)).children(popover);
 
-        v_flex()
-            .id("composer-area")
+        Self::takes_pasted(v_flex().id("composer-area"), cx)
             .w_full()
             .flex_none()
-            .key_context(CONTEXT)
             .on_action(cx.listener(|this, _: &EditLast, _, cx| {
                 if !this.edit_last(cx) {
                     cx.propagate();
                 }
             }))
-            .on_action(cx.listener(|this, _: &PasteAttachments, _, cx| this.paste_attachments(cx)))
             .on_action(cx.listener(|this, _: &ChooseFiles, window, cx| this.choose_files(window, cx)))
             .on_action(cx.listener(|this, _: &ShowGifs, _, cx| this.open_panel(Popover::Gif, cx)))
             .on_action(cx.listener(|this, _: &ShowEffects, _, cx| this.open_panel(Popover::Effects, cx)))
@@ -1008,20 +1379,11 @@ impl Render for Composer {
                 store.set_replying_to(&chat, None);
                 store.set_editing(&chat, None);
             }))
+            .children(self.problem.clone().map(problem_line))
             .children(scheduled_rows)
             .children(reply_banner)
             .children(edit_banner)
-            .when(self.clipboard_notice, |col| {
-                col.child(
-                    text("Nothing to attach on the clipboard")
-                        .text_size(theme.type_scale.caption)
-                        .text_color(theme.text.tertiary)
-                        .px_4(),
-                )
-            })
-            .when(!chips.is_empty(), |col| {
-                col.child(h_flex().flex_wrap().gap_2().px(px(11.)).pt(px(11.)).children(chips))
-            })
+            .children(above)
             .child(
                 // Messages' bar, measured: the plus button 11 pt from the pane's edge and the
                 // window's bottom (the menu's 1 pt anchor sits before it).
@@ -1037,18 +1399,20 @@ impl Render for Composer {
                         .on_event(cx.listener(|this, e: &ComposerEvent, window, cx| this.event(e, window, cx))),
                 ),
             )
+            // Under the field, as the files in New Message, whose field grows upwards from there.
+            .children(handed)
             .into_any_element()
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::path::Path;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
+    use messages_core::StoreOptions;
     use messages_core::demo::DemoTransport;
-    use messages_core::{MessagesStore, StoreOptions};
     use nd::components::forms::PastedImage;
     use nd::components::services::{AlertCallback, Chrome, ChromeServices, OpenCallback, SaveCallback};
     use nd::test::TestApp;
@@ -1061,16 +1425,58 @@ mod tests {
     /// back from tokio waits in one queue per process, which other tests fill too. `None` is
     /// the outer run, where the work is done by then.
     fn alone(name: &str) -> Option<PathBuf> {
+        alone_in("composer", name)
+    }
+
+    impl Composer {
+        /// The names of the files in the row of the open conversation.
+        pub(crate) fn handed_names(&self, cx: &App) -> Vec<String> {
+            let (Some(store), Some(chat)) = (bridge::store(cx), &self.chat) else { return Vec::new() };
+            let files = self.handed_in(&store, chat).map(|at| self.handed[at].files.iter());
+            files.into_iter().flatten().map(|carried| carried.file.name.to_string()).collect()
+        }
+
+        pub(crate) fn first_handed(&self) -> Option<SharedString> {
+            self.handed.first().map(|handed| handed.files[0].file.id.clone())
+        }
+
+        pub(crate) fn click_send_handed(&mut self, cx: &mut Context<Self>) {
+            self.send_handed(cx);
+        }
+
+        pub(crate) fn paste(&mut self, cx: &mut Context<Self>) {
+            self.paste_attachments(cx);
+        }
+    }
+
+    pub(crate) fn alone_in(module: &str, name: &str) -> Option<PathBuf> {
         if let Some(dir) = std::env::var_os(RUN) {
             return Some(dir.into());
         }
+        alone_by(std::process::Command::new(std::env::current_exe().unwrap()), module, name)
+    }
+
+    /// The same where no file gets larger than a few MiB, as on a disk that is full.
+    #[cfg(unix)]
+    pub(crate) fn alone_on_a_full_disk(module: &str, name: &str) -> Option<PathBuf> {
+        if let Some(dir) = std::env::var_os(RUN) {
+            return Some(dir.into());
+        }
+        let mut limited = std::process::Command::new("/bin/sh");
+        limited.args(["-c", r#"trap "" XFSZ; ulimit -f 4096; exec "$0" "$@""#]).arg(std::env::current_exe().unwrap());
+        alone_by(limited, module, name)
+    }
+
+    fn alone_by(mut run: std::process::Command, module: &str, name: &str) -> Option<PathBuf> {
         let dir = std::env::temp_dir().join(format!("messages-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let run = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &format!("composer::tests::{name}")])
+        let run = run
+            .args(["--exact", &format!("{module}::tests::{name}")])
             .env(RUN, &dir)
             .env("PATH", format!("{}:{}", dir.join("bin").display(), std::env::var("PATH").unwrap_or_default()))
             .env("WAYLAND_DISPLAY", "none")
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env("XDG_CONFIG_HOME", dir.join("config"))
             .output()
             .unwrap();
         std::fs::remove_dir_all(&dir).ok();
@@ -1314,6 +1720,49 @@ mod tests {
         fixture.with(|composer, cx| composer.send(cx));
         assert_eq!(fixture.sent(FIRST, "look at this").0, 1);
         assert_eq!(fixture.draft(), (String::new(), 0));
+    }
+
+    /// Whichever way they come, and in whichever order.
+    #[test]
+    fn a_message_takes_a_hundred_attachments_and_no_folder() {
+        let Some(dir) = alone("a_message_takes_a_hundred_attachments_and_no_folder") else { return };
+        let files: Vec<PathBuf> = (0..MAX_FILES + 2).map(|n| dir.join(format!("{n}.txt"))).collect();
+        files.iter().for_each(|file| std::fs::write(file, b"text").unwrap());
+        let over = |n: &str| format!("Not attached: {n} over the 100 that go in one message");
+        let picture = PastedImage { bytes: Arc::from(&b"pixels"[..]), mime: "image/png".into() };
+        let images = |n: usize| ComposerEvent::Images(vec![picture.clone(); n]);
+        let mut fixture = Fixture::new(&dir.join("images"));
+
+        fixture.with(|composer, cx| composer.stage_files_in(FIRST, files.clone(), cx));
+        assert_eq!((fixture.draft().1, fixture.error()), (MAX_FILES, over("2 files")));
+        fixture.with(|composer, cx| composer.change(&images(1), cx));
+        assert_eq!((fixture.draft().1, fixture.error()), (MAX_FILES, over("1 file")));
+        fixture.store.clear_error();
+        fixture.with(|composer, cx| {
+            let id = composer.await_files(cx);
+            composer.files_arrived(&id, FIRST, files[..1].to_vec(), cx);
+        });
+        assert_eq!((fixture.draft().1, fixture.error()), (MAX_FILES, over("1 file")));
+        fixture.with(|composer, cx| {
+            composer.send(cx);
+        });
+        let mine = |fixture: &Fixture| {
+            let state = fixture.store.state();
+            state.messages[FIRST].iter().filter(|row| row.temp_guid.is_some()).map(|row| row.attachments.len()).sum()
+        };
+        let sent: usize = mine(&fixture);
+        assert_eq!(sent, MAX_FILES);
+
+        // Another conversation's draft, and pictures that are still being saved.
+        let other = fixture.other();
+        fixture.with(|composer, cx| {
+            composer.change(&images(2), cx);
+            composer.stage_files_in(FIRST, files[..99].to_vec(), cx);
+            composer.stage_files_in(&other, vec![dir.clone(), files[0].clone()], cx);
+        });
+        assert_eq!((fixture.draft().1, fixture.error()), (MAX_FILES, "Not attached: 1 folder".to_owned()));
+        fixture.open(&other);
+        assert_eq!(fixture.draft().1, 1);
     }
 
     /// File pickers that stay open until the test answers them.

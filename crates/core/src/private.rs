@@ -82,7 +82,20 @@ fn scrub_word(word: &str) -> String {
     word.replacen(inner, &mark, 1)
 }
 
+/// Leaves the tags that are there already as they are: some of them look like a phone number.
 fn scrub_phones(text: &str) -> String {
+    static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"#[0-9a-f]{8}\b").expect("a pattern"));
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    for tag in TAG.find_iter(text) {
+        out.push_str(&scrub_untagged(&text[from..tag.start()]));
+        out.push_str(tag.as_str());
+        from = tag.end();
+    }
+    out + &scrub_untagged(&text[from..])
+}
+
+fn scrub_untagged(text: &str) -> String {
     let part_of_phone = |c: char| c.is_ascii_digit() || "+() .-".contains(c);
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -90,9 +103,7 @@ fn scrub_phones(text: &str) -> String {
         let end = rest[start..].find(|c| !part_of_phone(c)).map_or(rest.len(), |len| start + len);
         let run = rest[start..end].trim_end_matches(|c: char| !c.is_ascii_digit());
         let end = start + run.len().max(1);
-        let phone = run.bytes().filter(u8::is_ascii_digit).count() >= PHONE_DIGITS
-            && run.parse::<IpAddr>().is_err()
-            && !rest[..start].ends_with('#');
+        let phone = run.bytes().filter(u8::is_ascii_digit).count() >= PHONE_DIGITS && run.parse::<IpAddr>().is_err();
         out.push_str(&rest[..start]);
         if phone {
             out.push_str(&tag(run));
@@ -114,6 +125,15 @@ mod tests {
         assert_eq!(tag(one), tag(one));
         assert_ne!(tag(one), tag(other));
         assert_eq!(tag(one).len(), 9);
+    }
+
+    #[test]
+    fn a_tag_is_not_tagged_again() {
+        let addresses = (0..2000).map(|n| format!("iMessage;-;+1555{n:07}"));
+        for address in addresses {
+            assert_eq!(scrub(format!("no chat {address} here")), format!("no chat {} here", tag(&address)));
+        }
+        assert_eq!(scrub_phones("#a1234567, #12345678 and #1234567f"), "#a1234567, #12345678 and #1234567f");
     }
 
     #[test]

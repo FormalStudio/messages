@@ -205,6 +205,19 @@ queue (`prepare`, `Transport::prepare_attachment`), one file at a time over all 
 next one once that is sent: the queue itself reads no file of the user's. `flush_outbox` sends and runs only while there is a connection; `watch_deadlines`
 ends what ran out of time and needs none.
 
+A new message starts its conversation with the text alone: `create_chat` knows of no files, and
+`NewChat` hands them to the composer (`take_over`) in memory once the store has the conversation
+open. They wait there in a row of their own (`Handed`), which only its own button sends, never
+Return or Send: a press that was meant for New Message can arrive any time later, and no timer
+tells. The row stands under the field, where New Message has its files. A message of text alone has
+its field there, which is up to nd: input acts only on what was on screen when it was made. The row
+is bound to the `Session` (store, account revision, still running) of the click in New Message, and
+`stranded` files come back as new messages of their own, each with the recipients it was for
+(`Root::waiting`, "Show" in New Message): what is being written keeps its own files. A server that
+stops naming its account ends the session too. With a deleted conversation its files are gone. What
+New Message wrote to disk (`Written`, owned before its first byte) goes with the file it is for,
+unless that is sent.
+
 A send carries the `ServerMarks` it was written for, and `transport::looks_the_same` asks the
 server for them again right before each send, after everything else that takes time: a tunnel
 that leads to another Mac, or another account on the same one, does not drop the connection.

@@ -768,8 +768,8 @@ impl Thread {
     }
 
     /// Previews an attachment as Messages does: Quick Look over every attachment of the loaded
-    /// conversation that is on disk, zooming out of the one clicked. Where the platform has no
-    /// preview panel, or the file is not here yet, nd's preview window shows it, or the name of what
+    /// conversation that is on disk, zooming out of the one clicked. Where the look is not the
+    /// Mac's, or the file is not here yet, nd's preview window shows it, or the name of what
     /// it has no preview for. Another app gets the file only from there or from the menu.
     pub fn show_attachment(&mut self, reference: &AttachmentRef, window: WindowId, cx: &mut Context<Self>) {
         let Some(store) = bridge::store(cx) else { return };
@@ -793,7 +793,7 @@ impl Thread {
         };
         if let Some(index) = items.iter().position(|(guid, _)| *guid == reference.attachment) {
             let items = items.into_iter().map(|(_, item)| item).collect();
-            if nd::system::quick_look(window, items, index, cx) {
+            if ui::look(cx) == ui::Look::Mac && nd::system::quick_look(window, items, index, cx) {
                 return;
             }
         }
