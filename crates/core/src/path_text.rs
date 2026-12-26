@@ -47,3 +47,26 @@ pub mod option {
         Ok(Option::<String>::deserialize(deserializer)?.map(read))
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_comes_back_as_it_was_also_when_it_is_no_text() {
+        use std::os::unix::ffi::OsStrExt;
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct Kept {
+            #[serde(with = "super")]
+            path: PathBuf,
+            #[serde(with = "super::option")]
+            other: Option<PathBuf>,
+        }
+        for name in [&b"/a/caf\xe9 100%.txt"[..], b"/plain/100%.txt", "/caf\u{e9}/\u{65e5}.txt".as_bytes()] {
+            let path = PathBuf::from(std::ffi::OsStr::from_bytes(name));
+            let written = serde_json::to_string(&Kept { path: path.clone(), other: Some(path.clone()) }).unwrap();
+            let kept: Kept = serde_json::from_str(&written).unwrap();
+            assert_eq!((kept.path, kept.other), (path.clone(), Some(path)));
+        }
+    }
+}

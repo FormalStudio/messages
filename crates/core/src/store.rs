@@ -417,9 +417,10 @@ const DELETE_UNCONFIRMED: &str =
     "The Mac did not say whether it deleted this conversation. It stays here until the next update.";
 const FILE_SLOW: &str = "the file took too long to read";
 const NO_CHAT_YET: &str = "the conversation has not started";
+const NO_CHAT_KNOWN: &str = "the conversation has not started as far as is known. The message before this may \
+    already have arrived, and trying again sends that again too";
+const QUIT_FIRST: &str = "the app was closed before it went";
 pub const CHAT_UNSTARTED: &str = "Not sent: this conversation has not started. Try its first message again.";
-const CHAT_UNCONFIRMED: &str =
-    "Not sent: the first message may have arrived. Send that one again to start the conversation.";
 const CHAT_WITHOUT_TEXT: &str =
     "Not sent: a conversation starts with a message. Write a new one and attach the files there.";
 const SEND_UNCONFIRMED: &str = "Not confirmed. It may already have arrived.";
@@ -756,6 +757,12 @@ impl SendState {
         Self::never_left(unsaved(error))
     }
 
+    /// Of a file whose conversation did not start, as far as is known: `arrived` when the first
+    /// message may have.
+    fn without_chat(arrived: bool) -> Self {
+        Self::never_left(if arrived { NO_CHAT_KNOWN } else { NO_CHAT_YET })
+    }
+
     /// What the row says under a send that is over.
     fn error(&self) -> Option<String> {
         match self {
@@ -800,6 +807,10 @@ pub(crate) struct OutboxItem {
     recipients: Vec<String>,
     #[serde(skip)]
     starting: Starting,
+    /// It was written with the first message of its conversation. After a relaunch it waits for a
+    /// click, where any other queued send goes by itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    with_start: bool,
 }
 
 /// What becomes of the conversation a send has yet to be in. Not on disk: after a relaunch
@@ -843,14 +854,6 @@ const UNSTARTED: &str = "unstarted";
 
 pub fn is_unstarted(chat_guid: &str) -> bool {
     chat_guid.split(';').next() == Some(UNSTARTED)
-}
-
-/// Whether `chat` is the conversation with exactly `recipients`.
-fn is_with(chat: &Chat, recipients: &[String]) -> bool {
-    let key = |address: &str| crate::contacts::canonical(address).unwrap_or_else(|| address.to_owned());
-    let there: HashSet<String> = chat.participants.iter().map(|person| key(&person.address)).collect();
-    let meant: HashSet<String> = recipients.iter().map(|address| key(address)).collect();
-    chat.is_group == (recipients.len() > 1) && there == meant
 }
 
 fn text_message(chat_guid: &str, service: Service, text: &str) -> Message {
@@ -901,6 +904,7 @@ impl OutboxItem {
             discarded: false,
             recipients: Vec::new(),
             starting: Starting::No,
+            with_start: false,
         }
     }
 
@@ -3651,7 +3655,7 @@ impl MessagesStore {
     /// involved: what is being typed and replied to stays as it is.
     pub fn retry(&self, chat_guid: &str, message_guid: &str) {
         if is_unstarted(chat_guid) {
-            return self.retry_start(chat_guid, message_guid);
+            return self.retry_start(chat_guid);
         }
         let temp_guid = next_temp_guid();
         // At once, or a write in between would hold neither the old one nor the new one.
@@ -4237,10 +4241,11 @@ impl MessagesStore {
                     // As the next launch has to read it.
                     state: match &send {
                         Outgoing::Text { .. } => SendState::Unconfirmed,
-                        Outgoing::Attachment { .. } => SendState::never_left(NO_CHAT_YET),
+                        Outgoing::Attachment { .. } => SendState::without_chat(true),
                     },
                     recipients: addresses.to_vec(),
                     starting: Starting::Behind,
+                    with_start: true,
                     ..OutboxItem::new(optimistic, send, None)
                 });
             }
@@ -4263,15 +4268,25 @@ impl MessagesStore {
             });
             found.unwrap_or_default()
         };
-        let answer = async {
+        let ready = async {
             self.inner.save().await.map_err(|error| TransportError::Unsent(unsaved(&error)))?;
-            self.inner.transport.create_chat(self.clear().await?, &recipients, &text, None).await
+            self.clear().await
         };
-        match answer.await {
+        let cleared = tokio::select! {
+            biased;
+            () = self.until_stopped() => Err(TransportError::Unsent(QUIT_FIRST.to_owned())),
+            cleared = ready => cleared,
+        };
+        let answer = match cleared {
+            Ok(_) if self.stopped() => Err(TransportError::Unsent(QUIT_FIRST.to_owned())),
+            Ok(cleared) => self.inner.transport.create_chat(cleared, &recipients, &text, None).await,
+            Err(error) => Err(error),
+        };
+        match answer {
             Ok(chat) => {
                 let guid = chat.guid.clone();
                 self.upsert_chat(chat);
-                let files = self.inner.update(|state, events| self.inner.put_in(state, events, chat_guid, &guid, true));
+                let files = self.inner.update(|state, events| self.inner.put_in(state, events, chat_guid, &guid));
                 self.inner.save_or_retry().await;
                 self.inner.outbox_rests.notify_waiters();
                 for item in files {
@@ -4296,9 +4311,10 @@ impl MessagesStore {
                     for item in private.outbox.iter_mut().filter(|item| item.chat_guid == chat_guid) {
                         shown = item.starting == Starting::Shown;
                         item.starting = if shown { Starting::No } else { Starting::Refused };
-                        if item.is_text() {
-                            item.state = end.clone();
-                        }
+                        item.state = match item.is_text() {
+                            true => end.clone(),
+                            false => SendState::without_chat(end == SendState::Unconfirmed),
+                        };
                     }
                     drop(private);
                     if shown {
@@ -4332,24 +4348,20 @@ impl MessagesStore {
             items.for_each(|item| item.starting = Starting::No);
             drop(private);
             self.inner.show_starting(state, events, &unstarted.chat_guid);
-            self.inner.find_started(state, events);
         });
         self.inner.save_soon();
     }
 
-    /// `retry` for what is in a conversation that has yet to start: that takes the first message,
-    /// so all of it goes. The message that may have arrived goes again only when it is the one
-    /// that was clicked.
-    fn retry_start(&self, chat_guid: &str, message_guid: &str) {
+    /// `retry` for what is in a conversation that has yet to start: the first message and all of its
+    /// files go again as one. Each row says so where that message may have arrived. Which
+    /// conversation it may have arrived in is never guessed, two can have the same people.
+    fn retry_start(&self, chat_guid: &str) {
         let refused = self.inner.update(|state, events| {
             let mut private = self.inner.private.lock();
             let mut items = private.outbox.iter_mut().filter(|item| item.chat_guid == chat_guid);
             let Some(text) = items.find(|item| item.is_text()) else { return Some(CHAT_WITHOUT_TEXT) };
             if text.starting != Starting::No {
                 return Some("");
-            }
-            if text.temp_guid != message_guid && text.state == SendState::Unconfirmed {
-                return Some(CHAT_UNCONFIRMED);
             }
             text.state = SendState::Unconfirmed;
             let items = private.outbox.iter_mut().filter(|item| item.chat_guid == chat_guid);
@@ -4408,7 +4420,6 @@ impl MessagesStore {
                     self.inner.set_chats(state, events, next);
                 }
             }
-            self.inner.find_started(state, events);
         });
     }
 
@@ -4804,7 +4815,11 @@ impl Inner {
             let marks = item.marks.or_else(|| known.clone().filter(|_| item.recipients.is_empty()));
             OutboxItem { marks, ..item }
         });
-        for mut item in outbox.into_iter().chain(early) {
+        let left = outbox.into_iter().map(|item| match item.state {
+            SendState::Queued if item.with_start => OutboxItem { state: SendState::never_left(QUIT_FIRST), ..item },
+            _ => item,
+        });
+        for mut item in left.chain(early) {
             let named = |row: &Arc<Message>| row.temp_guid.as_ref() == Some(&item.temp_guid);
             if item.confirmable() && state.messages.values().flatten().any(named) {
                 continue;
@@ -4815,44 +4830,16 @@ impl Inner {
             }
             self.private.lock().outbox.push_back(item);
         }
-        self.find_started(state, events);
         self.list_unsent(state, events);
     }
 
-    /// Puts what has no conversation yet in the one with the same people, once there is one. What
-    /// could not be sent stays that way: only a click sends it.
-    fn find_started(&self, state: &mut AppState, events: &mut Vec<StoreEvent>) {
-        let waiting: HashMap<String, Vec<String>> = {
-            let private = self.private.lock();
-            let waiting = private.outbox.iter().filter(|item| is_unstarted(&item.chat_guid));
-            waiting
-                .filter(|item| item.starting == Starting::No && !item.recipients.is_empty())
-                .map(|item| (item.chat_guid.clone(), item.recipients.clone()))
-                .collect()
-        };
-        for (from, recipients) in waiting {
-            let mut there = state.chats.iter().filter(|chat| !is_unstarted(&chat.guid) && is_with(chat, &recipients));
-            // Two groups can have the same people. A person has one conversation, whatever its chats.
-            let Some(chat) = there.next().filter(|chat| !chat.is_group || there.next().is_none()) else { continue };
-            let to = chat.guid.clone();
-            self.put_in(state, events, &from, &to, false);
-        }
-    }
-
-    /// Moves everything in `from`, which no server knows, to the conversation `to`. When that has
-    /// `started` with the text, the text is there and the files go after it.
-    fn put_in(
-        &self,
-        state: &mut AppState,
-        events: &mut Vec<StoreEvent>,
-        from: &str,
-        to: &str,
-        started: bool,
-    ) -> Vec<OutboxItem> {
+    /// Moves the files in `from`, which no server knows, to the conversation `to`, which the server
+    /// started for their message. The text is there.
+    fn put_in(&self, state: &mut AppState, events: &mut Vec<StoreEvent>, from: &str, to: &str) -> Vec<OutboxItem> {
         let (service, marks) = (self.service_for(state, to), self.marks(state));
         let moved: Vec<OutboxItem> = {
             let mut private = self.private.lock();
-            private.outbox.retain(|item| !(started && item.chat_guid == from && item.is_text()));
+            private.outbox.retain(|item| item.chat_guid != from || !item.is_text());
             let items = private.outbox.iter_mut().filter(|item| item.chat_guid == from);
             items
                 .map(|item| {
@@ -4861,11 +4848,9 @@ impl Inner {
                     item.optimistic.service = service;
                     item.recipients.clear();
                     item.starting = Starting::No;
-                    if started {
-                        item.state = SendState::Queued;
-                        item.optimistic.date = now_ms();
-                        item.marks.clone_from(&marks);
-                    }
+                    item.state = SendState::Queued;
+                    item.optimistic.date = now_ms();
+                    item.marks.clone_from(&marks);
                     item.clone()
                 })
                 .collect()
@@ -5098,7 +5083,6 @@ impl Inner {
             .map(|selected| conversation_members(&state.grouping, selected))
             .unwrap_or_default();
         self.set_chats(state, events, next);
-        self.find_started(state, events);
         let kept: HashSet<&str> = state.chats.iter().map(|chat| chat.guid.as_str()).collect();
         let gone: Vec<String> =
             before.iter().filter(|chat| !kept.contains(chat.guid.as_str())).map(|chat| chat.guid.clone()).collect();
@@ -6505,17 +6489,21 @@ mod tests {
             rows.iter().find(named).unwrap().guid.clone()
         }
 
+        fn failed(name: &str, why: &str) -> (String, Option<String>, bool) {
+            (name.into(), Some(format!("Not sent: {why}")), false)
+        }
+
         fn not_started() -> Vec<(String, Option<String>, bool)> {
-            let never = || Some(format!("Not sent: {NO_CHAT_YET}"));
-            vec![
-                ("hello".into(), Some(SEND_UNCONFIRMED.to_owned()), true),
-                ("one.txt".into(), never(), false),
-                ("two.txt".into(), never(), false),
-            ]
+            let text = ("hello".into(), Some(SEND_UNCONFIRMED.to_owned()), true);
+            vec![text, failed("one.txt", NO_CHAT_KNOWN), failed("two.txt", NO_CHAT_KNOWN)]
+        }
+
+        fn group(guid: &str) -> Chat {
+            Chat { is_group: true, participants: vec![handle("b"), handle("c")], ..chat(guid, 10) }
         }
 
         #[tokio::test(start_paused = true)]
-        async fn files_go_after_a_quit_between_the_answer_and_the_history() {
+        async fn files_of_a_conversation_that_started_wait_for_a_click_after_a_quit() {
             let fixture = Fixture::new();
             let first = FakeTransport::new(vec![chat("a", 1000)]);
             first.lock().page_delay_ms = HOUR_MS;
@@ -6525,61 +6513,133 @@ mod tests {
 
             let second = FakeTransport::new(vec![chat("a", 2000), chat("b", 1000)]);
             let store = fixture.launch(&second).await;
-            until("the files", || store.pending_sends() == 0).await;
-            let sent: Vec<String> = fixture.files.iter().map(|file| file.display().to_string()).collect();
-            assert_eq!(second.lock().send_calls, sent);
-            assert_eq!(second.lock().send_chats, ["b", "b"]);
-            assert!(second.lock().start_calls.is_empty());
-            assert!(mine(&store, "b").iter().all(|(_, error, _)| error.is_none()));
-            assert!(unstarted(&store).is_empty());
-            store.stop().await;
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn a_quit_before_the_answer_shows_everything_and_sends_nothing() {
-            let fixture = Fixture::new();
-            let first = FakeTransport::new(vec![chat("a", 1000)]);
-            first.lock().start_delay_ms = HOUR_MS;
-            fixture.quit_when(&first, &["b", "c"], |_| !first.lock().start_calls.is_empty()).await;
-
-            let second = FakeTransport::new(vec![chat("a", 1000), chat("b", 2000), chat("c", 3000)]);
-            let store = fixture.launch(&second).await;
-            let [waiting] = unstarted(&store).try_into().unwrap();
-            assert_eq!(mine(&store, &waiting), not_started());
-            assert!(mine(&store, "b").is_empty() && mine(&store, "c").is_empty());
-
-            // Nothing goes along with the message that may have arrived, or to a chat of its own.
-            store.retry(&waiting, &row_of(&store, &waiting, "one.txt"));
+            store.refresh_chats().await.unwrap();
             settle(&store).await;
-            assert_eq!(store.state().error.as_deref(), Some(CHAT_UNCONFIRMED));
-            store.send(&waiting, "more", None);
-            assert_eq!(store.state().error.as_deref(), Some(CHAT_UNSTARTED));
-            assert!(second.lock().start_calls.is_empty() && second.lock().send_calls.is_empty());
-
-            store.retry(&waiting, &row_of(&store, &waiting, "hello"));
-            until("the files", || second.lock().send_calls.len() == 2 && store.pending_sends() == 0).await;
-            assert_eq!(second.lock().start_calls, [(vec!["b".into(), "c".into()], "hello".into())]);
-            assert_eq!(second.lock().send_chats, ["b", "b"]);
-            assert!(unstarted(&store).is_empty());
-            store.stop().await;
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn a_conversation_that_did_start_takes_the_files_at_a_click() {
-            let fixture = Fixture::new();
-            let first = FakeTransport::new(vec![chat("a", 1000)]);
-            first.lock().start_delay_ms = HOUR_MS;
-            fixture.quit_when(&first, &["b"], |_| !first.lock().start_calls.is_empty()).await;
-
-            let second = FakeTransport::new(vec![chat("a", 1000), chat("b", 2000)]);
-            let store = fixture.launch(&second).await;
-            assert_eq!((unstarted(&store), mine(&store, "b")), (vec![], not_started()));
+            let [one, two] = [failed("one.txt", QUIT_FIRST), failed("two.txt", QUIT_FIRST)];
+            assert_eq!((mine(&store, "b"), unstarted(&store)), (vec![one, two.clone()], vec![]));
             assert!(second.lock().send_calls.is_empty());
+
             store.retry("b", &row_of(&store, "b", "one.txt"));
             until("the file", || store.pending_sends() == 0).await;
             assert_eq!(second.lock().send_calls, [fixture.files[0].display().to_string()]);
             assert_eq!(second.lock().send_chats, ["b"]);
             assert!(second.lock().start_calls.is_empty());
+            assert!(mine(&store, "b").contains(&two));
+            store.stop().await;
+        }
+
+        /// Its text may be in either of two groups with the same people, or in a chat that is there.
+        #[tokio::test(start_paused = true)]
+        async fn a_quit_before_the_answer_is_never_taken_for_a_conversation_with_the_same_people() {
+            for people in [&["b", "c"][..], &["b"]] {
+                let fixture = Fixture::new();
+                let chats = || vec![group("old"), chat("b", 5)];
+                let first = FakeTransport::new(chats());
+                first.lock().start_delay_ms = HOUR_MS;
+                fixture.quit_when(&first, people, |_| !first.lock().start_calls.is_empty()).await;
+
+                let second = FakeTransport::new(chats().into_iter().chain([group("fresh")]).collect());
+                let store = fixture.launch(&second).await;
+                store.refresh_chats().await.unwrap();
+                settle(&store).await;
+                let [waiting] = unstarted(&store).try_into().unwrap();
+                assert_eq!(mine(&store, &waiting), not_started());
+                store.send(&waiting, "more", None);
+                assert_eq!(store.state().error.as_deref(), Some(CHAT_UNSTARTED));
+                assert!(second.lock().start_calls.is_empty() && second.lock().send_calls.is_empty());
+
+                // A click on any of them sends the message again as it was written, once.
+                let file = row_of(&store, &waiting, "two.txt");
+                store.retry(&waiting, &file);
+                store.retry(&waiting, &file);
+                until("the files", || second.lock().send_calls.len() == 2 && store.pending_sends() == 0).await;
+                let people: Vec<String> = people.iter().map(|&person| person.to_owned()).collect();
+                assert_eq!(second.lock().start_calls, [(people, "hello".into())]);
+                // What the server says it started, which the fake names after the first person.
+                assert_eq!(second.lock().send_chats, ["b", "b"]);
+                assert!(mine(&store, "old").is_empty() && mine(&store, "fresh").is_empty());
+                assert!(unstarted(&store).is_empty());
+                store.stop().await;
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_quit_while_the_server_is_looked_at_starts_nothing() {
+            for delay in [1000, HOUR_MS] {
+                let fixture = Fixture::new();
+                let first = FakeTransport::new(vec![chat("a", 1000)]);
+                let store = fixture.launch(&first).await;
+                let looks = first.lock().info_calls;
+                first.lock().info_delay_ms = delay;
+                let (writing, files) = (store.clone(), fixture.files.clone());
+                let written =
+                    tokio::spawn(async move { writing.create_chat(&["b".into()], "hello", &files).await.is_err() });
+                until("the look at the server", || first.lock().info_calls > looks).await;
+                store.stop().await;
+                assert!(written.await.unwrap());
+                assert!(store.create_chat(&["c".into()], "late", &[]).await.is_err());
+                assert!(first.lock().start_calls.is_empty());
+
+                let second = FakeTransport::new(vec![chat("a", 1000), chat("b", 2000)]);
+                let store = fixture.launch(&second).await;
+                let [waiting] = unstarted(&store).try_into().unwrap();
+                let [one, two] = [failed("one.txt", NO_CHAT_YET), failed("two.txt", NO_CHAT_YET)];
+                assert_eq!(mine(&store, &waiting), [failed("hello", QUIT_FIRST), one, two]);
+                assert!(second.lock().start_calls.is_empty() && second.lock().send_calls.is_empty());
+                store.stop().await;
+            }
+        }
+
+        /// The reviewer's: a quit while the first or the second file is read or on its way.
+        #[tokio::test(start_paused = true)]
+        async fn a_quit_between_the_files_sends_none_of_them_again() {
+            for index in 0..2 {
+                for attempted in [false, true] {
+                    let fixture = Fixture::new();
+                    let first = FakeTransport::new(vec![chat("a", 1)]);
+                    first.lock().hanging_files = vec![fixture.files[index].clone()];
+                    let store = fixture.launch(&first).await;
+                    store.create_chat(&["b".into()], "hello", &fixture.files).await.unwrap();
+                    until("the file", || first.lock().prepare_calls.contains(&fixture.files[index])).await;
+                    if attempted {
+                        first.lock().send_delay_ms = HOUR_MS;
+                        first.lock().hanging_files.clear();
+                        store.inner.private.lock().preparation = None;
+                        store.inner.outbox_changed.notify_one();
+                        until("the request", || first.lock().send_calls.len() > index).await;
+                    }
+                    store.stop().await;
+
+                    let second = FakeTransport::new(vec![chat("b", 1), chat("a", 2)]);
+                    let store = fixture.launch(&second).await;
+                    let waits = usize::from(attempted);
+                    let rows = mine(&store, "b");
+                    let clicked = rows.iter().filter(|row| **row == failed(&row.0, QUIT_FIRST)).count();
+                    assert_eq!((rows.len(), clicked), (2 - index, 2 - index - waits), "{index} {attempted}");
+                    assert_eq!(store.pending_sends(), waits);
+                    assert!(second.lock().send_calls.is_empty() && second.lock().start_calls.is_empty());
+                    store.stop().await;
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        #[tokio::test(start_paused = true)]
+        async fn a_file_name_that_is_not_utf_8_is_there_after_a_quit() {
+            use std::os::unix::ffi::OsStrExt;
+            let mut fixture = Fixture::new();
+            fixture.files[0] = fixture.dir.join(std::ffi::OsStr::from_bytes(b"caf\xe9 100%.txt"));
+            std::fs::write(&fixture.files[0], b"text").unwrap();
+            let first = FakeTransport::new(vec![chat("a", 1000)]);
+            first.lock().start_delay_ms = HOUR_MS;
+            fixture.quit_when(&first, &["b"], |_| !first.lock().start_calls.is_empty()).await;
+
+            let second = FakeTransport::new(vec![chat("a", 1000)]);
+            let store = fixture.launch(&second).await;
+            let [waiting] = unstarted(&store).try_into().unwrap();
+            store.retry(&waiting, &row_of(&store, &waiting, "hello"));
+            until("the files", || second.lock().send_calls.len() == 2 && store.pending_sends() == 0).await;
+            assert_eq!(second.lock().prepare_calls, fixture.files);
             store.stop().await;
         }
 

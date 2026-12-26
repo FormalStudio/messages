@@ -179,10 +179,11 @@ A new conversation has no guid until the server answers, so its first text and i
 under a placeholder (`unstarted;-;temp-…`) with the people they are for, on disk before the
 request: the text as `Unconfirmed`, the files as `Failed`, never left. The answer names the chat,
 and only then are the files moved there and queued, before its history is asked for. A launch that
-finds them under the placeholder lists them as a conversation of their own, or puts them, failed as
-they are, in the chat with exactly the same people (`find_started`; with a group only when there is
-one such). Try Again on the text starts the conversation again, and on a file only when the text
-certainly did not arrive (`retry_start`). The tests are in `mod starting`.
+finds them under the placeholder lists them as a conversation of their own, failed: which one they
+belong to is known from the server's answer alone, never from who is in it. Try Again on any of them
+sends the message again as one, text and files, and the rows say when the text may have arrived
+already (`retry_start`). Files that had their conversation when the app quit wait for a click too
+(`with_start`). Nothing starts once `stop` was called. The tests are in `mod starting`.
 
 Petrel keeps every send by our temp guid, so there a lost answer is not the end of it:
 `ask_outcomes` asks `GET /v1/sends/{id}` for each send that is attempted or not confirmed, when the

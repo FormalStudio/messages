@@ -140,6 +140,10 @@ impl NewChat {
     }
 
     fn event(&mut self, event: &ComposerEvent, cx: &mut Context<Self>) {
+        // What is on its way stays as it was written.
+        if self.busy {
+            return;
+        }
         match event {
             ComposerEvent::Send => self.send(cx),
             _ => self.composer.update(cx, |composer, cx| composer.change(event, cx)),
@@ -210,7 +214,7 @@ impl Render for NewChat {
         let suggestions = self.suggestions(cx);
         let fallback = (suggestions.is_empty() && is_address(&self.query)).then(|| normalize(&self.query));
         let (above, draft) = self.composer.update(cx, |composer, cx| composer.above_field("new-chat-composer", cx));
-        let held = !self.composer.read(cx).files_saved();
+        let held = !self.composer.read(cx).all_saved();
         let field_area = v_flex().id("new-chat-composer-area");
         let field_area = if self.busy {
             field_area
@@ -412,6 +416,8 @@ mod tests {
             this.event(&ComposerEvent::Edited("hello".into()), cx);
             this.event(&ComposerEvent::Send, cx);
             assert!(this.busy);
+            this.event(&ComposerEvent::Edited("other".into()), cx);
+            assert_eq!(this.composer.read(cx).draft.text.as_ref(), "hello");
             // Who it goes to stays as it was sent.
             this.add("+15555550124".into(), None, cx);
             this.query = "+15555550125".into();
