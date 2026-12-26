@@ -16,6 +16,7 @@ use nd_ui::{Point, Rect, WindowId};
 
 const FAMILY: &str = "iMessage;+;chat240119384759";
 const ALEX: &str = "iMessage;-;+14155550134";
+const NADIA: &str = "iMessage;-;+34612345678";
 
 #[derive(Clone, Copy)]
 enum Scene {
@@ -243,6 +244,71 @@ fn react(cx: &mut HeadlessAppContext, host: &GpuiHost, guid: &str, glyph: &str) 
     let (kind, emoji) = messages_core::TapbackKind::for_emoji(glyph);
     messages::rt::handle().block_on(store.react(ALEX, guid, kind, ReactOptions { emoji, ..Default::default() }));
     refresh(cx, host);
+}
+
+/// The preview window, once there is one.
+fn preview(host: &GpuiHost, window: WindowId) -> Option<WindowId> {
+    host.read(|app| app.window_ids().find(|id| *id != window))
+}
+
+/// After a conversation was scrolled, a click on a picture or a document in it opens that one's
+/// preview: the rows that left the view, above and below, take none of it.
+fn a_click_after_scrolling_opens_what_it_is_on() {
+    let text = nd_gpui::gpui_platform::current_platform(true).text_system();
+    let mut cx =
+        HeadlessAppContext::with_platform(text, Arc::new(()), nd_gpui::gpui_platform::current_headless_renderer);
+    let cx = &mut cx;
+    let mut window = None;
+    let host = &cx.update(|cx| {
+        GpuiHost::builder().quit_when_empty(false).start(cx, |app| {
+            let backend = app.backend_as::<GpuiBackend>().unwrap().clone();
+            app.set_global(nd::components::Chrome(GpuiChrome::new(backend)));
+            window = Some(messages::open_demo_with(app, (960., 520.), Some(NADIA)).id());
+        })
+    });
+    let window = window.unwrap();
+    settle(cx, host);
+    let thread = bounds(host, window, "thread").expect("the thread is laid out");
+    let middle = Point { x: thread.origin.x + thread.size.width / 2., y: thread.origin.y + thread.size.height / 2. };
+    let (top, bottom) = (thread.origin.y + 80., thread.origin.y + thread.size.height - 110.);
+    let mut lost = Vec::new();
+    let mut hit = std::collections::BTreeMap::new();
+    // Up past them all and down again, by flicks long enough to leave a row's last place mid-window.
+    for dy in [130., 210., -170., 170., -230.] {
+        for _ in 0..(2400. / f32::abs(dy)) as usize {
+            two_fingers(cx, host, window, middle, (0., 0.), TouchPhase::Started);
+            two_fingers(cx, host, window, middle, (0., dy), TouchPhase::Moved);
+            two_fingers(cx, host, window, middle, (0., 0.), TouchPhase::Ended);
+            for (id, name) in [
+                ("att-demo-att-4", "IMG_1042.HEIC"),
+                ("att-demo-att-3", "IMG_0911.HEIC"),
+                ("att-demo-file-1", "Booking confirmation.pdf"),
+            ] {
+                let Some(at) = centre(host, window, id).filter(|at| (top..bottom).contains(&at.y)) else { continue };
+                *hit.entry(id).or_insert(0) += 1;
+                click(cx, host, window, at);
+                for _ in 0..20 {
+                    if preview(host, window).is_some() {
+                        break;
+                    }
+                    draw(cx, host);
+                }
+                let Some(shown) = preview(host, window) else {
+                    lost.push(format!("{id} at {} after {dy}: nothing", at.y));
+                    continue;
+                };
+                settle(cx, host);
+                let title = host.read(|app| app.window(shown).unwrap().title().clone());
+                if title.as_ref() != name {
+                    lost.push(format!("{id} at {} after {dy}: another one", at.y));
+                }
+                press(cx, host, shown, "escape");
+                assert_eq!(preview(host, window), None, "Escape closes the preview of {id}");
+            }
+        }
+    }
+    assert!(hit.len() == 3 && hit.values().all(|n| *n > 1), "clicked {hit:?}");
+    assert!(lost.is_empty(), "of {hit:?}: {lost:#?}");
 }
 
 /// The pump that carries store events to the views does not run headless.
@@ -690,6 +756,7 @@ fn main() {
         }
         return;
     };
+    a_click_after_scrolling_opens_what_it_is_on();
     react_and_reply();
     if preset == Preset::Adwaita {
         sidebar_selection();
