@@ -352,7 +352,7 @@ for core items and `apps/desktop/src/ui/` for UI items at that commit
 - [x] Draft placeholder "iMessage" (or "Add someone first"), 1 to 6 rows (new-chat.tsx:255-257)
 - [x] Send enabled with a draft and at least one recipient, else dimmed to 0.5 (new-chat.tsx:106, 275-278)
 - [x] Sending creates the chat and closes the screen; failure keeps it open (new-chat.tsx:94-104)
-- [x] Rust only: starts with text alone; a pasted, dropped or opened file is refused with a message
+- [x] Rust only: takes pasted, dropped and opened files, sent once the text has started the conversation
 
 ### Scheduled sends UI
 - [x] Row with clock icon, text, "Sends at <time>" (scheduled.tsx:27-31)

@@ -6,6 +6,7 @@ use messages_core::format::format_address;
 use nd::prelude::*;
 
 use crate::bridge;
+use crate::composer::Composer;
 use crate::root::Root;
 
 pub fn is_address(value: &str) -> bool {
@@ -46,7 +47,9 @@ pub struct NewChat {
     focus: bool,
     root: WeakEntity<Root>,
     query: SharedString,
-    draft: Draft,
+    /// The first message and its files.
+    composer: Entity<Composer>,
+    _composer: Subscription,
     recipients: Vec<Recipient>,
     busy: bool,
     /// Why the last try did not start one, as far as the store knows.
@@ -54,12 +57,15 @@ pub struct NewChat {
 }
 
 impl NewChat {
-    pub fn new(root: WeakEntity<Root>, _cx: &mut Context<Self>) -> Self {
+    pub fn new(root: WeakEntity<Root>, cx: &mut Context<Self>) -> Self {
+        let composer = cx.new(Composer::for_new_chat);
+        let watch = cx.observe(&composer, |_, _, cx| cx.notify());
         Self {
             focus: true,
             root,
             query: SharedString::default(),
-            draft: Draft::default(),
+            composer,
+            _composer: watch,
             recipients: Vec::new(),
             busy: false,
             error: None,
@@ -120,36 +126,50 @@ impl NewChat {
         }
     }
 
-    /// The server starts a conversation with a text alone.
-    pub fn refuse_attachments(&mut self, cx: &mut Context<Self>) {
-        self.error = Some("Send a message first, then attach files".to_owned());
-        cx.notify();
+    pub fn attach_files(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+        if self.busy {
+            self.error = Some("Not attached: the message is being sent".to_owned());
+            cx.notify();
+            return;
+        }
+        self.composer.update(cx, |composer, cx| composer.stage_in_new_chat(paths, cx));
     }
 
     fn event(&mut self, event: &ComposerEvent, cx: &mut Context<Self>) {
         match event {
             ComposerEvent::Send => self.send(cx),
-            ComposerEvent::Images(_) | ComposerEvent::Files(_) => self.refuse_attachments(cx),
-            _ => {
-                self.draft.apply(event);
-            }
+            _ => self.composer.update(cx, |composer, cx| composer.change(event, cx)),
         }
         cx.notify();
     }
 
     fn send(&mut self, cx: &mut Context<Self>) {
-        if self.busy || self.recipients.is_empty() || self.draft.text.trim().is_empty() {
+        let composer = self.composer.read(cx);
+        let text = composer.draft.text.trim().to_owned();
+        let files: Vec<_> = composer.draft.attachments.iter().filter_map(|file| file.path.clone()).collect();
+        if self.busy || self.recipients.is_empty() || !composer.all_saved() {
+            return;
+        }
+        if text.is_empty() {
+            // The server starts a conversation with a text alone.
+            if !files.is_empty() {
+                self.error = Some("Write a message to send with the files".to_owned());
+                cx.notify();
+            }
             return;
         }
         let Some(store) = bridge::store(cx) else { return };
         let addresses: Vec<String> = self.recipients.iter().map(|r| r.address.clone()).collect();
-        let text = self.draft.text.trim().to_owned();
         self.busy = true;
         self.error = None;
         cx.notify();
         crate::rt::spawn_for(
             cx.weak_entity(),
-            async move { store.create_chat(&addresses, &text).await },
+            async move {
+                let chat = store.create_chat(&addresses, &text).await?;
+                files.iter().for_each(|file| store.send_attachment(&chat, file, None));
+                Ok::<_, String>(())
+            },
             |this, result, cx| {
                 this.busy = false;
                 match result {
@@ -183,7 +203,14 @@ impl Render for NewChat {
         let theme = cx.theme().clone();
         let suggestions = self.suggestions(cx);
         let fallback = (suggestions.is_empty() && is_address(&self.query)).then(|| normalize(&self.query));
-        let ready = !self.recipients.is_empty() && !self.draft.text.trim().is_empty() && !self.busy;
+        let (above, draft) = self.composer.update(cx, |composer, cx| composer.above_field("new-chat-composer", cx));
+        let held = !self.composer.read(cx).all_saved();
+        let field_area = v_flex().id("new-chat-composer-area");
+        let field_area = if self.busy {
+            field_area
+        } else {
+            self.composer.update(cx, |_, cx| Composer::takes_pasted(field_area, cx))
+        };
         let chips = self.recipients.iter().enumerate().map(|(index, r)| {
             let label_text = r.name.clone().unwrap_or_else(|| format_address(&r.address));
             h_flex()
@@ -314,15 +341,17 @@ impl Render for NewChat {
                     .children(self.error.clone().map(|error| label(error).tone(LabelTone::Danger).mx_4())),
             )
             .child(
-                div().px_4().py_2().child(
-                    composer("new-chat-composer", &self.draft)
-                        .placeholder(if self.recipients.is_empty() { "Add someone first" } else { "iMessage" })
-                        .disabled(self.busy)
-                        .without_attach()
-                        .on_event(cx.listener(|this, e: &ComposerEvent, _, cx| this.event(e, cx))),
+                field_area.children(above).child(
+                    div().px_4().py_2().child(
+                        composer("new-chat-composer", &draft)
+                            .placeholder(if self.recipients.is_empty() { "Add someone first" } else { "iMessage" })
+                            .disabled(self.busy)
+                            .without_attach()
+                            .when(held, |composer| composer.send_fill(theme.text.tertiary))
+                            .on_event(cx.listener(|this, e: &ComposerEvent, _, cx| this.event(e, cx))),
+                    ),
                 ),
             )
-            .when(!ready, |col| col)
     }
 }
 
@@ -331,37 +360,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_new_conversation_refuses_what_is_pasted_dropped_or_opened() {
+    fn a_new_conversation_takes_dropped_and_opened_files_and_sends_them() {
         use messages_core::config::Config;
-        use nd::components::forms::PastedImage;
         use nd::system::SystemEvent;
         use nd::theme::{Preset, ThemeRegistry, ThemeState};
+        use std::time::{Duration, Instant};
+        let Some(dir) = crate::composer::tests::alone_in(
+            "new_chat",
+            "a_new_conversation_takes_dropped_and_opened_files_and_sends_them",
+        ) else {
+            return;
+        };
         let mut app = nd::test::TestApp::new();
         app.set_global(ThemeState(ThemeRegistry::new(Preset::Adwaita)));
         bridge::Bridge::install(&mut app);
+        let config = Config { demo: true, ..Config::default() };
+        let store = {
+            let _guard = crate::rt::handle().enter();
+            crate::root::build_store(&config, crate::rt::handle(), None).unwrap()
+        };
+        crate::rt::handle().block_on(store.start());
+        let shared = store.clone();
         let window = app.open_window(nd::test::Size { width: 800., height: 600. }, |window, cx| {
-            cx.new(|cx| Root::with_config(Some(Config::default()), window, cx))
+            cx.new(|cx| Root::with_store(config, shared, window, cx))
         });
         let root = window.root().clone();
         let new_chat = app.new(|cx| NewChat::new(root.downgrade(), cx));
         root.update(&mut app, |root, _| root.new_chat = Some(new_chat.clone()));
-        let image = PastedImage { bytes: std::sync::Arc::from(&b"pixels"[..]), mime: "image/png".into() };
-        let file = std::path::PathBuf::from("notes.txt");
-        let opened = SystemEvent::OpenFiles(vec![file.clone()]);
-        let dropped = SystemEvent::FileDrop { window: window.id(), paths: vec![file.clone()], position: None };
-        let ways: [&dyn Fn(&mut App); 4] = [
-            &|app| new_chat.update(app, |this, cx| this.event(&ComposerEvent::Images(vec![image.clone()]), cx)),
-            &|app| new_chat.update(app, |this, cx| this.event(&ComposerEvent::Files(vec![file.clone()]), cx)),
-            &|app| crate::notify::event(&dropped, app),
-            &|app| crate::notify::event(&opened, app),
-        ];
-        for way in ways {
-            new_chat.update(&mut app, |this, _| this.error = None);
-            way(&mut app);
-            let this = new_chat.read(&app);
-            assert_eq!(this.error.as_deref(), Some("Send a message first, then attach files"));
-            assert!(this.draft.attachments.is_empty());
+        let files = ["dropped.txt", "opened.txt"].map(|name| dir.join(name));
+        files.iter().for_each(|file| std::fs::write(file, "text").unwrap());
+        let dropped = SystemEvent::FileDrop { window: window.id(), paths: vec![files[0].clone()], position: None };
+        crate::notify::event(&dropped, &mut app);
+        crate::notify::event(&SystemEvent::OpenFiles(vec![files[1].clone()]), &mut app);
+        let staged = |app: &nd::test::TestApp| new_chat.read(app).composer.read(app).draft.attachments.len();
+        assert_eq!(staged(&app), 2);
+
+        new_chat.update(&mut app, |this, cx| {
+            this.add("+15555550123".into(), None, cx);
+            this.event(&ComposerEvent::Send, cx);
+            assert_eq!(this.error.as_deref(), Some("Write a message to send with the files"));
+            assert!(!this.busy);
+            this.event(&ComposerEvent::Edited("hello".into()), cx);
+            this.event(&ComposerEvent::Send, cx);
+            assert!(this.busy);
+        });
+        crate::notify::event(&dropped, &mut app);
+        assert_eq!(staged(&app), 2, "a file that would not go was attached");
+        let start = Instant::now();
+        while root.read(&app).new_chat.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(20), "the screen never closed");
+            std::thread::sleep(Duration::from_millis(5));
+            nd::system::run_pending(&mut app);
         }
+        let state = store.state();
+        let rows = &state.messages[state.selected_chat.as_deref().unwrap()];
+        for name in ["dropped.txt", "opened.txt"] {
+            let sent = rows.iter().flat_map(|row| &row.attachments).filter(|file| file.name == name);
+            assert_eq!(sent.count(), 1, "{name}");
+        }
+        assert!(!state.drafts.contains_key("new"), "the store has a draft of no conversation");
     }
 
     #[test]

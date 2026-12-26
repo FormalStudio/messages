@@ -368,11 +368,10 @@ fn wl_paste(preset: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("frame/bin").join(preset)
 }
 
-/// Ctrl+V of copied files attaches each once and leaves the text as it was. Copied text, a path
-/// too, is pasted, and a picture attaches once.
+/// Ctrl+V of copied files attaches each once and leaves the text as it was, in a conversation and
+/// in a new message. Copied text, a path too, is pasted, and a picture attaches once.
 #[cfg(target_os = "linux")]
 fn copied_files_attach_and_copied_text_pastes() {
-    use nd_gpui::gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat};
     use std::os::unix::fs::PermissionsExt;
 
     let bin = wl_paste(&std::env::var("ND_PRESET").unwrap());
@@ -388,8 +387,6 @@ fn copied_files_attach_and_copied_text_pastes() {
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     let files: Vec<PathBuf> = ["one.txt", "two.txt", "three.txt"].map(|name| bin.join(name)).into();
     files.iter().for_each(|file| std::fs::write(file, "text").unwrap());
-    let paths = |n: usize| files[..n].iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join("\n");
-    let uris = |n: usize| files[..n].iter().map(|f| format!("file://{}\r\n", f.display())).collect::<String>();
 
     let text = nd_gpui::gpui_platform::current_platform(true).text_system();
     let mut cx =
@@ -405,14 +402,34 @@ fn copied_files_attach_and_copied_text_pastes() {
     });
     let window = window.unwrap();
     settle(cx, host);
-    let at = centre(host, window, "composer.field").unwrap();
+    paste_cases(cx, host, window, "composer", [&types, &list], &files);
+    let at = centre(host, window, "new-chat").unwrap();
+    click(cx, host, window, at);
+    paste_cases(cx, host, window, "new-chat-composer", [&types, &list], &files);
+}
+
+#[cfg(target_os = "linux")]
+fn paste_cases(
+    cx: &mut HeadlessAppContext,
+    host: &GpuiHost,
+    window: WindowId,
+    composer: &str,
+    [types, list]: [&std::path::Path; 2],
+    files: &[PathBuf],
+) {
+    use nd_gpui::gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat};
+
+    let paths = |n: usize| files[..n].iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join("\n");
+    let uris = |n: usize| files[..n].iter().map(|f| format!("file://{}\r\n", f.display())).collect::<String>();
+    let [field_id, chip, remove] = ["field", "chip.", "remove."].map(|part| format!("{composer}.{part}"));
+    let at = centre(host, window, &field_id).unwrap();
     click(cx, host, window, at);
     let now = || {
         host.read(|app| {
             let tree = app.semantic_window(window).unwrap();
             let id = |n: &nd_ui::SemanticNode, id: &str| n.test_id.as_deref().is_some_and(|at| at.starts_with(id));
-            let field = tree.root.iter().find(|n| id(n, "composer.field")).unwrap().value.clone().unwrap_or_default();
-            (field, tree.root.iter().filter(|n| id(n, "composer.chip.")).count())
+            let field = tree.root.iter().find(|n| id(n, &field_id)).unwrap().value.clone().unwrap_or_default();
+            (field, tree.root.iter().filter(|n| id(n, &chip)).count())
         })
     };
     let gtk = "text/uri-list\ntext/plain;charset=utf-8\n";
@@ -432,29 +449,29 @@ fn copied_files_attach_and_copied_text_pastes() {
     ];
     for (n, (item, listed, given, keys, field, chips)) in cases.into_iter().enumerate() {
         cx.update(|gcx| gcx.write_to_clipboard(item.unwrap()));
-        std::fs::write(&types, listed).unwrap();
-        std::fs::write(&list, given).unwrap();
+        std::fs::write(types, listed).unwrap();
+        std::fs::write(list, given).unwrap();
         press(cx, host, window, keys);
         // Long enough for a second attachment or a late text to show.
         let end = std::time::Instant::now() + std::time::Duration::from_millis(1500);
         while std::time::Instant::now() < end || now() != (field.to_owned(), chips) {
             let late = end + std::time::Duration::from_secs(15);
-            assert!(std::time::Instant::now() < late, "case {n}: {:?}, not {:?}", now(), (field, chips));
+            assert!(std::time::Instant::now() < late, "{composer}, case {n}: {:?}, not {:?}", now(), (field, chips));
             draw(cx, host);
         }
         press(cx, host, window, "ctrl-a backspace");
         while now().1 > 0 {
-            let remove = host.read(|app| {
+            let first = host.read(|app| {
                 let tree = app.semantic_window(window).unwrap();
                 let mut ids = tree.root.iter().filter_map(|n| n.test_id.clone());
-                ids.find(|id| id.starts_with("composer.remove.")).unwrap()
+                ids.find(|id| id.starts_with(&remove)).unwrap()
             });
-            let at = centre(host, window, &remove).unwrap();
+            let at = centre(host, window, &first).unwrap();
             click(cx, host, window, at);
         }
-        let at = centre(host, window, "composer.field").unwrap();
+        let at = centre(host, window, &field_id).unwrap();
         click(cx, host, window, at);
-        assert_eq!(now(), (String::new(), 0), "after case {n}");
+        assert_eq!(now(), (String::new(), 0), "{composer}, after case {n}");
     }
 }
 

@@ -325,7 +325,7 @@ impl Root {
     /// Files dropped on the window or picked: staged in the composer of the open chat.
     pub fn attach_files(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
         if let Some(new_chat) = &self.new_chat {
-            new_chat.update(cx, |new_chat, cx| new_chat.refuse_attachments(cx));
+            new_chat.update(cx, |new_chat, cx| new_chat.attach_files(paths, cx));
             return;
         }
         let Some(chat) = self.selected() else {

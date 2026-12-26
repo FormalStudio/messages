@@ -47,6 +47,9 @@ actions!(
 
 pub const CONTEXT: &str = "Composer";
 
+/// Stands for the conversation that a new message has yet to start. The store keeps no draft of it.
+const NEW_CHAT: &str = "new";
+
 pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("up", EditLast, Some(CONTEXT)),
@@ -176,6 +179,11 @@ impl Composer {
         }
     }
 
+    /// Holds the draft of a new message, for whoever shows it.
+    pub fn for_new_chat(cx: &mut Context<Self>) -> Self {
+        Self { chat: Some(NEW_CHAT.to_owned()), ..Self::new(cx) }
+    }
+
     /// Follows the selected conversation and loads drafts the store changed (a send clears
     /// one, starting an edit fills it).
     fn sync(&mut self, cx: &mut Context<Self>) {
@@ -239,15 +247,17 @@ impl Composer {
                 self.send(cx);
                 return;
             }
-            // GPUI's window reports every drop, those on the field too, and `notify::event` stages
-            // them. AppKit reports what is dropped or pasted on the field to the field alone.
-            ComposerEvent::Files(_) if !cfg!(target_os = "macos") => return,
             _ => {}
         }
         self.change(event, cx);
     }
 
-    fn change(&mut self, event: &ComposerEvent, cx: &mut Context<Self>) {
+    pub fn change(&mut self, event: &ComposerEvent, cx: &mut Context<Self>) {
+        // GPUI's window reports every drop, those on the field too, and `notify::event` stages
+        // them. AppKit reports what is dropped or pasted on the field to the field alone.
+        if matches!(event, ComposerEvent::Files(_)) && !cfg!(target_os = "macos") {
+            return;
+        }
         if matches!(event, ComposerEvent::Files(_) | ComposerEvent::Images(_)) && !self.takes_files(cx) {
             return;
         }
@@ -256,7 +266,7 @@ impl Composer {
             self.save_pasted(cx);
         }
         if let ComposerEvent::Edited(text) = event
-            && let (Some(store), Some(chat)) = (bridge::store(cx), self.chat.clone())
+            && let (Some(store), Some(chat)) = (bridge::store(cx), self.chat.clone().filter(|chat| chat != NEW_CHAT))
             && text.as_ref() != self.last_draft
         {
             self.last_draft = text.to_string();
@@ -284,6 +294,11 @@ impl Composer {
     fn stage_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         self.draft.apply(&ComposerEvent::Files(paths));
         cx.notify();
+    }
+
+    /// Stages `paths` in the new message.
+    pub fn stage_in_new_chat(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.stage_files_in(NEW_CHAT, paths, cx);
     }
 
     /// Stages `paths` in the draft of `chat`, where they were asked for, which need not be the
@@ -369,7 +384,7 @@ impl Composer {
     }
 
     /// Whether every attachment of the draft has its file; until then it does not go.
-    fn all_saved(&self) -> bool {
+    pub fn all_saved(&self) -> bool {
         self.draft.attachments.iter().all(|attachment| attachment.path.is_some())
     }
 
@@ -399,8 +414,40 @@ impl Composer {
         }
     }
 
+    /// Lets `area`, which holds the field, attach what is pasted in it.
+    pub fn takes_pasted<E: InteractiveElement>(area: E, cx: &mut Context<Self>) -> E {
+        let area = area
+            .key_context(CONTEXT)
+            .on_action(cx.listener(|this, _: &PasteAttachments, _, cx| this.paste_attachments(cx)));
+        #[cfg(not(target_os = "macos"))]
+        let area = area.on_action(cx.listener(|this, _: &Paste, _, cx| {
+            this.paste_files(cx);
+            cx.propagate();
+        }));
+        area
+    }
+
+    /// What goes above the field `id`: the attachments that cannot go yet, and that the clipboard
+    /// had none. nd shows the ones that can go, which are in the draft that is returned.
+    pub fn above_field(&self, id: &str, cx: &mut Context<Self>) -> (Vec<AnyElement>, Draft) {
+        let theme = cx.theme().clone();
+        let notice = self.clipboard_notice.then(|| {
+            text("Nothing to attach on the clipboard")
+                .text_size(theme.type_scale.caption)
+                .text_color(theme.text.tertiary)
+                .px_4()
+                .into_any_element()
+        });
+        let chips = self.unsaved_chips(id, cx);
+        let chips = (!chips.is_empty())
+            .then(|| h_flex().flex_wrap().gap_2().px(px(11.)).pt(px(11.)).children(chips).into_any_element());
+        let mut ready = self.draft.clone();
+        ready.attachments.retain(|attachment| attachment.path.is_some());
+        (notice.into_iter().chain(chips).collect(), ready)
+    }
+
     /// The attachments without a file yet, or that will not get one.
-    fn unsaved_chips(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn unsaved_chips(&self, field: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = cx.theme().clone();
         let unsaved = self.draft.attachments.iter().filter(|attachment| attachment.path.is_none());
         unsaved
@@ -408,7 +455,7 @@ impl Composer {
                 let id = attachment.id.clone();
                 let error = self.unsaved.get(&id).cloned();
                 h_flex()
-                    .id(format!("composer.chip.{id}"))
+                    .id(format!("{field}.chip.{id}"))
                     .gap_1()
                     .items_center()
                     .child(match &error {
@@ -425,7 +472,7 @@ impl Composer {
                             .map(|error| text(error).text_size(theme.type_scale.caption).text_color(theme.text.danger)),
                     )
                     .child(
-                        icon_button(format!("composer.remove.{id}"), Icon::X)
+                        icon_button(format!("{field}.remove.{id}"), Icon::X)
                             .tooltip(format!("Remove {}", attachment.name))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.unsaved.remove(&id);
@@ -1065,11 +1112,8 @@ impl Render for Composer {
             })
         });
 
-        // nd shows the attachments that can go, and these the ones that cannot.
-        let chips = self.unsaved_chips(cx);
-        let mut ready = self.draft.clone();
-        ready.attachments.retain(|attachment| attachment.path.is_some());
-        let held = !is_editing && !chips.is_empty();
+        let (above, ready) = self.above_field("composer", cx);
+        let held = !is_editing && !self.all_saved();
 
         if self.popover == Popover::Schedule && !self.can_schedule(&store) {
             self.popover = Popover::None;
@@ -1086,25 +1130,14 @@ impl Render for Composer {
         // area to point at.
         let extras = div().id("composer-apps").w(px(1.)).h(px(COMPOSER_ROW)).children(popover);
 
-        v_flex()
-            .id("composer-area")
+        Self::takes_pasted(v_flex().id("composer-area"), cx)
             .w_full()
             .flex_none()
-            .key_context(CONTEXT)
             .on_action(cx.listener(|this, _: &EditLast, _, cx| {
                 if !this.edit_last(cx) {
                     cx.propagate();
                 }
             }))
-            .map(|area| {
-                #[cfg(not(target_os = "macos"))]
-                let area = area.on_action(cx.listener(|this, _: &Paste, _, cx| {
-                    this.paste_files(cx);
-                    cx.propagate();
-                }));
-                area
-            })
-            .on_action(cx.listener(|this, _: &PasteAttachments, _, cx| this.paste_attachments(cx)))
             .on_action(cx.listener(|this, _: &ChooseFiles, window, cx| this.choose_files(window, cx)))
             .on_action(cx.listener(|this, _: &ShowGifs, _, cx| this.open_panel(Popover::Gif, cx)))
             .on_action(cx.listener(|this, _: &ShowEffects, _, cx| this.open_panel(Popover::Effects, cx)))
@@ -1129,17 +1162,7 @@ impl Render for Composer {
             .children(scheduled_rows)
             .children(reply_banner)
             .children(edit_banner)
-            .when(self.clipboard_notice, |col| {
-                col.child(
-                    text("Nothing to attach on the clipboard")
-                        .text_size(theme.type_scale.caption)
-                        .text_color(theme.text.tertiary)
-                        .px_4(),
-                )
-            })
-            .when(!chips.is_empty(), |col| {
-                col.child(h_flex().flex_wrap().gap_2().px(px(11.)).pt(px(11.)).children(chips))
-            })
+            .children(above)
             .child(
                 // Messages' bar, measured: the plus button 11 pt from the pane's edge and the
                 // window's bottom (the menu's 1 pt anchor sits before it).
@@ -1160,7 +1183,7 @@ impl Render for Composer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::path::Path;
     use std::time::{Duration, Instant};
@@ -1179,13 +1202,17 @@ mod tests {
     /// back from tokio waits in one queue per process, which other tests fill too. `None` is
     /// the outer run, where the work is done by then.
     fn alone(name: &str) -> Option<PathBuf> {
+        alone_in("composer", name)
+    }
+
+    pub(crate) fn alone_in(module: &str, name: &str) -> Option<PathBuf> {
         if let Some(dir) = std::env::var_os(RUN) {
             return Some(dir.into());
         }
         let dir = std::env::temp_dir().join(format!("messages-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let run = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &format!("composer::tests::{name}")])
+            .args(["--exact", &format!("{module}::tests::{name}")])
             .env(RUN, &dir)
             .env("PATH", format!("{}:{}", dir.join("bin").display(), std::env::var("PATH").unwrap_or_default()))
             .env("WAYLAND_DISPLAY", "none")
