@@ -1129,6 +1129,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
+name = "cobs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "cocoa"
 version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2587,9 +2596,9 @@ dependencies = [
 
 [[package]]
 name = "goblin"
-version = "0.9.3"
+version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "daa0a64d21a7eb230583b4c5f4e23b7e4e57974f96620f42a7e75e08ae66d745"
+checksum = "17582616a7718cca54cec18e534a76c7c4aec11a8b9a85695712f262fd15a4c8"
 dependencies = [
  "log",
  "plain",
@@ -2613,7 +2622,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast"
 version = "0.1.13"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -2723,7 +2732,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-linux"
 version = "0.1.13"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -2866,7 +2875,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-wgpu"
 version = "0.1.13"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -2925,7 +2934,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre"
 version = "0.3.11"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -2995,7 +3004,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-apple"
 version = "0.3.11"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "anyhow",
  "async-task",
@@ -3109,7 +3118,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-linux"
 version = "0.3.11"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -3312,7 +3321,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-wgpu"
 version = "0.3.11"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -3341,7 +3350,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-windows"
 version = "0.3.11"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "accesskit",
  "accesskit_windows",
@@ -3729,7 +3738,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
- "webpki-roots 1.0.9",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -4754,9 +4763,9 @@ dependencies = [
 
 [[package]]
 name = "minidump-common"
-version = "0.26.1"
+version = "0.28.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e16d10087ae9e375bad7a40e8ef5504bc08e808ccc6019067ff9de42a84570f"
+checksum = "5a711e07d3649e1570a5de13916c348c54f1cafa32367d99e1ed0dab2f4d192b"
 dependencies = [
  "bitflags 2.13.2",
  "debugid",
@@ -4769,9 +4778,9 @@ dependencies = [
 
 [[package]]
 name = "minidump-writer"
-version = "0.13.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f742d7445a9d4c63826d302dadbbcb607745560108e88b21c4014a9724d09dbe"
+checksum = "27d8173ef6b29ea4a566b3007eab83fb0035566aa73f292b12956583c0f2b29d"
 dependencies = [
  "bitflags 2.13.2",
  "byteorder",
@@ -4783,32 +4792,14 @@ dependencies = [
  "libc",
  "log",
  "mach2",
- "memmap2",
  "minidump-common",
+ "plain",
  "process-backend",
  "procfs-core",
  "scroll",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "minidumper"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c56279c70e341c9de54c18c804950595e76799e8ee627ff8931b64f795f09741"
-dependencies = [
- "cfg-if",
- "crash-context",
- "libc",
- "log",
- "minidump-writer",
- "parking_lot",
- "polling",
- "scroll",
- "thiserror 2.0.21",
- "uds",
 ]
 
 [[package]]
@@ -4919,7 +4910,7 @@ dependencies = [
 [[package]]
 name = "nd"
 version = "0.6.1"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "embed-resource",
  "futures-channel",
@@ -4957,7 +4948,7 @@ dependencies = [
 [[package]]
 name = "nd-adwaita"
 version = "0.6.1"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "nd-gesture",
  "nd-gpui",
@@ -4968,7 +4959,7 @@ dependencies = [
 [[package]]
 name = "nd-automation"
 version = "0.6.1"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "interprocess",
  "nd-core",
@@ -4980,7 +4971,7 @@ dependencies = [
 [[package]]
 name = "nd-backend-appkit"
 version = "0.6.1"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "block2 0.6.2",
  "dispatch2",
@@ -5009,7 +5000,7 @@ dependencies = [
 [[package]]
 name = "nd-backend-gpui"
 version = "0.6.1"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "emojis",
  "futures",
@@ -5034,7 +5025,7 @@ dependencies = [
 [[package]]
 name = "nd-components"
 version = "0.6.1"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "base64 0.22.1",
  "emojis",
@@ -5064,34 +5055,49 @@ dependencies = [
 [[package]]
 name = "nd-core"
 version = "0.6.1"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "serde",
  "web-time",
 ]
 
 [[package]]
+name = "nd-dbus"
+version = "0.6.1"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
+dependencies = [
+ "async-io",
+ "futures-channel",
+ "futures-core",
+ "getrandom 0.3.4",
+ "serde",
+ "zbus",
+]
+
+[[package]]
 name = "nd-diag"
 version = "0.6.1"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "chrono",
  "console_error_panic_hook",
  "crash-handler",
  "libc",
  "logroller",
- "minidumper",
+ "mach2",
+ "minidump-writer",
  "nd-core",
  "serde",
  "serde_json",
  "tracing",
  "tracing-subscriber",
+ "windows 0.62.2",
 ]
 
 [[package]]
 name = "nd-gesture"
 version = "0.6.1"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "nd-core",
 ]
@@ -5099,7 +5105,7 @@ dependencies = [
 [[package]]
 name = "nd-gpui"
 version = "0.6.1"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "blocking",
  "gpui-fast",
@@ -5114,7 +5120,7 @@ dependencies = [
 [[package]]
 name = "nd-helper"
 version = "0.6.1"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "landlock",
  "libc",
@@ -5127,7 +5133,7 @@ dependencies = [
 [[package]]
 name = "nd-icons"
 version = "0.6.1"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "libloading",
  "xdg-mime",
@@ -5136,7 +5142,7 @@ dependencies = [
 [[package]]
 name = "nd-ipc"
 version = "0.6.1"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "interprocess",
  "nd-core",
@@ -5150,12 +5156,12 @@ dependencies = [
 [[package]]
 name = "nd-macros"
 version = "0.6.1"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 
 [[package]]
 name = "nd-media"
 version = "0.6.1"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "libloading",
  "objc2 0.6.5",
@@ -5166,11 +5172,12 @@ dependencies = [
 [[package]]
 name = "nd-os-linux"
 version = "0.6.1"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "futures",
  "nd-backend-gpui",
  "nd-core",
+ "nd-dbus",
  "nd-gpui",
  "nd-icons",
  "nd-theme",
@@ -5183,7 +5190,7 @@ dependencies = [
 [[package]]
 name = "nd-os-web"
 version = "0.6.1"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "js-sys",
  "nd-backend-gpui",
@@ -5199,7 +5206,7 @@ dependencies = [
 [[package]]
 name = "nd-os-windows"
 version = "0.6.1"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "nd-backend-gpui",
  "nd-core",
@@ -5213,7 +5220,7 @@ dependencies = [
 [[package]]
 name = "nd-preview"
 version = "0.6.1"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "csv",
  "flate2",
@@ -5241,7 +5248,7 @@ dependencies = [
 [[package]]
 name = "nd-settings"
 version = "0.6.1"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "js-sys",
  "nd-settings-derive",
@@ -5258,7 +5265,7 @@ dependencies = [
 [[package]]
 name = "nd-settings-derive"
 version = "0.6.1"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -5269,9 +5276,10 @@ dependencies = [
 [[package]]
 name = "nd-system"
 version = "0.6.1"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "arboard",
+ "async-io",
  "block2 0.6.2",
  "dispatch2",
  "futures-channel",
@@ -5283,6 +5291,7 @@ dependencies = [
  "libloading",
  "mpris-server",
  "nd-core",
+ "nd-dbus",
  "nd-icons",
  "nd-media",
  "notify-rust",
@@ -5298,6 +5307,7 @@ dependencies = [
  "objc2-media-player",
  "objc2-media-toolbox",
  "objc2-user-notifications",
+ "percent-encoding",
  "png 0.17.16",
  "resvg",
  "rfd",
@@ -5314,7 +5324,7 @@ dependencies = [
 [[package]]
 name = "nd-terminal"
 version = "0.6.1"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "dispatch2",
  "futures",
@@ -5341,7 +5351,7 @@ dependencies = [
 [[package]]
 name = "nd-test"
 version = "0.6.1"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "nd-automation",
  "nd-core",
@@ -5356,7 +5366,7 @@ dependencies = [
 [[package]]
 name = "nd-theme"
 version = "0.6.1"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "nd-core",
  "nd-gpui",
@@ -5376,7 +5386,7 @@ dependencies = [
 [[package]]
 name = "nd-ui"
 version = "0.6.1"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "nd-core",
  "nd-gesture",
@@ -5386,7 +5396,7 @@ dependencies = [
 [[package]]
 name = "nd-update"
 version = "0.6.1"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -5402,7 +5412,7 @@ dependencies = [
 [[package]]
 name = "nd-virtual"
 version = "0.6.1"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "nd-core",
  "nd-gesture",
@@ -5413,7 +5423,7 @@ dependencies = [
 [[package]]
 name = "nd-webview"
 version = "0.6.1"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "bitflags 2.13.2",
  "block2 0.6.2",
@@ -5445,7 +5455,7 @@ dependencies = [
 [[package]]
 name = "ndshell"
 version = "0.6.1"
-source = "git+https://github.com/FormalStudio/NativeDesktop?rev=07935b93ec1c26d68e78c06e1f9077b3347f97e0#07935b93ec1c26d68e78c06e1f9077b3347f97e0"
+source = "git+https://github.com/FormalStudio/NativeDesktop?rev=c284ef44988b194d8954d62be9fffbfcf8c1272c#c284ef44988b194d8954d62be9fffbfcf8c1272c"
 dependencies = [
  "getrandom 0.3.4",
  "nd-os-windows",
@@ -6730,6 +6740,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "postcard"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5431b3dcfdf6d1985c87d11f267a171c0dec0a8cd544c6727b747d36365f1fca"
+dependencies = [
+ "cobs",
+ "serde",
+]
+
+[[package]]
 name = "potential_utf"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6793,12 +6813,12 @@ dependencies = [
 
 [[package]]
 name = "process-backend"
-version = "0.1.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07c02e259a3522eccc4957ee6e922db4945648fb7730a41192d919518d06a530"
+checksum = "e4cf01a05f05a1d9c18cef4fa4f312db15b41b3877b4c8c71a0cf18f5fd95802"
 dependencies = [
  "libc",
- "log",
+ "postcard",
  "process-reader",
  "serde",
  "thiserror 2.0.21",
@@ -7451,7 +7471,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-streams",
  "web-sys",
- "webpki-roots 1.0.9",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -7626,9 +7646,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.45"
+version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d41d731c7d2f962d1ccc364cec258de3c0e93b38c2fb3ba97ac74513048d634"
+checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "log",
  "once_cell",
@@ -7775,22 +7795,22 @@ dependencies = [
 
 [[package]]
 name = "scroll"
-version = "0.12.0"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ab8598aa408498679922eff7fa985c25d58a90771bd6be794434c5277eab1a6"
+checksum = "c1257cd4248b4132760d6524d6dda4e053bc648c9070b960929bf50cfb1e7add"
 dependencies = [
  "scroll_derive",
 ]
 
 [[package]]
 name = "scroll_derive"
-version = "0.12.1"
+version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1783eabc414609e28a5ba76aee5ddd52199f7107a0b24c2e9746a1ecc34a683d"
+checksum = "e1a36a382ed65dbcc0ab47fd5e9a94112417ccd34560a392ef3b7b0f0ec39148"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.6",
 ]
 
 [[package]]
@@ -8517,7 +8537,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -9059,15 +9079,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
-name = "uds"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "885c31f06fce836457fe3ef09a59f83fe8db95d270b11cd78f40a4666c4d1661"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "uds_windows"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9173,9 +9184,9 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "ureq"
-version = "3.4.2"
+version = "3.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a7ac20be9b7726e0bbdbf974c059676d9acb1cd414961f570a4e8231cacd7fc"
+checksum = "3ac5cecf619ca81f66a96482db09687c9f7465af65f4300a8c30cca05bd5a59d"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -9185,14 +9196,14 @@ dependencies = [
  "rustls-pki-types",
  "ureq-proto",
  "utf8-zero",
- "webpki-roots 1.0.9",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
 name = "ureq-proto"
-version = "0.6.4"
+version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f86fd172ccca569e458f61b6bdd6220965a9ef36e672a6852953b51a0e1583be"
+checksum = "c52bf72dd94070b2931265ffa590a5a6db92a6878e1795ce0c5591196edb0704"
 dependencies = [
  "base64 0.23.1",
  "http",
@@ -9678,14 +9689,14 @@ version = "0.26.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
 dependencies = [
- "webpki-roots 1.0.9",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
 name = "webpki-roots"
-version = "1.0.9"
+version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7dcd9d09a39985f5344844e66b0c530a33843579125f23e21e9f0f220850f22a"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
 ]
