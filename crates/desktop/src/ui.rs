@@ -37,23 +37,37 @@ pub fn image_source(src: &str) -> Option<ImageSource> {
 pub async fn decoded(path: PathBuf, purpose: messages_core::image::Picture) -> Option<messages_core::image::Pixels> {
     use messages_core::image::{Picture, fits_clipboard};
 
-    let (done, decoded) = tokio::sync::oneshot::channel();
+    let pipeline = ImagePipeline::global();
+    let source = ImageSource::file(&path);
+    let load = |side, fit| {
+        let request = DecodeRequest::at(source.clone(), side, side, 1., fit);
+        let (done, decoded) = tokio::sync::oneshot::channel();
+        pipeline.load(request, move |loaded| drop(done.send(loaded)));
+        async move { decoded.await.ok()?.ok() }
+    };
     let (side, fit) = match purpose {
         Picture::Cover(side) => (side as f32, ImageFit::Cover),
         Picture::Full => (0., ImageFit::Cover),
         Picture::Clipboard => (4096., ImageFit::Contain),
     };
-    let request = DecodeRequest::at(ImageSource::file(&path), side, side, 1., fit);
-    ImagePipeline::global().load(request, move |loaded| drop(done.send(loaded)));
-    let picture = decoded.await.ok()?.ok()?;
+    let picture = load(side, fit).await?;
     let first = picture.frames.first()?;
-    // The animation budget can thin a loop down to a single frame carrying its whole duration.
-    if purpose == Picture::Clipboard
-        && (picture.is_animated()
-            || !first.delay.is_zero()
-            || !fits_clipboard(picture.source_width, picture.source_height))
-    {
-        return None;
+    if purpose == Picture::Clipboard {
+        if picture.is_animated() || !fits_clipboard(picture.source_width, picture.source_height) {
+            return None;
+        }
+        // If two frames cannot fit, nd can return just one with zero delay even for
+        // an animation. Ask for tiny frames where it can keep both, or copy the file.
+        let budget = pipeline.config().animation_budget;
+        if first.rgba.len() > budget / 2 {
+            let probe = load(64., ImageFit::Contain).await?;
+            if probe.is_animated()
+                || probe.bytes() > budget / 2
+                || (probe.source_width, probe.source_height) != (picture.source_width, picture.source_height)
+            {
+                return None;
+            }
+        }
     }
     Some((picture.width, picture.height, first.rgba.to_vec()))
 }

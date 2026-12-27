@@ -4659,6 +4659,7 @@ dependencies = [
  "nd",
  "nd-backend-gpui",
  "nd-gpui",
+ "nd-helper",
  "nd-ipc",
  "nd-settings",
  "nd-test",
