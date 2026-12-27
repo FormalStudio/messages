@@ -767,15 +767,28 @@ impl Thread {
         });
     }
 
-    /// Previews an attachment as Messages does: Quick Look over every attachment of the loaded
-    /// conversation that is on disk, zooming out of the one clicked. Where the platform has no
-    /// preview panel, or the file is not here yet, nd's preview window shows it, or the name of what
-    /// it has no preview for. Another app gets the file only from there or from the menu.
+    /// On macOS, Quick Look can zoom out of an attachment that is already here. Elsewhere
+    /// keep the conversation's own preview, including its download, copy and save actions.
     pub fn show_attachment(&mut self, reference: &AttachmentRef, window: WindowId, cx: &mut Context<Self>) {
-        let Some(store) = bridge::store(cx) else { return };
+        #[cfg(target_os = "macos")]
+        if Self::quick_look(reference, window, cx) {
+            return;
+        }
+        let viewer = self.viewer.get_or_insert_with(|| cx.new(crate::viewer::Viewer::new)).clone();
+        let (thread, guid) = (cx.weak_entity(), reference.attachment.clone());
+        cx.defer(move |cx| {
+            if let Some(thread) = thread.upgrade() {
+                viewer.update(cx, |viewer, cx| viewer.show(&thread, &guid, window, cx));
+            }
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    fn quick_look(reference: &AttachmentRef, window: WindowId, cx: &mut Context<Self>) -> bool {
+        let Some(store) = bridge::store(cx) else { return false };
         let items: Vec<(String, nd::system::PreviewItem)> = {
             let state = store.state();
-            let Some(chat) = state.selected_chat.clone() else { return };
+            let Some(chat) = state.selected_chat.clone() else { return false };
             conversation_messages(&state, &chat)
                 .iter()
                 .flat_map(|m| m.attachments.iter())
@@ -791,19 +804,9 @@ impl Thread {
                 })
                 .collect()
         };
-        if let Some(index) = items.iter().position(|(guid, _)| *guid == reference.attachment) {
-            let items = items.into_iter().map(|(_, item)| item).collect();
-            if nd::system::quick_look(window, items, index, cx) {
-                return;
-            }
-        }
-        let viewer = self.viewer.get_or_insert_with(|| cx.new(crate::viewer::Viewer::new)).clone();
-        let (thread, guid) = (cx.weak_entity(), reference.attachment.clone());
-        cx.defer(move |cx| {
-            if let Some(thread) = thread.upgrade() {
-                viewer.update(cx, |viewer, cx| viewer.show(&thread, &guid, window, cx));
-            }
-        });
+        let Some(index) = items.iter().position(|(guid, _)| *guid == reference.attachment) else { return false };
+        let items = items.into_iter().map(|(_, item)| item).collect();
+        nd::system::quick_look(window, items, index, cx)
     }
 
     /// Waits for a download, the store's own included, so that its failure is told here.
