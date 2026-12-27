@@ -200,6 +200,7 @@ mod tests {
         fn remove(&mut self, _node: NodeId) {}
         fn update(&mut self, _node: NodeId, _patch: &PropsPatch) {}
         fn set_frame(&mut self, _node: NodeId, _frame: Rect) {}
+        fn shows(&mut self, _node: NodeId, _shows: nd_ui::semantics::Shows) {}
         fn surface(&mut self, _node: NodeId, _op: &SurfaceOp) {}
         fn focus(&mut self, _node: Option<NodeId>) {}
         fn release(&mut self, _node: NodeId) {}
