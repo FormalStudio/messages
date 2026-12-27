@@ -110,6 +110,8 @@ impl Viewer {
                 self.open = None;
                 self.items.clear();
             }
+            // NativeDesktop navigates the supplied list. Only on-demand navigation emits Arrow.
+            Event::Arrow(_) => {}
             Event::Close => {}
         }
     }
