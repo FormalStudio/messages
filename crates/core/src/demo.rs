@@ -166,7 +166,8 @@ fn wave_gif() -> Option<PathBuf> {
         return Some(path);
     }
     std::fs::create_dir_all(path.parent()?).ok()?;
-    let tmp = path.with_extension("gif.tmp");
+    // Parallel demo windows must not rename another writer's unfinished file.
+    let tmp = path.with_extension(format!("gif.{}.tmp", fastrand::u64(..)));
     let file = std::fs::File::create(&tmp).ok()?;
     let mut encoder = GifEncoder::new(file);
     encoder.set_repeat(Repeat::Infinite).ok()?;
@@ -238,7 +239,7 @@ fn clip_mp4() -> Option<PathBuf> {
         return Some(path);
     }
     std::fs::create_dir_all(path.parent()?).ok()?;
-    let tmp = path.with_extension("mp4.tmp");
+    let tmp = path.with_extension(format!("mp4.{}.tmp", fastrand::u64(..)));
     let status = std::process::Command::new("ffmpeg")
         .args([
             "-v",
