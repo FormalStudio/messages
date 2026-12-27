@@ -33,15 +33,29 @@ pub fn image_source(src: &str) -> Option<ImageSource> {
     Some(ImageSource::path(Path::new(src)))
 }
 
-/// The first picture of a file, whole or as large as covers a square of side `cover`. nd decodes it in its helper, a process that can
-/// reach neither the network nor the user's files.
-pub async fn decoded(path: PathBuf, cover: Option<u32>) -> Option<messages_core::image::Pixels> {
+/// nd decodes in its helper, a process that can reach neither the network nor the user's files.
+pub async fn decoded(path: PathBuf, purpose: messages_core::image::Picture) -> Option<messages_core::image::Pixels> {
+    use messages_core::image::{Picture, fits_clipboard};
+
     let (done, decoded) = tokio::sync::oneshot::channel();
-    let side = cover.unwrap_or(0) as f32;
-    let request = DecodeRequest::at(ImageSource::file(&path), side, side, 1., ImageFit::Cover);
+    let (side, fit) = match purpose {
+        Picture::Cover(side) => (side as f32, ImageFit::Cover),
+        Picture::Full => (0., ImageFit::Cover),
+        Picture::Clipboard => (4096., ImageFit::Contain),
+    };
+    let request = DecodeRequest::at(ImageSource::file(&path), side, side, 1., fit);
     ImagePipeline::global().load(request, move |loaded| drop(done.send(loaded)));
     let picture = decoded.await.ok()?.ok()?;
-    Some((picture.width, picture.height, picture.frames.first()?.rgba.to_vec()))
+    let first = picture.frames.first()?;
+    // The animation budget can thin a loop down to a single frame carrying its whole duration.
+    if purpose == Picture::Clipboard
+        && (picture.is_animated()
+            || !first.delay.is_zero()
+            || !fits_clipboard(picture.source_width, picture.source_height))
+    {
+        return None;
+    }
+    Some((picture.width, picture.height, first.rgba.to_vec()))
 }
 
 /// The bytes of a data URL, and the name the image cache has them under.

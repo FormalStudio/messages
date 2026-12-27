@@ -215,9 +215,21 @@ pub fn is_heif(bytes: &[u8]) -> bool {
 /// A decoded picture: its width and height, and straight sRGB RGBA, row by row.
 pub type Pixels = (u32, u32, Vec<u8>);
 
-/// Reads the picture in a file from a stranger, where a decoder gone wrong does no harm: the whole of
-/// it, or only as large as covers a square of the side given.
-pub type PictureDecoder = Box<dyn Fn(PathBuf, Option<u32>) -> BoxFuture<'static, Option<Pixels>> + Send + Sync>;
+/// A preview may use the first frame. Copying an animation must keep the original file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Picture {
+    Full,
+    Cover(u32),
+    Clipboard,
+}
+
+/// Copy at most 64 MiB of RGBA. Larger attachments travel as the original file.
+pub fn fits_clipboard(width: u32, height: u32) -> bool {
+    (1..=8192).contains(&width) && (1..=8192).contains(&height) && width * height <= 16 << 20
+}
+
+/// Reads a picture from a stranger in the app's isolated helper.
+pub type PictureDecoder = Box<dyn Fn(PathBuf, Picture) -> BoxFuture<'static, Option<Pixels>> + Send + Sync>;
 
 static DECODER: OnceLock<PictureDecoder> = OnceLock::new();
 
@@ -233,12 +245,13 @@ pub(crate) fn picture_decoder() -> Option<&'static PictureDecoder> {
 
 /// The picture at `source` as a PNG at `target`, alpha and all. False when it cannot be read.
 pub(crate) async fn picture_to_png(decoder: &PictureDecoder, source: &Path, target: &Path) -> bool {
-    write_png(decoder(source.to_owned(), None).await, target, |image| image).await
+    write_png(decoder(source.to_owned(), Picture::Full).await, target, |image| image).await
 }
 
 /// The centre square of the picture at `source`, at most `side` pixels a side, as a PNG at `target`.
 pub(crate) async fn square_to_png(decoder: &PictureDecoder, source: &Path, side: u32, target: &Path) -> bool {
-    write_png(decoder(source.to_owned(), Some(side)).await, target, move |image| square_crop(&image, side)).await
+    write_png(decoder(source.to_owned(), Picture::Cover(side)).await, target, move |image| square_crop(&image, side))
+        .await
 }
 
 async fn write_png(

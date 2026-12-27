@@ -8,13 +8,12 @@ use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::Stdio;
 
+#[cfg(test)]
+use percent_encoding::utf8_percent_encode;
 #[cfg(any(test, all(unix, not(target_os = "macos"))))]
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC};
 #[cfg(not(windows))]
 use tokio::process::Command;
-
-use crate::config::attachments_dir;
-use crate::image::{picture_decoder, picture_to_png};
 
 /// `text/uri-list` to existing local paths; comments and non-file URIs dropped.
 pub fn parse_uri_list(text: &str) -> Vec<PathBuf> {
@@ -229,27 +228,28 @@ pub async fn copy_text(text: &str) {
     }
 }
 
-/// A JPEG re-encoded once to `clip-<name>.png` beside the cache; PNG passes through; anything else is None.
-pub async fn png_for(source: &Path, mime: &str) -> Option<PathBuf> {
-    png_for_in(&attachments_dir(), source, mime).await
-}
+/// Electron's native paste event expects image/png. Keep the original file for motion,
+/// unknown formats and anything too large for the clipboard. Never cache pixels by filename.
+#[cfg(all(unix, not(target_os = "macos")))]
+async fn clipboard_png(source: &Path) -> Option<Vec<u8>> {
+    use crate::image::{Picture, fits_clipboard, picture_decoder};
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 
-async fn png_for_in(dir: &Path, source: &Path, mime: &str) -> Option<PathBuf> {
-    if mime == "image/png" {
-        return Some(source.to_path_buf());
-    }
-    if mime != "image/jpeg" {
+    let decoder = picture_decoder()?;
+    let (width, height, rgba) = decoder(source.to_owned(), Picture::Clipboard).await?;
+    if !fits_clipboard(width, height) || rgba.len() != (width * height * 4) as usize {
         return None;
     }
-    let stem = source.file_stem()?.to_string_lossy().into_owned();
-    let target = dir.join(format!("clip-{stem}.png"));
-    if target.exists() {
-        return Some(target);
-    }
-    picture_to_png(picture_decoder()?, source, &target).await.then_some(target)
+    tokio::task::spawn_blocking(move || {
+        let mut bytes = Vec::new();
+        PngEncoder::new(&mut bytes).write_image(&rgba, width, height, ExtendedColorType::Rgba8).ok()?;
+        Some(bytes)
+    })
+    .await
+    .ok()?
 }
 
-/// encodeURI's safe set: unreserved plus the small set of reserved characters it leaves alone.
+/// Preserve path separators, but escape query and fragment markers in a filename.
 #[cfg(any(test, all(unix, not(target_os = "macos"))))]
 const ENCODE_URI_SAFE: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -263,15 +263,13 @@ const ENCODE_URI_SAFE: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b')')
     .remove(b';')
     .remove(b'/')
-    .remove(b'?')
     .remove(b':')
     .remove(b'@')
     .remove(b'&')
     .remove(b'=')
     .remove(b'+')
     .remove(b'$')
-    .remove(b',')
-    .remove(b'#');
+    .remove(b',');
 
 #[cfg(all(unix, not(target_os = "macos")))]
 async fn linux_copy_file(source: &Path, mime: &str) -> io::Result<()> {
@@ -279,36 +277,64 @@ async fn linux_copy_file(source: &Path, mime: &str) -> io::Result<()> {
     copy_file_with(program, source, mime).await
 }
 
+/// A server may leave out the type or convert HEIC to JPEG without changing the label.
+/// Check only the signature here. The isolated decoder decides what the picture actually is.
+#[cfg(all(unix, not(target_os = "macos")))]
+async fn may_be_still(source: &Path, mime: &str) -> io::Result<bool> {
+    use tokio::io::AsyncReadExt;
+
+    let image = mime.starts_with("image/");
+    if mime.ends_with("-sequence") || (!image && !matches!(mime, "" | "application/octet-stream")) {
+        return Ok(false);
+    }
+    let mut header = Vec::with_capacity(32);
+    tokio::fs::File::open(source).await?.take(32).read_to_end(&mut header).await?;
+    if header.get(4..8) == Some(b"ftyp")
+        && matches!(header.get(8..12), Some(b"msf1" | b"hevc" | b"hevx" | b"hevm" | b"hevs" | b"avis"))
+    {
+        return Ok(false);
+    }
+    Ok(image || crate::image::is_heif(&header) || image::guess_format(&header).is_ok())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+async fn linux_payload(source: &Path, mime: &str) -> io::Result<(&'static str, Vec<u8>)> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let metadata = tokio::fs::metadata(source).await?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("The attachment is not a file"));
+    }
+    let mime = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let png = if metadata.len() <= 64 << 20 && may_be_still(source, &mime).await? {
+        clipboard_png(source).await
+    } else {
+        None
+    };
+    Ok(if let Some(bytes) = png {
+        ("image/png", bytes)
+    } else {
+        let path = std::path::absolute(source)?;
+        let address = percent_encoding::percent_encode(path.as_os_str().as_bytes(), ENCODE_URI_SAFE);
+        ("text/uri-list", format!("file://{address}\r\n").into_bytes())
+    })
+}
+
 /// Hands the picture, or the address of any other file, to `program`: `wl-copy`, or else `xclip`.
 #[cfg(all(unix, not(target_os = "macos")))]
 async fn copy_file_with(program: &str, source: &Path, mime: &str) -> io::Result<()> {
     use tokio::io::AsyncWriteExt;
-    let png = if mime.starts_with("image/") { png_for(source, mime).await } else { None };
-    let picture = mime.starts_with("image/").then(|| png.as_deref().unwrap_or(source));
-    let kind = match picture {
-        Some(_) if png.is_some() => "image/png",
-        Some(_) => mime,
-        None => "text/uri-list",
-    };
-    let input = match picture {
-        Some(picture) => Stdio::from(std::fs::File::open(picture)?),
-        None => Stdio::piped(),
-    };
+
+    let (kind, bytes) = linux_payload(source, mime).await?;
     let mut command = Command::new(program);
     if program.ends_with("wl-copy") {
         command.args(["--type", kind]);
     } else {
         command.args(["-selection", "clipboard", "-t", kind]);
     }
-    let started = command.stdin(input).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let started = command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     let mut child = started.map_err(|error| io::Error::new(error.kind(), format!("{program}: {error}")))?;
-    let written = match child.stdin.take() {
-        Some(mut stdin) => {
-            let address = utf8_percent_encode(&source.to_string_lossy(), ENCODE_URI_SAFE).to_string();
-            stdin.write_all(format!("file://{address}\r\n").as_bytes()).await
-        }
-        None => Ok(()),
-    };
+    let written = child.stdin.take().expect("piped clipboard input").write_all(&bytes).await;
     let status = child.wait().await?;
     if !status.success() {
         return Err(io::Error::other(format!("{program} failed ({status})")));
@@ -433,28 +459,59 @@ mod tests {
         assert_eq!(pasted(&unsaved, Err(io::Error::other("no folder"))).unwrap_err().to_string(), "no folder");
     }
 
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[tokio::test]
-    async fn hands_a_png_straight_back_and_leaves_formats_it_cannot_decode_alone() {
-        let dir = crate::testing::temp_dir("clip");
-        let png = dir.join("a.png");
-        assert_eq!(png_for_in(&dir, &png, "image/png").await, Some(png));
-        assert_eq!(png_for_in(&dir, &dir.join("a.heic"), "image/heic").await, None);
-        assert_eq!(png_for_in(&dir, &dir.join("a.gif"), "image/gif").await, None);
-    }
-
-    #[tokio::test]
-    async fn re_encodes_a_jpeg_as_png_once() {
+    async fn copy_pastes_a_still_as_png_without_changing_the_attachment_or_reusing_a_name() {
         crate::image::tests::decode_pictures();
         let dir = crate::testing::temp_dir("clip");
-        let jpeg = dir.join("photo.jpg");
-        image::RgbImage::from_pixel(4, 3, image::Rgb([200, 10, 10])).save(&jpeg).unwrap();
-        let png = png_for_in(&dir, &jpeg, "image/jpeg").await.unwrap();
-        assert_eq!(png, dir.join("clip-photo.png"));
-        assert_eq!(image::image_dimensions(&png).unwrap(), (4, 3));
-        assert_eq!(&std::fs::read(&png).unwrap()[..4], b"\x89PNG");
-        std::fs::write(&png, b"kept").unwrap();
-        assert_eq!(png_for_in(&dir, &jpeg, "image/jpeg").await, Some(png.clone()));
-        assert_eq!(std::fs::read(&png).unwrap(), b"kept");
+        for (index, format) in ["jpeg", "webp", "png", "gif"].into_iter().enumerate() {
+            let folder = dir.join(format);
+            std::fs::create_dir_all(&folder).unwrap();
+            let source = folder.join("photo");
+            let width = 4 + index as u32;
+            let image = image::RgbImage::from_pixel(width, 3, image::Rgb([200, 10, 10]));
+            image.save_with_format(&source, image::ImageFormat::from_extension(format).unwrap()).unwrap();
+            let original = std::fs::read(&source).unwrap();
+            let (kind, bytes) = linux_payload(&source, &format!("image/{format}")).await.unwrap();
+            assert_eq!(kind, "image/png");
+            let copy = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).unwrap();
+            assert_eq!((copy.width(), copy.height()), (width, 3));
+            assert_eq!(std::fs::read(&source).unwrap(), original);
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn copy_falls_back_to_the_original_file_and_limits_pixels_and_input_size() {
+        use crate::image::fits_clipboard;
+        crate::image::tests::decode_pictures();
+        let dir = crate::testing::temp_dir("clip");
+        let file = dir.join("a #?.png");
+        std::fs::write(&file, b"broken").unwrap();
+        for mime in ["image/png", "application/pdf", "image/heic-sequence"] {
+            let (kind, bytes) = linux_payload(&file, mime).await.unwrap();
+            assert_eq!(kind, "text/uri-list");
+            let uri = String::from_utf8(bytes).unwrap();
+            assert!(uri.contains("a%20%23%3F.png"));
+            assert_eq!(parse_uri_list(&uri), std::slice::from_ref(&file));
+        }
+        let source = image::RgbaImage::from_pixel(1, 1, image::Rgba([1, 2, 3, 80]));
+        source.save(&file).unwrap();
+        let (_, png) = linux_payload(&file, "image/png").await.unwrap();
+        assert_eq!(image::load_from_memory(&png).unwrap().to_rgba8(), source);
+        for mime in ["", "application/octet-stream", "IMAGE/HEIC; charset=binary"] {
+            assert_eq!(linux_payload(&file, mime).await.unwrap().0, "image/png");
+        }
+        assert_eq!(linux_payload(&file, "IMAGE/HEIF-SEQUENCE; param=x").await.unwrap().0, "text/uri-list");
+        std::fs::write(&file, b"0000ftypmsf1").unwrap();
+        assert!(!may_be_still(&file, "image/heic").await.unwrap());
+        source.save(&file).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_len((64 << 20) + 1).unwrap();
+        assert_eq!(linux_payload(&file, "image/png").await.unwrap().0, "text/uri-list");
+        assert!(fits_clipboard(4096, 4096));
+        for (width, height) in [(4097, 4096), (0, 5), (1, 8193), (u32::MAX, u32::MAX)] {
+            assert!(!fits_clipboard(width, height));
+        }
     }
 
     #[test]
@@ -474,7 +531,6 @@ mod tests {
             assert!(copy_file_with("false", source, mime).await.is_err(), "{mime}: it failed");
             assert!(copy_file_with("no-such-program", source, mime).await.is_err(), "{mime}: it is not there");
         }
-        assert!(copy_file_with("true", &picture, "image/png").await.is_ok());
         assert!(copy_file_with("true", &dir.join("gone.png"), "image/png").await.is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
