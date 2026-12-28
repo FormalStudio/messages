@@ -11,12 +11,13 @@ or a [Petrel](https://github.com/FormalStudio/petrel) running on your Mac.
 ![The demo group thread on macOS, in dark mode](docs/shots/macos.png)
 
 ```
- Linux / macOS / Windows                Mac
-┌──────────────────┐  http + socket.io  ┌──────────────────────────────┐
-│ Messages (Rust)  │ ─────────────────▶ │ BlueBubbles server           │
-│ NativeDesktop    │ ◀───────────────── │ reads chat.db, drives        │
-└──────────────────┘                    │ Messages.app (Private API)   │
-                                        └──────────────────────────────┘
+ Linux / macOS / Windows                      Mac
+┌───────────────────────┐   HTTPS + WebSocket   ┌─────────────────┐
+│                       │ ◀───────────────────▶ │ Petrel          │
+│ Messages              │                       └─────────────────┘
+│                       │   HTTP + Socket.IO    ┌─────────────────┐
+│                       │ ◀───────────────────▶ │ BlueBubbles     │
+└───────────────────────┘                       └─────────────────┘
 ```
 
 Threads update live, sends are optimistic and queue while offline, and the
@@ -62,6 +63,11 @@ Not working: FaceTime (upstream
 and editing on macOS 26 (hidden until the helper is fixed).
 
 ## Install
+
+### Omarchy
+
+The [formal-messages Arch package](https://github.com/FormalStudio/omarchy-packages#messages-and-petrel)
+installs the client, launcher entry and icon. The guide covers pairing with Petrel on a shared Mac.
 
 ### Nix
 
@@ -120,6 +126,18 @@ powershell -ExecutionPolicy Bypass -File packaging\windows\install.ps1
 
 ## Mac setup
 
+### Petrel
+
+[Install Petrel](https://github.com/FormalStudio/petrel#install) on the Mac that runs Messages.
+Leave System Integrity Protection on. After Petrel starts, run `/Applications/Petrel.app/Contents/MacOS/petrel pair` in your Mac account
+and paste the full private `petrel://` link into the server address field on first launch.
+The link contains the token and certificate fingerprint. You can leave the password blank.
+
+On a [shared Mac](https://github.com/FormalStudio/petrel#share-a-mac), each person runs their
+own server and pairs with their own link. Keep the port in the link even if it differs from 7337.
+
+### BlueBubbles
+
 1. Install the BlueBubbles server and give it Full Disk Access.
 2. Turn off "Encrypt communications". Reach the Mac over Tailscale or a VPN.
 3. For the Private API column: disable SIP and turn on Private API in
@@ -127,10 +145,6 @@ powershell -ExecutionPolicy Bypass -File packaging\windows\install.ps1
 
 On first launch, paste the server address and password. `MESSAGES_DEMO=1
 messages` runs on fixtures with no Mac.
-
-With Petrel in place of BlueBubbles, paste its pairing link (`petrel://...`) as the server address.
-There is no password: the link has the key, and the certificate of the one server it is for.
-What the Mac cannot do is off in the app, and the settings window says why.
 
 ## Configuration
 
