@@ -30,6 +30,7 @@ pub struct World {
     pub sends: HashMap<String, Send>,
     pub uploads: HashMap<String, Vec<u8>>,
     pub files: HashMap<String, Vec<u8>>,
+    pub locations: Locations,
     pub journal: Vec<Event>,
     /// The journal no longer has what came before this.
     pub oldest: Seq,
@@ -92,6 +93,7 @@ pub fn features(available: bool, reason: Option<&str>) -> Vec<FeatureState> {
         GroupMembers,
         LeaveGroup,
         DeleteChat,
+        FindMy,
     ]
     .map(|feature| FeatureState { feature, available, reason: reason.map(str::to_owned) })
     .to_vec()
@@ -295,6 +297,7 @@ impl Petrel {
             sends: HashMap::new(),
             uploads: HashMap::new(),
             files: HashMap::new(),
+            locations: Locations::default(),
             journal: Vec::new(),
             oldest: 0,
             answers_lost: 0,
@@ -484,6 +487,8 @@ fn answer(world: &mut World, request: &Request) -> Answer {
             page(messages)
         }
         ("GET", ["messages", guid]) => found(world.messages.iter().find(|message| message.guid == *guid)),
+        ("GET", ["locations"]) => Answer::Json(200, json!(world.locations)),
+        ("GET", ["map"]) => Answer::Bytes(b"\x89PNG map".to_vec()),
         ("GET", ["contacts"]) if request.known == "\"1\"" => Answer::Unchanged,
         ("GET", ["contacts"]) => Answer::Json(200, json!(world.contacts)),
         ("GET", ["contacts", id, "photo"]) => {

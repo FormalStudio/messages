@@ -9,6 +9,7 @@ use proto::{Feature, Part, ReactionKind};
 use crate::attachments::{DownloadPlan, download_plan};
 use crate::bluebubbles::map::{clean_text, is_plain, merge_runs, text_effect};
 use crate::contacts::ContactIndex;
+use crate::findmy::FriendLocation;
 use crate::model::{
     Attachment, Capabilities, Chat, Contact, FeatureOff, GroupEvent, Handle, Message, MessagePart, Reaction, RichRun,
     ScheduledMessage, ServerFeatures, ServerInfo, Service, Tapback, TapbackKind, UNKNOWN_MIME, UrlPreview,
@@ -250,6 +251,26 @@ pub fn to_scheduled(raw: proto::Scheduled) -> ScheduledMessage {
     ScheduledMessage { id: raw.id, chat_guid: raw.chat, text: raw.text, send_at: raw.at }
 }
 
+/// None before the Mac has read Find My for the first time. Who has no point on the map is left out.
+pub fn to_friends(raw: &proto::Locations) -> Option<Vec<FriendLocation>> {
+    let read_at = raw.read_at?;
+    let friend = |raw: &proto::Located| {
+        let point = raw.point?;
+        Some(FriendLocation {
+            id: raw.id.clone(),
+            name: Some(raw.name.clone()),
+            addresses: raw.addresses.clone(),
+            latitude: point.latitude,
+            longitude: point.longitude,
+            accuracy: Some(point.accuracy),
+            timestamp: raw.at.unwrap_or(read_at),
+            label: raw.place.clone(),
+            is_sharing: true,
+        })
+    };
+    Some(raw.people.iter().filter_map(friend).collect())
+}
+
 /// What the settings call a feature that is off.
 fn feature_name(feature: Feature) -> Option<&'static str> {
     Some(match feature {
@@ -270,6 +291,7 @@ fn feature_name(feature: Feature) -> Option<&'static str> {
         Feature::GroupMembers => "Group members",
         Feature::LeaveGroup => "Leaving groups",
         Feature::DeleteChat => "Deleting conversations",
+        Feature::FindMy => "Find My locations",
         Feature::Unknown => return None,
     })
 }
@@ -306,6 +328,7 @@ pub fn to_features(raw: &[proto::FeatureState]) -> ServerFeatures {
             mark_unread: can(Feature::MarkUnread),
             scheduled_messages: can(Feature::Schedule),
             notify_anyway: can(Feature::Notify),
+            find_my: can(Feature::FindMy),
             // No request of Petrel's does these.
             effects: false,
             facetime: false,

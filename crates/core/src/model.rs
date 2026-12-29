@@ -525,6 +525,8 @@ pub struct Capabilities {
     /// Reading a person's Focus, and breaking through it, both landed in Monterey.
     pub focus_status: bool,
     pub notify_anyway: bool,
+    /// The server itself tells where people are in Find My, and draws maps.
+    pub find_my: bool,
 }
 
 /// Leading integer of `macosVersion`, 0 when unknown.
@@ -571,6 +573,7 @@ pub fn capabilities_for(info: Option<&ServerInfo>) -> Capabilities {
         scheduled_messages: info.is_some(),
         focus_status,
         notify_anyway: focus_status,
+        find_my: false,
     }
 }
 

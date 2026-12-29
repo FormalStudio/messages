@@ -309,14 +309,19 @@ reports the chats pinned in Messages.app itself, read from
 map is `GET /findmy/snapshot` (`maps/snapshot.ts`): `MKMapSnapshotter` centred
 on the coordinate, run through a Swift helper compiled once into
 `~/.config/messages/bin` and keyed by its source hash, cached ten minutes
-by rounded request. No agent means a neutral placeholder, never a tile
-server. The client talks to it through `MacAgentClient` in `crates/core/src/agent.rs` when
+by rounded request. With neither the agent nor a Petrel that does it there is a neutral
+placeholder, never a tile server. The client talks to it through `MacAgentClient` in `crates/core/src/agent.rs` when
 `config.agent` is set; `is_pinned` in the same file decides between a Mac pin
 and a client change, comparing the Mac's list against `pinnedAt`, which only a
 pin moves. `updatedAt` is the whole entry's clock, so a draft syncing while you
 type used to read as a pin change and unpin the chat.
 
-Nothing on the Mac refreshes those caches unless FindMy.app is running, and it
+A server with `Capabilities::find_my` (Petrel, while it may control Find My) is asked instead of the
+agent: `Transport::locations` and `map_snapshot`, and `TransportEvent::Locations` for what changes. Petrel
+follows Find My for two and a half minutes after each question, so the poll of the open panel is also what keeps
+the events coming. When the feature goes on or off, `MessagesStore::find_anew` forgets the locations and changes over.
+
+Nothing on the Mac refreshes the agent's caches unless FindMy.app is running, and it
 only refreshes them for about five minutes after it launches: hidden, it then
 goes quiet. With the app closed `Devices.data` never changes at all and
 findmylocateagent keeps only the friend whose push arrived last, which is how a

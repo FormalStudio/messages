@@ -53,7 +53,7 @@ On Linux with the Adwaita look, and on Windows:
 | Typing indicators, read receipts, replies, unsend, effects | no | yes |
 | Rename groups, add and remove people | no | yes |
 
-Optional extras: Find My locations on contact cards (needs the Mac agent),
+Optional extras: Find My locations on contact cards (from Petrel, or from the Mac agent),
 GIF search through [Klipy](https://klipy.com), and summarize/translate/transcribe
 through a [CanaryLLM](https://canaryllm.canarycoders.es) gateway.
 
@@ -187,11 +187,12 @@ On Linux, `~/.config/messages/theme.json` is a matugen palette in NativeDesktop'
 ### Mac agent
 
 `apps/mac-agent` runs on the Mac and adds Find My locations, Apple Maps
-snapshots, and pins, mutes and GIF favorites synced across clients.
+snapshots, and pins, mutes and GIF favorites synced across clients. Petrel 0.1.8 and later serve
+the locations and maps themselves, with SIP on: allow Petrel to control Find My on the Mac, as its README says.
 
 1. `apps/mac-agent/scripts/install-mac-agent.sh` installs it as a launchd agent
    (port 1236, token in `~/.config/messages/agent.json`).
-2. For Find My: boot with SIP off and
+2. For Find My without Petrel: boot with SIP off and
    `sudo nvram boot-args="amfi_get_out_of_my_way=1"`, then run
    `scripts/findmy-keys-mac.sh` once to extract the keys. A Mac that was set up again
    needs new ones: `/findmy/friends` then answers that the key does not open the database.

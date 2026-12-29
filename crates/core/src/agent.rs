@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -129,7 +129,6 @@ pub enum AgentError {
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// A first render compiles the MapKit helper on the Mac, which takes a few seconds on its own.
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
-const SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// All requests but the stream and snapshots time out after 10 s. Auth is `Authorization: Bearer <token>`.
 #[derive(Clone)]
@@ -242,13 +241,8 @@ impl MacAgentClient {
 
     /// `GET /findmy/snapshot`, saved as `dir/<rounded request>.png` and reused for a day.
     pub async fn find_my_snapshot(&self, request: &MapSnapshotRequest, dir: &Path) -> Result<PathBuf, AgentError> {
-        let target = dir.join(request.file_name());
-        let fresh =
-            tokio::fs::metadata(&target).await.ok().and_then(|meta| meta.modified().ok()).is_some_and(|modified| {
-                SystemTime::now().duration_since(modified).is_ok_and(|age| age < SNAPSHOT_MAX_AGE)
-            });
-        if fresh {
-            return Ok(target);
+        if let Some(path) = request.kept(dir).await {
+            return Ok(path);
         }
         let url = format!("{}?{}", self.endpoint("/findmy/snapshot"), request.query());
         let response = self
@@ -266,15 +260,7 @@ impl MacAgentClient {
             return Err(AgentError::Http(format!("agent: findmy/snapshot returned {}", response.status().as_u16())));
         }
         let bytes = response.bytes().await.map_err(|error| AgentError::Http(error.to_string()))?;
-        if !bytes.starts_with(b"\x89PNG") {
-            return Err(AgentError::Http("agent: /findmy/snapshot did not answer a PNG".to_owned()));
-        }
-        let io = |error: std::io::Error| AgentError::Http(format!("agent: saving the snapshot: {error}"));
-        tokio::fs::create_dir_all(dir).await.map_err(io)?;
-        let partial = target.with_extension(format!("png.{}.part", std::process::id()));
-        tokio::fs::write(&partial, &bytes).await.map_err(io)?;
-        tokio::fs::rename(&partial, &target).await.map_err(io)?;
-        Ok(target)
+        request.keep(dir, &bytes).await.map_err(|error| AgentError::Http(format!("agent: findmy/snapshot: {error}")))
     }
 
     /// `PUT /prefs` with `{chats, gifs}`; answers the merged set plus the Mac's own pins.

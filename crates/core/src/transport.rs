@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
+use crate::findmy::{FriendLocation, MapSnapshotRequest};
 use crate::model::{
     Chat, Contact, FocusStatus, Handle, MacMark, Message, Millis, ScheduledMessage, ServerFeatures, ServerInfo,
     ServerMarks, Service, TapbackKind,
@@ -122,6 +123,8 @@ pub enum TransportEvent {
         chat_guid: String,
         read: bool,
     },
+    /// Everybody in Find My with a location, each time one of them changed.
+    Locations(Vec<FriendLocation>),
     /// `can_answer` is false on the legacy `incoming-facetime` path, which only names the caller.
     FaceTime {
         call_uuid: String,
@@ -471,6 +474,15 @@ pub trait Transport: Send + Sync + 'static {
     async fn remove_participant(&self, cleared: Cleared, chat_guid: &str, address: &str) -> TransportResult<()>;
     async fn leave_group(&self, cleared: Cleared, chat_guid: &str) -> TransportResult<()>;
     async fn set_group_icon(&self, cleared: Cleared, chat_guid: &str, path: &Path) -> TransportResult<()>;
+    /// Everybody in Find My with a location, from a server with `Capabilities::find_my`, and None while it
+    /// is still finding out. For a while after this it tells what changes with `TransportEvent::Locations`.
+    async fn locations(&self) -> TransportResult<Option<Vec<FriendLocation>>> {
+        Err(TransportError::Network("the server does not know Find My".into()))
+    }
+    /// The PNG of a map, from such a server.
+    async fn map_snapshot(&self, _request: &MapSnapshotRequest) -> TransportResult<Vec<u8>> {
+        Err(TransportError::Network("the server draws no maps".into()))
+    }
     /// Whether a Focus is silencing the person at `address`. Only shared with people they allow.
     async fn focus_status(&self, address: &str) -> TransportResult<FocusStatus>;
     /// Breaks a Focus for one message I sent: the "Notify Anyway" button.

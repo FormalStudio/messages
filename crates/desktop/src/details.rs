@@ -182,7 +182,7 @@ impl Details {
         );
     }
 
-    /// Asks the Mac agent for a map snapshot of `location`, again only when the rounded
+    /// Asks the Mac for a map snapshot of `location`, again only when the rounded
     /// request changes (a move, the theme flipping).
     fn want_map(&mut self, address: &str, location: &FriendLocation, dark: bool, cx: &mut Context<Self>) {
         let request = MapSnapshotRequest {
@@ -198,11 +198,11 @@ impl Details {
             return;
         }
         self.maps.insert(address.to_owned(), (request.clone(), None));
-        let Some(agent) = bridge::store(cx).and_then(|s| s.agent()) else { return };
+        let Some(store) = bridge::store(cx) else { return };
         let key = address.to_owned();
         crate::rt::spawn_for(
             cx.weak_entity(),
-            async move { agent.find_my_snapshot(&request, &messages_core::config::cache_dir().join("maps")).await.ok() },
+            async move { store.map_snapshot(&request, &messages_core::config::cache_dir().join("maps")).await },
             move |this, path, cx| {
                 if let Some((_, slot)) = this.maps.get_mut(&key) {
                     *slot = path;
@@ -212,7 +212,7 @@ impl Details {
         );
     }
 
-    /// The snapshot with the person's picture pinned at its centre, where the agent framed the
+    /// The snapshot with the person's picture pinned at its centre, where the Mac framed the
     /// location, and the accuracy circle around it when that fits the map.
     fn map(
         &self,
@@ -582,7 +582,7 @@ impl Render for Details {
             )
             .child(v_flex().gap_1().px_1().children(people_rows))
             .when(!adwaita && find_my == FindMyState::Unavailable, |col| {
-                col.child(label("Find My needs the Mac agent (see README).").secondary().wraps().mx_3())
+                col.child(label("Find My on the Mac did not answer.").secondary().wraps().mx_3())
             })
             .children(manage_fields)
             .children(gallery.map(|g| v_flex().child(separator()).child(g)))

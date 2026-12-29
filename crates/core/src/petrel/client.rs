@@ -14,13 +14,14 @@ use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
-use super::map::{downloads, from_kind, to_chat, to_contact, to_message, to_scheduled, to_server_info};
+use super::map::{downloads, from_kind, to_chat, to_contact, to_friends, to_message, to_scheduled, to_server_info};
 use super::{Server, describe};
 use crate::attachments::{
     AttachmentCache, AttachmentSource, TRANSFER_TIMEOUT, avatars_beside, path_string, stream_to, write_square,
 };
 use crate::contacts::ContactIndex;
 use crate::dedupe::sha1_hex;
+use crate::findmy::{FriendLocation, MapSnapshotRequest};
 use crate::model::{Chat, Contact, FocusStatus, Message, Millis, ScheduledMessage, ServerInfo, Service, TapbackKind};
 use crate::store::now_ms;
 use crate::transport::*;
@@ -833,6 +834,24 @@ impl Transport for PetrelTransport {
 
     async fn set_group_icon(&self, _: Cleared, _chat_guid: &str, _path: &Path) -> TransportResult<()> {
         unavailable("change the photo of a group")
+    }
+
+    async fn locations(&self) -> TransportResult<Option<Vec<FriendLocation>>> {
+        Ok(to_friends(&self.inner.read(&["locations"], &[]).await?))
+    }
+
+    async fn map_snapshot(&self, request: &MapSnapshotRequest) -> TransportResult<Vec<u8>> {
+        let (latitude, longitude) = request.rounded();
+        let query = [
+            ("latitude", latitude.to_string()),
+            ("longitude", longitude.to_string()),
+            ("width", request.width.to_string()),
+            ("height", request.height.to_string()),
+            ("scale", request.scale.to_string()),
+            ("dark", request.dark.to_string()),
+            ("span", request.span.to_string()),
+        ];
+        answer(self.inner.request(Method::GET, &["map"], &query)).await.map_err(unanswered)
     }
 
     async fn focus_status(&self, _address: &str) -> TransportResult<FocusStatus> {

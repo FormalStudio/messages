@@ -11,8 +11,9 @@ use super::map::to_message;
 use super::*;
 use crate::cache::StateCache;
 use crate::contacts::ContactIndex;
+use crate::findmy::MapSnapshotRequest;
 use crate::model::*;
-use crate::store::{Incoming, MessagesStore, StoreEvent, StoreOptions, now_ms};
+use crate::store::{FindMyState, Incoming, MessagesStore, StoreEvent, StoreOptions, now_ms};
 use crate::testing::temp_dir;
 use crate::transport::*;
 
@@ -514,7 +515,7 @@ async fn what_the_mac_cannot_do_is_off_with_its_reason() {
         let off = &state.server.as_ref().unwrap().features.as_ref().unwrap().off;
         assert_eq!(
             (off.len(), off[0].name.as_str(), off[0].reason.as_str()),
-            (16, "Sending files", "Accessibility is off")
+            (17, "Sending files", "Accessibility is off")
         );
     }
     until("the word on it", || app.store.state().connection_error.is_some()).await;
@@ -952,4 +953,88 @@ fn link_previews_and_app_cards_have_what_to_show() {
     };
     let message = mapped(&proto::Message { app: Some(app), parts: Vec::new(), ..fake::message("m", "a", "", 1) });
     assert_eq!((message.text.as_str(), message.balloon_bundle_id.as_deref()), ("Lunch?", Some("com.example.poll")));
+}
+
+fn located(name: &str, address: &str, latitude: Option<f64>) -> proto::Located {
+    proto::Located {
+        id: name.into(),
+        name: name.into(),
+        addresses: vec![address.into()],
+        place: Some("Calle Inventada, 12".into()),
+        at: Some(1000),
+        point: latitude.map(|latitude| proto::Point { latitude, longitude: -15.4, accuracy: 100. }),
+    }
+}
+
+#[tokio::test]
+async fn find_my_comes_from_the_server_and_follows_who_moves() {
+    let petrel = petrel().await;
+    let app = App::open(&petrel).await;
+    app.store.set_details_open(true);
+    until("the question", || petrel.world.lock().count("GET locations") > 0).await;
+    // The Mac has not read Find My yet.
+    assert!(app.store.state().locations.is_empty());
+    let tell = |latitude| {
+        let people = vec![located("Ana", "+34612345678", Some(latitude)), located("Ben", "ben@example.com", None)];
+        let locations = proto::Locations { people, read_at: Some(2000) };
+        petrel.world.lock().say(&proto::Event { seq: None, body: EventBody::Locations { locations } });
+    };
+    for latitude in [28.1, 28.2] {
+        tell(latitude);
+        let shown = || app.store.state().locations.get("612345678").map(|friend| friend.latitude);
+        until("the location", || shown() == Some(latitude)).await;
+    }
+    {
+        let state = app.store.state();
+        assert_eq!((state.find_my, state.locations.len()), (FindMyState::Ok, 1));
+        let ana = &state.locations["612345678"];
+        assert_eq!(
+            (ana.label.as_deref(), ana.timestamp, ana.accuracy),
+            (Some("Calle Inventada, 12"), 1000, Some(100.))
+        );
+    }
+    let request = MapSnapshotRequest {
+        latitude: 28.2,
+        longitude: -15.4,
+        width: 248,
+        height: 160,
+        scale: 2,
+        dark: true,
+        span: 1500,
+    };
+    let dir = temp_dir("petrel-map");
+    for _ in 0..2 {
+        let map = app.store.map_snapshot(&request, dir.as_path()).await.unwrap();
+        assert_eq!(std::fs::read(map).unwrap(), b"\x89PNG map");
+    }
+    let world = petrel.world.lock();
+    // The second one was in the folder.
+    assert_eq!(world.count("GET map"), 1);
+    let asked = world.requests.iter().find(|request| request.line() == "GET map").unwrap();
+    assert_eq!((asked.query["latitude"].as_str(), asked.query["dark"].as_str()), ("28.2", "true"));
+}
+
+#[tokio::test]
+async fn find_my_is_asked_for_once_the_owner_allows_it() {
+    let petrel = petrel().await;
+    {
+        let mut world = petrel.world.lock();
+        let find_my = world.info.features.iter_mut().find(|state| state.feature == proto::Feature::FindMy).unwrap();
+        (find_my.available, find_my.reason) = (false, Some("allow it".into()));
+        world.locations =
+            proto::Locations { people: vec![located("Ana", "+34612345678", Some(28.1))], read_at: Some(2000) };
+    }
+    let app = App::open(&petrel).await;
+    app.store.set_details_open(true);
+    assert_eq!(app.store.state().off_message("Find My locations"), "Find My locations: allow it");
+    assert_eq!((petrel.world.lock().count("GET locations"), app.store.state().find_my), (0, FindMyState::Off));
+    let change = |available, reason| {
+        let features = features(available, reason);
+        petrel.world.lock().say(&proto::Event { seq: None, body: EventBody::Features { features } });
+    };
+    change(true, None);
+    until("the location", || app.store.state().locations.contains_key("612345678")).await;
+    change(false, Some("not any more"));
+    until("the end of it", || app.store.state().find_my == FindMyState::Off).await;
+    assert!(app.store.state().locations.is_empty());
 }

@@ -13,7 +13,7 @@ use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config, tungstenite};
 
 use super::client::Inner;
-use super::map::{to_features, to_reaction, to_server_info};
+use super::map::{to_features, to_friends, to_reaction, to_server_info};
 use super::{WRONG_SERVER, explain};
 use crate::model::{Message, Millis, ServerInfo};
 use crate::store::now_ms;
@@ -153,6 +153,11 @@ impl Inner {
             EventBody::Link { link } => self.emit(TransportEvent::AppleLink { up: link.connected.unwrap_or(true) }),
             EventBody::Features { features } => self.emit(TransportEvent::Features(to_features(&features))),
             EventBody::Typing { chat, typing } => self.emit(TransportEvent::Typing { chat_guid: chat, typing }),
+            EventBody::Locations { locations } => {
+                if let Some(friends) = to_friends(&locations) {
+                    self.emit(TransportEvent::Locations(friends));
+                }
+            }
             EventBody::Unknown => {}
         }
     }

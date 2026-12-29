@@ -1,3 +1,6 @@
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
 use serde::{Deserialize, Serialize};
 
 use crate::model::Millis;
@@ -80,7 +83,9 @@ pub fn match_friend<'a>(friends: &'a [FriendLocation], addresses: &[String]) -> 
     friends.iter().find(|friend| friend.addresses.iter().any(|address| wanted.contains(&normalize_address(address))))
 }
 
-/// A map image of one coordinate, rendered by the Mac agent with MapKit.
+const SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// A map image of one coordinate, rendered on the Mac with MapKit.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MapSnapshotRequest {
     pub latitude: f64,
@@ -95,7 +100,7 @@ pub struct MapSnapshotRequest {
 }
 
 impl MapSnapshotRequest {
-    /// Five decimals is about a metre, and it is the precision the agent renders and caches at.
+    /// Five decimals is about a metre, and it is the precision the Mac renders at.
     pub fn rounded(&self) -> (f64, f64) {
         let round = |value: f64| (value * 1e5).round() / 1e5;
         (round(self.latitude), round(self.longitude))
@@ -123,6 +128,25 @@ impl MapSnapshotRequest {
             if self.dark { "dark" } else { "light" },
             self.span
         )
+    }
+
+    /// The image from an earlier time in `dir`, unless it is a day old.
+    pub async fn kept(&self, dir: &Path) -> Option<PathBuf> {
+        let path = dir.join(self.file_name());
+        let modified = tokio::fs::metadata(&path).await.ok()?.modified().ok()?;
+        SystemTime::now().duration_since(modified).is_ok_and(|age| age < SNAPSHOT_MAX_AGE).then_some(path)
+    }
+
+    pub async fn keep(&self, dir: &Path, png: &[u8]) -> std::io::Result<PathBuf> {
+        if !png.starts_with(b"\x89PNG") {
+            return Err(std::io::Error::other("the map is not a PNG"));
+        }
+        let path = dir.join(self.file_name());
+        tokio::fs::create_dir_all(dir).await?;
+        let partial = path.with_extension(format!("png.{:x}.part", fastrand::u64(..)));
+        tokio::fs::write(&partial, png).await?;
+        tokio::fs::rename(&partial, &path).await?;
+        Ok(path)
     }
 }
 

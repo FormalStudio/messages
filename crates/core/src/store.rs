@@ -35,7 +35,7 @@ use crate::conversations::{
     Grouping, conversation_chats, conversation_guid, conversation_handles, conversation_has_older,
     conversation_members, conversation_messages, focus_key, group_chats,
 };
-use crate::findmy::{FriendLocation, normalize_address};
+use crate::findmy::{FriendLocation, MapSnapshotRequest, normalize_address};
 use crate::gifs::{Gif, GifFavorite, merge_gif_favorites};
 use crate::locks::{InnerMutex, InnerRwLock, Outer};
 use crate::model::{
@@ -71,7 +71,7 @@ pub struct FaceTimeCall {
     pub error: Option<String>,
 }
 
-/// `Off` when no Mac agent is configured; `Unavailable` once a fetch has failed.
+/// `Off` when neither the server nor a Mac agent knows Find My; `Unavailable` once a fetch has failed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FindMyState {
     #[default]
@@ -1159,7 +1159,7 @@ impl MessagesStore {
         self.inner.state.read()
     }
 
-    /// The Mac agent, when one is configured. Map snapshots go through it without touching the store.
+    /// The Mac agent, when one is configured.
     pub fn agent(&self) -> Option<MacAgentClient> {
         self.inner.agent.read().clone()
     }
@@ -1179,6 +1179,20 @@ impl MessagesStore {
             }
             *agent = config.map(|config| MacAgentClient::new(config, reqwest::Client::new()));
         }
+        if !self.server_finds() {
+            self.find_anew();
+        }
+        let store = self.clone();
+        self.spawn(async move { store.sync_prefs().await });
+    }
+
+    /// Whether the server itself knows Find My. The Mac agent is then not asked about it.
+    fn server_finds(&self) -> bool {
+        self.inner.state.read().capabilities.find_my
+    }
+
+    /// Forgets where people are and asks whoever knows it from here on.
+    fn find_anew(&self) {
         let details_open = {
             let mut private = self.inner.private.lock();
             private.last_locations_fetch_at = 0;
@@ -1193,9 +1207,7 @@ impl MessagesStore {
         self.set_details_open(false);
         self.set_details_open(details_open);
         let store = self.clone();
-        self.spawn(async move {
-            tokio::join!(store.sync_prefs(), store.refresh_locations());
-        });
+        self.spawn(async move { store.refresh_locations().await });
     }
 
     pub fn transport(&self) -> &Arc<dyn Transport> {
@@ -1581,6 +1593,7 @@ impl MessagesStore {
     /// `merge` gets what is known by now and says what is known from here on, under one lock: an answer
     /// and an event that come at once both count.
     fn learn_server(&self, merge: impl FnOnce(Option<&ServerInfo>) -> Option<ServerInfo>) {
+        let found = self.server_finds();
         self.inner.update(|state, events| {
             let Some(info) = merge(state.server.as_ref()) else { return };
             // What is written while the server names none was written for the last one it named.
@@ -1594,6 +1607,9 @@ impl MessagesStore {
             state.server = Some(info);
             push_event(events, StoreEvent::Connection);
         });
+        if self.server_finds() != found {
+            self.find_anew();
+        }
     }
 
     /// Port of `setDetailsOpen`: the details panel drives the Find My stream and poll.
@@ -1610,7 +1626,8 @@ impl MessagesStore {
             self.apply_friends(&crate::demo::friends());
             return;
         }
-        if self.agent().is_none() || self.inner.private.lock().locations_timer.is_some() {
+        let server_finds = self.server_finds();
+        if (!server_finds && self.agent().is_none()) || self.inner.private.lock().locations_timer.is_some() {
             return;
         }
         let store = self.clone();
@@ -1621,12 +1638,14 @@ impl MessagesStore {
                 store.refresh_locations().await;
             }
         });
-        let store = self.clone();
-        let stream = self.spawn_task(async move { store.stream_locations().await });
-        let mut private = self.inner.private.lock();
-        private.locations_timer = Some(timer);
-        if let Some(previous) = private.locations_stream.replace(stream) {
-            previous.abort();
+        self.inner.private.lock().locations_timer = Some(timer);
+        // The server tells what changes over the stream it has.
+        if !server_finds {
+            let store = self.clone();
+            let stream = self.spawn_task(async move { store.stream_locations().await });
+            if let Some(previous) = self.inner.private.lock().locations_stream.replace(stream) {
+                previous.abort();
+            }
         }
     }
 
@@ -1687,9 +1706,30 @@ impl MessagesStore {
         }
     }
 
+    /// A map from the Mac, or one from there that is less than a day old in `dir`.
+    pub async fn map_snapshot(&self, request: &MapSnapshotRequest, dir: &Path) -> Option<PathBuf> {
+        if let Some(path) = request.kept(dir).await {
+            return Some(path);
+        }
+        let answer = if self.server_finds() {
+            let png = self.inner.transport.map_snapshot(request).await.map_err(|error| error.to_string());
+            match png {
+                Ok(png) => request.keep(dir, &png).await.map_err(|error| error.to_string()),
+                Err(error) => Err(error),
+            }
+        } else {
+            self.agent()?.find_my_snapshot(request, dir).await.map_err(|error| error.to_string())
+        };
+        answer.inspect_err(|error| tracing::warn!("map: {}", scrub(error))).ok()
+    }
+
     /// Port of `refreshLocations`. At most once per 20 s; a push that landed meanwhile wins.
     pub async fn refresh_locations(&self) {
-        let Some(agent) = self.agent() else { return };
+        let server_finds = self.server_finds();
+        let agent = self.agent().filter(|_| !server_finds);
+        if !server_finds && agent.is_none() {
+            return;
+        }
         let now = now_ms();
         {
             let mut private = self.inner.private.lock();
@@ -1698,17 +1738,24 @@ impl MessagesStore {
             }
             private.last_locations_fetch_at = now;
         }
-        let answer = agent.friends().await;
-        if !self.is_agent(&agent) {
+        let answer = match &agent {
+            Some(agent) => {
+                agent.friends().await.map(|response| Some(response.friends)).map_err(|error| error.to_string())
+            }
+            None => self.inner.transport.locations().await.map_err(|error| error.to_string()),
+        };
+        if self.server_finds() != server_finds || agent.is_some_and(|agent| !self.is_agent(&agent)) {
             return;
         }
         match answer {
-            Ok(response) => {
+            Ok(friends) => {
                 // A push that landed while this request was in flight is the newer answer of the two.
                 if self.inner.private.lock().last_locations_at >= now {
                     return;
                 }
-                self.apply_friends(&response.friends);
+                if let Some(friends) = friends {
+                    self.apply_friends(&friends);
+                }
             }
             Err(error) => {
                 // Quiet: a Mac with no agent running, or one that's asleep, is a normal state.
@@ -1837,6 +1884,11 @@ impl MessagesStore {
                 self.learn_server(|known| known.map(|known| ServerInfo { features: Some(features), ..known.clone() }));
             }
             TransportEvent::Contacts(contacts) => self.set_contacts(contacts),
+            TransportEvent::Locations(friends) => {
+                if self.server_finds() {
+                    self.apply_friends(&friends);
+                }
+            }
             // iCloud stores messages from years ago on a new Mac, and the server announces them like any other.
             TransportEvent::Message(message) => self.apply_event(message, Arrival::Socket),
             TransportEvent::MessageChanged(message) => self.apply_event(message, Arrival::Changed),
