@@ -700,6 +700,23 @@ async fn a_file_with_a_name_the_mac_cannot_use_gets_another() {
 }
 
 #[tokio::test]
+async fn a_reply_and_a_reaction_go_to_the_first_part_there_is() {
+    let petrel = petrel().await;
+    let video = proto::Attachment { guid: "file".into(), name: "a.mov".into(), ready: true, ..Default::default() };
+    let parts = vec![Part::Attachment { index: 1, attachment: video }];
+    petrel.world.lock().store(proto::Message { parts, ..fake::message("hers", "a", "", now_ms()) });
+    let transport = transport(&petrel.link);
+    let options = SendTextOptions { reply_to: Some("hers".into()), ..Default::default() };
+    transport.send_text(Cleared::unchecked(), "a", "nice", options).await.unwrap();
+    transport.react(Cleared::unchecked(), "a", "hers", TapbackKind::Like, ReactOptions::default()).await.unwrap();
+    let world = petrel.world.lock();
+    let bodies = world.requests.iter().filter(|request| request.method == "POST");
+    let bodies: Vec<serde_json::Value> = bodies.map(|request| serde_json::from_slice(&request.body).unwrap()).collect();
+    assert_eq!(bodies[0]["reply_to"]["part"], 1);
+    assert_eq!(bodies[1]["part"], 1);
+}
+
+#[tokio::test]
 async fn an_edit_takes_the_text_and_unsending_takes_all_of_it() {
     let petrel = petrel().await;
     let photo = proto::Attachment {

@@ -413,6 +413,11 @@ impl AttachmentSource for Inner {
     }
 }
 
+/// The index of a part that has a bubble.
+fn shown_part(part: &Part) -> Option<u32> {
+    if let Part::Text { index, .. } | Part::Attachment { index, .. } = part { Some(*index) } else { None }
+}
+
 fn unavailable<T>(what: &str) -> TransportResult<T> {
     Err(TransportError::Unsent(format!("Petrel cannot {what}")))
 }
@@ -638,10 +643,17 @@ impl Transport for PetrelTransport {
         if options.effect.is_some() {
             return unavailable("send a message with an effect");
         }
+        let reply_to = match options.reply_to {
+            Some(message) => {
+                let part = self.inner.part_of(&message, None, shown_part).await?;
+                Some(proto::PartRef { message, part })
+            }
+            None => None,
+        };
         let body = proto::NewMessage {
             id: options.temp_guid.unwrap_or_else(new_id),
             text: Some(text.to_owned()),
-            reply_to: options.reply_to.map(|message| proto::PartRef { message, part: 0 }),
+            reply_to,
             ..Default::default()
         };
         self.inner.send(&["chats", chat_guid, "messages"], &body).await
@@ -746,8 +758,8 @@ impl Transport for PetrelTransport {
         options: ReactOptions,
     ) -> TransportResult<()> {
         let emoji = options.emoji.filter(|_| kind == TapbackKind::Emoji);
-        let body =
-            proto::React { kind: from_kind(kind), emoji, part: options.part_index.unwrap_or(0), on: !options.remove };
+        let part = self.inner.part_of(message_guid, options.part_index, shown_part).await?;
+        let body = proto::React { kind: from_kind(kind), emoji, part, on: !options.remove };
         self.inner.change(Method::POST, &["messages", message_guid, "reaction"], &body).await.map(drop)
     }
 
@@ -784,16 +796,13 @@ impl Transport for PetrelTransport {
         message_guid: &str,
         part_index: Option<u32>,
     ) -> TransportResult<()> {
-        let there = |part: &Part| {
-            if let Part::Text { index, .. } | Part::Attachment { index, .. } = part { Some(*index) } else { None }
-        };
-        let mut part = self.inner.part_of(message_guid, part_index, there).await?;
+        let mut part = self.inner.part_of(message_guid, part_index, shown_part).await?;
         loop {
             let left: proto::Message = self
                 .inner
                 .change_for(Method::POST, &["messages", message_guid, "unsend"], &proto::Unsend { part })
                 .await?;
-            match left.parts.iter().filter_map(there).find(|next| *next != part) {
+            match left.parts.iter().filter_map(shown_part).find(|next| *next != part) {
                 Some(next) if part_index.is_none() => part = next,
                 _ => return Ok(()),
             }
