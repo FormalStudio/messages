@@ -30,6 +30,16 @@ pub fn install(cx: &mut App) {
     nd::system::on_event(&nd::system::system(), event);
 }
 
+/// The open conversation is being used: the store reads it.
+pub fn engage(cx: &App) {
+    if let Some(store) = bridge::store(cx) {
+        let selected = store.state().selected_chat.clone();
+        if let Some(guid) = selected {
+            store.engage(&guid);
+        }
+    }
+}
+
 pub fn event(event: &SystemEvent, cx: &mut App) {
     match event {
         SystemEvent::NotificationClicked { data, .. } => {
@@ -55,12 +65,7 @@ pub fn event(event: &SystemEvent, cx: &mut App) {
         },
         // Coming back to the window with a conversation open reads it, as a click in it would.
         SystemEvent::Activated => {
-            if let Some(store) = bridge::store(cx) {
-                let selected = store.state().selected_chat.clone();
-                if let Some(guid) = selected {
-                    store.engage(&guid);
-                }
-            }
+            engage(cx);
         }
         SystemEvent::Deactivated => {
             if let Some(store) = bridge::store(cx) {

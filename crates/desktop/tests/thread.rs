@@ -177,6 +177,22 @@ fn sending_shows_the_bubble_and_the_demo_answers() {
 }
 
 #[test]
+fn a_click_in_the_open_conversation_reads_it() {
+    if !real_allowed() {
+        return;
+    }
+    let app = open_alex();
+    let field = app.get_by_test_id("composer.field");
+    let b = field.bounding_box().unwrap().expect("laid out");
+    app.mouse().click(b.x + 40., b.y + b.height / 2.).unwrap();
+    let dot = app.get_by_test_id("unread-+14155550134");
+    app.keyboard().press(if cfg!(target_os = "macos") { "cmd-shift-u" } else { "ctrl-shift-u" }).unwrap();
+    expect(&dot).to_be_visible().unwrap();
+    app.mouse().click(b.x + 40., b.y + b.height / 2.).unwrap();
+    expect(&dot).to_be_hidden().unwrap();
+}
+
+#[test]
 fn the_switcher_jumps_to_a_conversation() {
     if !real_allowed() {
         return;

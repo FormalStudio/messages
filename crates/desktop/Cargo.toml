@@ -17,29 +17,29 @@ schemars = "1.2.3"
 toml_edit = "0.25"
 base64 = "0.22"
 emojis = "0.9"
-nd = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "c284ef44988b194d8954d62be9fffbfcf8c1272c", features = ["preview", "settings-ui"] }
-nd-settings = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "c284ef44988b194d8954d62be9fffbfcf8c1272c" }
-nd-ipc = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "c284ef44988b194d8954d62be9fffbfcf8c1272c" }
+nd = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "713a84a862bf73cd5073820d12e67830425f617a", features = ["preview", "settings-ui"] }
+nd-settings = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "713a84a862bf73cd5073820d12e67830425f617a" }
+nd-ipc = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "713a84a862bf73cd5073820d12e67830425f617a" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
-nd-helper = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "c284ef44988b194d8954d62be9fffbfcf8c1272c" }
-nd = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "c284ef44988b194d8954d62be9fffbfcf8c1272c", features = ["test", "audit"] }
-nd-ui = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "c284ef44988b194d8954d62be9fffbfcf8c1272c" }
-nd-test = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "c284ef44988b194d8954d62be9fffbfcf8c1272c" }
-ndshell = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "c284ef44988b194d8954d62be9fffbfcf8c1272c" }
-nd-backend-gpui = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "c284ef44988b194d8954d62be9fffbfcf8c1272c", features = ["capture"] }
-nd-gpui = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "c284ef44988b194d8954d62be9fffbfcf8c1272c", features = ["platform", "test-support"] }
-nd-theme = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "c284ef44988b194d8954d62be9fffbfcf8c1272c" }
+nd-helper = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "713a84a862bf73cd5073820d12e67830425f617a" }
+nd = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "713a84a862bf73cd5073820d12e67830425f617a", features = ["test", "audit"] }
+nd-ui = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "713a84a862bf73cd5073820d12e67830425f617a" }
+nd-test = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "713a84a862bf73cd5073820d12e67830425f617a" }
+ndshell = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "713a84a862bf73cd5073820d12e67830425f617a" }
+nd-backend-gpui = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "713a84a862bf73cd5073820d12e67830425f617a", features = ["capture"] }
+nd-gpui = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "713a84a862bf73cd5073820d12e67830425f617a", features = ["platform", "test-support"] }
+nd-theme = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "713a84a862bf73cd5073820d12e67830425f617a" }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-ndshell = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "c284ef44988b194d8954d62be9fffbfcf8c1272c" }
+ndshell = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "713a84a862bf73cd5073820d12e67830425f617a" }
 
 [build-dependencies]
-nd = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "c284ef44988b194d8954d62be9fffbfcf8c1272c", default-features = false, features = ["build"] }
+nd = { git = "https://github.com/FormalStudio/NativeDesktop", rev = "713a84a862bf73cd5073820d12e67830425f617a", default-features = false, features = ["build"] }
 
 # The appearance audit owns the main thread (AppKit), so libtest's harness is off.
 [[test]]

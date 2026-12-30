@@ -953,6 +953,8 @@ impl Render for Root {
             v_flex()
                 .size_full()
                 .relative()
+                // A click, a scroll or a key in the open conversation reads it, as opening it does.
+                .on_use(|_, cx| crate::notify::engage(cx))
                 .children(conversation_bar)
                 .child(self.header.clone())
                 .child(page_transition(
