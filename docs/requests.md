@@ -1,0 +1,4 @@
+- [x] Show the full image at its original aspect ratio in chat, including cached and pasted images.
+- [x] Enlarge small images when Preview opens and keep actual size available.
+- [x] Mark a conversation read on the Mac when its last Messages window was closed.
+- [x] Reopen a closed Messages window during the periodic check, even before the next request.

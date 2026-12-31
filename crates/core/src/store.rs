@@ -585,7 +585,9 @@ fn merge_attachments(existing: &[Attachment], incoming: &[Attachment]) -> Vec<At
     incoming
         .iter()
         .map(|item| {
-            let Some(previous) = existing.iter().find(|entry| entry.guid == item.guid) else {
+            let Some(previous) = existing.iter().find(|entry| {
+                entry.guid == item.guid || (item.local_path.is_some() && entry.local_path == item.local_path)
+            }) else {
                 return item.clone();
             };
             let mut merged = item.clone();
@@ -4332,6 +4334,18 @@ impl MessagesStore {
             if state.error.take().is_some() {
                 push_event(events, StoreEvent::Error);
             }
+        });
+    }
+
+    pub fn image_loaded(&self, chat: &str, message: &str, guid: &str, size: crate::image::ImageSize) {
+        self.inner.update(|state, events| {
+            let Some(row) = state.find_message(chat, message) else { return };
+            let mut next = (**row).clone();
+            let Some(file) = next.attachments.iter_mut().find(|file| file.guid == guid) else { return };
+            file.width = Some(size.width);
+            file.height = Some(size.height);
+            file.measured = true;
+            self.inner.replace_message(state, events, next);
         });
     }
 
@@ -10435,6 +10449,23 @@ mod tests {
 
     mod attachments {
         use super::*;
+
+        #[tokio::test(start_paused = true)]
+        async fn a_cached_image_keeps_its_decoded_size_when_the_send_gets_a_server_guid() {
+            let transport = FakeTransport::new(vec![chat("a", 1000)]);
+            let mut server = media("a", "temp", 5000, 1000, "image/png");
+            server.attachments[0].local_path = Some("pasted.png".into());
+            transport.lock().messages = vec![server.clone()];
+            let store = started(&transport, StoreOptions { warm_chats: Some(0), ..options() }).await;
+            store.select_chat(Some("a")).await;
+            store.image_loaded("a", &server.guid, "temp", crate::image::ImageSize { width: 239, height: 37 });
+            server.attachments[0].guid = "sent".into();
+            store.apply_message(server, Arrival::Local);
+            let shown = store.state().messages["a"][0].attachments[0].clone();
+            assert_eq!(shown.guid, "sent");
+            assert_eq!((shown.width, shown.height, shown.measured), (Some(239), Some(37), true));
+            store.stop().await;
+        }
 
         #[tokio::test(start_paused = true)]
         async fn keeps_the_size_read_from_the_file_header_when_the_server_sends_the_message_again() {

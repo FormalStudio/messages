@@ -1,6 +1,6 @@
 //! One message row. The text is nd's `chat_bubble` (tail, run corners, reactions, selectable
 //! text), pictures are `image()` from nd's pipeline (decoded at the size shown, GIFs animated,
-//! the box sized from the attachment before the file is read so a row never jumps), people are
+//! the box sized from metadata until the decoder reports the actual dimensions), people are
 //! `avatar()`. What the message alone decides is worked out in `blocks_of`; the thread passes
 //! what it knows besides (`RowProps`).
 
@@ -34,9 +34,10 @@ const STICKER_WIDTH: f32 = 110.;
 const LINK_CARD_WIDTH: f32 = 280.;
 const GRID_SIDE: f32 = 128.;
 const GRID_MAX_TILES: usize = 4;
-/// Messages on macOS opens a picture in Quick Look on a double click and leaves a single click
-/// alone; Linux and Windows open the viewer on a click, as their photo viewers do.
-const DOUBLE_CLICK_OPENS_PICTURES: bool = cfg!(target_os = "macos");
+pub(crate) fn uses_quick_look(preset: Preset) -> bool {
+    cfg!(target_os = "macos") && preset == Preset::MacOs
+}
+
 pub const AVATAR_COLUMN: f32 = 28.;
 /// The transcript's side inset to a bubble's edge: 20 pt in Messages, measured; the row's own
 /// layout adds the rest.
@@ -712,6 +713,14 @@ fn card_text(theme: &Theme) -> Hsla {
     theme.text.primary
 }
 
+fn card_error(theme: &Theme) -> Hsla {
+    if nd::theme::color::contrast(theme.text.danger, theme.surface.raised_hover) >= 4.5 {
+        theme.text.danger
+    } else {
+        card_text(theme)
+    }
+}
+
 fn attachment_tile(attachment: Option<&Attachment>, media: &Media, max_width: u32, theme: &Theme) -> Div {
     let (symbol, size, radius, weight) = match theme.preset {
         Preset::MacOs => (Icon::Download, 24., px(16.), FontWeight::SEMIBOLD),
@@ -724,9 +733,9 @@ fn attachment_tile(attachment: Option<&Attachment>, media: &Media, max_width: u3
             let (line, color) = if media.fetching.contains(&file.guid) {
                 ("Downloading\u{2026}".to_owned(), card_text(theme))
             } else if media.failed.contains(&file.guid) {
-                ("Could not download".to_owned(), theme.text.danger)
+                ("Could not download".to_owned(), card_error(theme))
             } else if let Some(error) = media.errors.get(&file.guid) {
-                (error.clone(), theme.text.danger)
+                (error.clone(), card_error(theme))
             } else {
                 (format_bytes(file.bytes), card_text(theme))
             };
@@ -802,7 +811,16 @@ fn attachment_block(
                     .id(format!("img-{}", attachment.guid))
                     .alt(attachment.name.clone())
                     .when_some(attachment.width.zip(attachment.height), |img, (w, h)| img.size_hint(w, h))
-                    .when(sticker, Image::contain)
+                    .contain()
+                    .when(!attachment.measured, |img| {
+                        let file = reference.clone();
+                        img.on_load(move |loaded, _, cx| {
+                            if let Some(store) = crate::bridge::store(cx) {
+                                let size = ImageSize { width: loaded.width, height: loaded.height };
+                                store.image_loaded(&file.at.chat, &file.at.message, &file.attachment, size);
+                            }
+                        })
+                    })
                     .when_some(tail, |img, side| img.bubble_tail(side))
                     .w(px(w))
                     .h(px(h + if tail.is_some() { BUBBLE.tail_drop } else { 0. }))
@@ -823,17 +841,18 @@ fn attachment_block(
             };
             let local = attachment.local_path.is_some();
             let (show, download) = (ShowAttachment(reference.clone()), Download(reference));
+            let double_click = uses_quick_look(theme.preset);
             let double = show.clone();
             div()
                 .id(id)
                 .on_tap(move |_, window, cx| {
                     if !local {
                         crate::ui::dispatch(window, cx, download.clone());
-                    } else if !DOUBLE_CLICK_OPENS_PICTURES {
+                    } else if !double_click {
                         crate::ui::dispatch(window, cx, show.clone());
                     }
                 })
-                .when(DOUBLE_CLICK_OPENS_PICTURES && local, |el| {
+                .when(double_click && local, |el| {
                     el.on_double_tap(move |_: &DoubleTapEvent, window, cx| {
                         crate::ui::dispatch(window, cx, double.clone())
                     })
@@ -981,7 +1000,7 @@ fn attachment_block(
             let status = if fetching {
                 Some(("Downloading\u{2026}".to_owned(), card_text(theme)))
             } else {
-                media.errors.get(&attachment.guid).map(|e| (e.clone(), theme.text.danger))
+                media.errors.get(&attachment.guid).map(|e| (e.clone(), card_error(theme)))
             };
             let block = h_flex()
                 .id(id)
@@ -1061,7 +1080,7 @@ fn photo_grid(
             .id(format!("tile-{}", photo.guid))
             .size(px(side))
             .map(|tile| {
-                if DOUBLE_CLICK_OPENS_PICTURES {
+                if uses_quick_look(theme.preset) {
                     tile.on_double_tap(move |_: &DoubleTapEvent, window, cx| {
                         crate::ui::dispatch(window, cx, show.clone())
                     })
@@ -1535,6 +1554,8 @@ mod tests {
         assert!(w <= MEDIA_MAX_WIDTH as f32 && h <= MEDIA_MAX_HEIGHT as f32);
         assert_eq!(media_dims(&attachment(), MEDIA_MAX_WIDTH), (320., 240.));
         assert_eq!(media_dims(&attachment(), 240), (240., 180.));
+        let strip = Attachment { width: Some(239), height: Some(37), ..attachment() };
+        assert_eq!(media_dims(&strip, MEDIA_MAX_WIDTH), (239., 37.));
         let landscape = Attachment { width: Some(1200), height: Some(800), ..attachment() };
         assert_eq!(media_dims(&landscape, 234), (234., 156.));
     }

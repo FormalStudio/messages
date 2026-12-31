@@ -771,7 +771,7 @@ impl Thread {
     /// keep the conversation's own preview, including its download, copy and save actions.
     pub fn show_attachment(&mut self, reference: &AttachmentRef, window: WindowId, cx: &mut Context<Self>) {
         #[cfg(target_os = "macos")]
-        if Self::quick_look(reference, window, cx) {
+        if message::uses_quick_look(cx.theme().preset) && Self::quick_look(reference, window, cx) {
             return;
         }
         let viewer = self.viewer.get_or_insert_with(|| cx.new(crate::viewer::Viewer::new)).clone();
